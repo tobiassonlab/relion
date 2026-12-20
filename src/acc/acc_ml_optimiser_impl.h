@@ -1517,23 +1517,43 @@ void getFourierTransformsAndCtfs(long int part_id,
 					Abody = baseMLO->mydata.obsModel.applyScaleDifference(Abody, optics_group, baseMLO->mymodel.ori_size, baseMLO->mymodel.pixel_size);
 					int oobody = DIRECT_A2D_ELEM(baseMLO->mymodel.pointer_body_overlap, ibody, obody);
 					if (B.n >= i72g::MAXB || oobody < 0 ||
-					    oobody >= (int)baseMLO->mymodel.PPref.size() ||
-					    oobody >= (int)accMLO->bundle->projectors.size())
+					    oobody >= (int)baseMLO->mymodel.PPref.size())
 					{
 						ok = false;
 						break;
 					}
 					const Projector &P = baseMLO->mymodel.PPref[oobody];
-					const AccProjector &D = accMLO->bundle->projectors[oobody];
-					if (P.interpolator != TRILINEAR || P.data_dim != 2 || P.ref_dim != 3 ||
-					    D.i72CplxTex() == 0 || D.i72X() != (int)XSIZE(P.data) || D.i72Y() != (int)YSIZE(P.data) ||
-					    D.i72Z() != (int)ZSIZE(P.data) || D.i72InitY() != (int)STARTINGY(P.data) ||
-					    D.i72InitZ() != (int)STARTINGZ(P.data))
+					if (P.interpolator != TRILINEAR || P.data_dim != 2 || P.ref_dim != 3)
+					{
+						ok = false;
+						break;
+					}
+					// The projector is on the device either as a texture (body projectors; overlap variants when
+					// RELION_I103_OVERLAP_UPLOAD=2/3) or as an I103 compact copy (overlap variants, default).
+					cudaTextureObject_t tex = 0;
+					if (oobody < (int)accMLO->bundle->projectors.size())
+					{
+						const AccProjector &D = accMLO->bundle->projectors[oobody];
+						if (D.i72CplxTex() != 0 && D.i72X() == (int)XSIZE(P.data) && D.i72Y() == (int)YSIZE(P.data) &&
+						    D.i72Z() == (int)ZSIZE(P.data) && D.i72InitY() == (int)STARTINGY(P.data) &&
+						    D.i72InitZ() == (int)STARTINGZ(P.data))
+							tex = D.i72CplxTex();
+					}
+					const MlDeviceBundle::I103Packed *pk = accMLO->bundle->i103Packed(oobody);
+					if (pk != NULL && (pk->xdim != (int)XSIZE(P.data) || pk->ydim != (int)YSIZE(P.data) ||
+					                   pk->zdim != (int)ZSIZE(P.data) || pk->yinit != (int)STARTINGY(P.data) ||
+					                   pk->zinit != (int)STARTINGZ(P.data)))
+						pk = NULL;
+					if (tex == 0 && pk == NULL)
 					{
 						ok = false;
 						break;
 					}
 					i72g::Body &b = B.b[B.n++];
+					b.cplx = tex;
+					b.pk = (pk != NULL) ? pk->d : NULL;
+					b.pkOff = (pk != NULL) ? pk->off : NULL;
+					b.pkLen = (pk != NULL) ? pk->len : NULL;
 					if (MAT_XSIZE(Abody) == 3 && MAT_YSIZE(Abody) == 3)
 					{
 						// Match Projector::computeScaledAinv3x2 bit-for-bit
@@ -1565,7 +1585,6 @@ void getFourierTransformsAndCtfs(long int part_id,
 					b.rmax2 = (double)(r_max_ref * r_max_ref);
 					b.re = 0;
 					b.im = 0;
-					b.cplx = D.i72CplxTex();
 					b.xdim = XSIZE(P.data); b.ydim = YSIZE(P.data); b.zdim = ZSIZE(P.data);
 					b.yinit = STARTINGY(P.data); b.zinit = STARTINGZ(P.data);
 					Matrix1D<RFLOAT> other_projected_com(2);
@@ -1597,6 +1616,31 @@ void getFourierTransformsAndCtfs(long int part_id,
 					LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 					d.cpToHost();
 					d.streamSync();
+					// I103 diagnostic (RELION_I103_OVERLAP_UPLOAD=3): the same sum from the texture copies of the
+					// overlap projectors, compared bit for bit with the compact-copy sum used above.
+					if (MlDeviceBundle::i103Mode() == 3)
+					{
+						i72g::Bodies Bt = B;
+						bool both = false;
+						for (int k = 0; k < Bt.n; k++)
+							if (Bt.b[k].pk != NULL && Bt.b[k].cplx != 0)
+							{
+								Bt.b[k].pk = NULL;
+								both = true;
+							}
+						if (both)
+						{
+							std::vector<double> ht((size_t)2 * Y * X);
+							AccPtr<double> dt = ptrFactory.make<double>((size_t)2 * Y * X);
+							dt.setHostPtr(ht.data());
+							dt.deviceAlloc();
+							i72g::obody_sum<<<(Y * X + nthr - 1) / nthr, nthr, 0, dt.getStream()>>>(~dt, Y, X, Bt);
+							LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+							dt.cpToHost();
+							dt.streamSync();
+							MlDeviceBundle::i103CheckCount(std::memcmp(ht.data(), MULTIDIM_ARRAY(dst), ht.size() * sizeof(double)) == 0);
+						}
+					}
 					i72g_done = true;
 				}
 				i72g::count(i72g_done);

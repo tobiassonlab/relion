@@ -5359,6 +5359,11 @@ void MlOptimiser::expectation()
                 const std::vector<bool> *direct_vec = ((i == 0 || gpu_direct_ppref_all_bundles) && !gpu_direct_ppref_uploaded.empty())
                                                     ? &gpu_direct_ppref_uploaded : NULL;
                 bundle->prepareForNextIteration(direct_vec);
+                int nthr_dev = 0; // I103: compact overlap projectors for the I72-G1 other-body sum
+                for (size_t t = 0; t < gpuOptimiserDeviceMap.size(); t++)
+                    if (gpuOptimiserDeviceMap[t] == (int)i)
+                        nthr_dev++;
+                bundle->i103UploadOverlap(std::max(1, nthr_dev));
             }
             for (size_t i = 0; i < gpuOptimisers.size(); i++)
             {
@@ -5404,6 +5409,11 @@ void MlOptimiser::expectation()
                 HANDLE_ERROR(accGPUSetDevice(did));
                 HANDLE_ERROR(accGPUDeviceSynchronize());
             }
+#ifdef _CUDA_ENABLED
+            // I103: compact overlap projectors for the I72-G1 other-body sum, before the pool is sized
+            for (int i = 0; i < accDataBundles.size(); i ++)
+                ((MlDeviceBundle*)accDataBundles[i])->i103UploadOverlap(std::max(1u, threadcountOnDevice[i]));
+#endif
             for (int i = 0; i < accDataBundles.size(); i ++)
             {
                 MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[i];

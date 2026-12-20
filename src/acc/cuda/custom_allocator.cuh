@@ -358,6 +358,7 @@ private:
 	Alloc *first;              // Used in MODE_UNCACHED (cache == false)
 	std::vector<Slab*> slabs;  // Used in MODE_STATIC_SLAB & MODE_DYNAMIC_POOL (cache == true)
 	size_t totalSize;
+	size_t i103PeakSize = 0; // I103: largest totalSize seen (dynamic pool), for the RELION_I102_MEMLOG VRAM line
 	size_t alignmentSize;
 
 	bool cache;
@@ -1644,6 +1645,11 @@ public:
 		deviceId.store(devId, std::memory_order_relaxed);
 	}
 
+	inline size_t i103PeakPoolBytes() const
+	{
+		return i103PeakSize;
+	}
+
 	inline bool isDynamicMode() const
 	{
 		return dynamicMode.load(std::memory_order_relaxed);
@@ -2066,6 +2072,7 @@ public:
 		slab->lastUsedEpoch = ++allocEpoch;
 		slabs.push_back(slab);
 		totalSize += allocBytes;
+		if (totalSize > i103PeakSize) i103PeakSize = totalSize;
 		if (pcls == POOL_SMALL) smallSlabCount++;
 		else if (pcls == POOL_MED) medSlabCount++;
 		Alloc *out = _carveFromFreeAlloc(root, size);
@@ -2612,6 +2619,7 @@ public:
 								throw;
 							}
 							totalSize += allocBytes;
+							if (totalSize > i103PeakSize) i103PeakSize = totalSize;
 							if (pcls == POOL_SMALL)
 								smallSlabCount++;
 							else if (pcls == POOL_MED)
