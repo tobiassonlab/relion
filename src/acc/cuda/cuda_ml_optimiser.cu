@@ -438,12 +438,58 @@ bool MlDeviceBundle::prepareProjectorTexturesForDirectUpload2D(
 }
 #endif // RELION_CUDA_FLOAT2_TEX
 
+// I103: in multi-body refinement with standard (not normalised) overlap, the other-body subtraction reads the
+// overlap-variant projectors PPref[nr_bodies..]. Only the body projectors are needed for alignment, but I72-G1 can
+// only sum the other bodies on the GPU when every projector it reads is on the device. Upload the overlap variants
+// too when I72-G is on and they fit in free VRAM (with this bundle's back-projectors, the other followers sharing
+// the GPU and a reserve for the dynamic pool); otherwise keep the body-only upload and the per-call host fallback.
+// RELION_I103_OVERLAP_UPLOAD=0 restores the body-only upload.
+unsigned MlDeviceBundle::i103ProjectorCount()
+{
+	const unsigned n_all = (unsigned)baseMLO->mymodel.PPref.size();
+	if (baseMLO->mymodel.nr_bodies <= 1)
+		return n_all;
+	const unsigned n_body = std::min((unsigned)baseMLO->mymodel.nr_bodies, n_all);
+#if !defined(ACC_DOUBLE_PRECISION) && !defined(PROJECTOR_NO_TEXTURES) && defined(RELION_CUDA_FLOAT2_TEX)
+	static const bool wanted = []() { const char *e = std::getenv("RELION_I103_OVERLAP_UPLOAD"); return !(e != NULL && e[0] == '0'); }();
+	if (!wanted || n_all <= n_body || i72g::mode() == 0 || baseMLO->mydata.is_tomo || baseMLO->mymodel.ref_dim != 3)
+		return n_body;
+	const size_t tex_bytes = sizeof(float2); // one interleaved float2 cudaArray per projector
+	size_t need = 0, own = 0;
+	for (unsigned e = 0; e < n_all; e++)
+	{
+		const MultidimArray<Complex> &d = baseMLO->mymodel.PPref[e].data;
+		if (e >= n_body && d.data == NULL)
+			return n_body; // nothing to upload for this entry
+		const size_t b = (size_t)XSIZE(d) * (size_t)YSIZE(d) * (size_t)std::max<long>(1, ZSIZE(d)) * tex_bytes;
+		if (e < n_body) own += b; else need += b;
+	}
+	for (size_t i = 0; i < baseMLO->wsum_model.BPref.size(); i++)
+	{
+		const MultidimArray<Complex> &d = baseMLO->wsum_model.BPref[i].data;
+		own += (size_t)XSIZE(d) * (size_t)YSIZE(d) * (size_t)std::max<long>(1, ZSIZE(d)) * (2 * sizeof(XFLOAT) + sizeof(XFLOAT));
+	}
+	size_t free_b = 0, total_b = 0;
+	HANDLE_ERROR(cudaMemGetInfo(&free_b, &total_b));
+	const size_t shares = (size_t)std::max(1, rank_shared_count);
+	const size_t reserve = shares * std::max<size_t>((size_t)1 << 30, total_b / 10);
+	const size_t required = shares * (need + own) + reserve;
+	const bool fit = free_b > required;
+	static std::atomic<int> last_decision(-1);
+	if (last_decision.exchange(fit ? 1 : 0) != (fit ? 1 : 0))
+		std::cout << " I103: multi-body overlap projectors on GPU " << device_id << ": " << (fit ? "yes" : "no (host other-body sum)")
+		          << " (" << (n_all - n_body) << " entries, " << (need >> 20) << " MiB; free " << (free_b >> 20)
+		          << " MiB, required " << (required >> 20) << " MiB for " << shares << " follower(s) on this GPU)" << std::endl;
+	return fit ? n_all : n_body;
+#else
+	return n_body;
+#endif
+}
+
 void MlDeviceBundle::uploadProjectors(const std::vector<bool> *skip_direct_uploaded)
 {
 	a2_2dReleaseCache();
-	unsigned nr_proj = (baseMLO->mymodel.nr_bodies > 1)
-			? std::min((unsigned)baseMLO->mymodel.nr_bodies, (unsigned)baseMLO->mymodel.PPref.size())
-			: (unsigned)baseMLO->mymodel.PPref.size();
+	unsigned nr_proj = i103ProjectorCount();
 
 	if (projectors.size() != nr_proj)
 		projectors.resize(nr_proj);
