@@ -1701,7 +1701,8 @@ void MlOptimiserMpi::expectation()
 	{
 		if (!node->isLeader())
 			for (int i = 0; i < accDataBundles.size(); i ++)
-				((MlDeviceBundle*)accDataBundles[i])->i103UploadOverlap();
+				((MlDeviceBundle*)accDataBundles[i])->i103UploadOverlap(
+						(i < (int)threadcountOnDevice.size()) ? (int)threadcountOnDevice[i] : nr_threads);
 		MPI_Barrier(MPI_COMM_WORLD);
 	}
 #endif
@@ -2582,6 +2583,7 @@ void MlOptimiserMpi::expectation()
 					b->allocator->freeReadyAllocs();
 #ifdef _CUDA_ENABLED
 					i103VramLog(node->rank, iter, b);
+					b->i103NotePoolPeak();
 #endif
 
 #if defined DEBUG_CUDA || defined DEBUG_HIP
