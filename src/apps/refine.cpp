@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 
+#include <cstdlib>
 #include <src/ml_optimiser.h>
 #include "src/acc/acc_ctf_cache_job.h"
 #include "src/i49_writer.h"
@@ -32,6 +33,11 @@ int main(int argc, char **argv)
 	try
 	{
 		// Read in parameters from the command line
+		// I102: store multi-body body masks compactly (bit-exact; RELION_I102_MASK_COMPACT=0 keeps full-size masks)
+		{
+			const char *e = getenv("RELION_I102_MASK_COMPACT");
+			MlModel::compact_body_masks = !(e != NULL && e[0] == '0');
+		}
 		optimiser.read(argc, argv);
 
 		// Set up things
