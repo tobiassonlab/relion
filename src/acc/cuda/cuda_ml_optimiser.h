@@ -49,6 +49,8 @@ public:
 	// value is not +0.0. Every voxel beyond is +0.0f in the full (texture) copy too, so fetches return identical values
 	// while the zero corners of the Fourier box (about half of it) take no memory. Body entries stay empty: the body
 	// projectors are the textures in `projectors`.
+	// With RELION_I103_HOST_TIER the copy may instead live in mapped pinned host memory (`host`), read by the
+	// kernel over PCIe; same layout and values, so the sum is identical.
 	struct I103Packed
 	{
 		float2 *d;
@@ -56,7 +58,8 @@ public:
 		unsigned *len;
 		int xdim, ydim, zdim, yinit, zinit;
 		size_t bytes;
-		I103Packed() : d(NULL), off(NULL), len(NULL), xdim(0), ydim(0), zdim(0), yinit(0), zinit(0), bytes(0) {}
+		bool host;
+		I103Packed() : d(NULL), off(NULL), len(NULL), xdim(0), ydim(0), zdim(0), yinit(0), zinit(0), bytes(0), host(false) {}
 	};
 	std::vector<I103Packed> i103Pk;
 	const I103Packed *i103Packed(int e) const
@@ -66,6 +69,9 @@ public:
 	// RELION_I103_OVERLAP_UPLOAD: 0 = body projectors only (stock), 1 = compact overlap copies (default),
 	// 2 = overlap variants as full textures, 3 = both, with a per-call bit comparison of the two GPU sums.
 	static int i103Mode();
+	// RELION_I103_HOST_TIER: 0 = none (default), 1 = mapped host memory when the device copy does not fit,
+	// 2 = always mapped host memory (test).
+	static int i103HostTier();
 	static void i103CheckCount(bool equal);
 	// Upload the compact overlap copies if they fit next to everything already allocated on this GPU. Call once all
 	// fixed-size objects of every follower sharing the GPU exist (MPI: after the post-setup barrier).
