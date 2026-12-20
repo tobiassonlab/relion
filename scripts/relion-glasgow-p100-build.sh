@@ -8,7 +8,7 @@
 # Run jobs with the same modules loaded: binaries need GCC 8.3's libstdc++ and CUDA 11.1 at run time.
 set -euo pipefail
 
-VERSION=relion-glasgow-v1.3
+VERSION=relion-glasgow-v1.3-I102-I103-test
 CMAKE=${CMAKE:-/users/gv44x/cmake/cmake-3.31.12-linux-x86_64/bin/cmake}
 PREFIX=${PREFIX:-$HOME/opt/${VERSION}}
 BUILD_DIR=${BUILD_DIR:-build-${VERSION}}
