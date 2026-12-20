@@ -7,6 +7,9 @@
 #include <vector>
 #include <memory>
 #include <iostream>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include "src/ml_optimiser.h"
 #include <cuda_runtime.h>
 #include <curand.h>
@@ -440,10 +443,48 @@ bool MlDeviceBundle::prepareProjectorTexturesForDirectUpload2D(
 
 // I103: in multi-body refinement with standard (not normalised) overlap, the other-body subtraction reads the
 // overlap-variant projectors PPref[nr_bodies..]. Only the body projectors are needed for alignment, but I72-G1 can
-// only sum the other bodies on the GPU when every projector it reads is on the device. Upload the overlap variants
-// too when I72-G is on and they fit in free VRAM (with this bundle's back-projectors, the other followers sharing
-// the GPU and a reserve for the dynamic pool); otherwise keep the body-only upload and the per-call host fallback.
-// RELION_I103_OVERLAP_UPLOAD=0 restores the body-only upload.
+// only sum the other bodies on the GPU when every projector it reads is on the device. By default the overlap
+// variants go to the device as compact linear copies (i103UploadOverlap), which skip the all-zero corners of the
+// Fourier box. RELION_I103_OVERLAP_UPLOAD=2 (or 3) uploads them as full textures here instead, when they fit next
+// to this bundle's projectors and back-projectors, the other followers sharing the GPU and a reserve for the pool.
+int MlDeviceBundle::i103Mode()
+{
+	static const int m = []() {
+		const char *e = std::getenv("RELION_I103_OVERLAP_UPLOAD");
+		if (e == NULL || *e == '\0')
+			return 1;
+		const int v = std::atoi(e);
+		return (v >= 0 && v <= 3) ? v : 1;
+	}();
+	return m;
+}
+
+void MlDeviceBundle::i103CheckCount(bool equal)
+{
+	static std::atomic<long> n(0), bad(0);
+	const long q = ++n;
+	const long b = equal ? bad.load() : ++bad;
+	if ((q & (q - 1)) == 0 || !equal)
+		if ((q & (q - 1)) == 0 || (b & (b - 1)) == 0)
+			std::fprintf(stderr, " I103_CHECK calls=%ld bit_mismatches=%ld\n", q, b);
+}
+
+static size_t i103Reserve(size_t total_b)
+{
+	return std::max<size_t>((size_t)1 << 30, total_b / 10);
+}
+
+static void i103Decision(int device_id, int fit, const char *what, unsigned n, size_t need, size_t free_b, size_t required,
+                         size_t shares, int current_size)
+{
+	static std::atomic<int> last(-1);
+	if (last.exchange(fit) != fit)
+		std::cout << " I103: multi-body overlap projectors on GPU " << device_id << ": "
+		          << (fit ? "yes" : "no (host other-body sum)") << " (" << what << ", " << n << " entries, "
+		          << (need >> 20) << " MiB; free " << (free_b >> 20) << " MiB, required " << (required >> 20)
+		          << " MiB for " << shares << " follower(s) on this GPU; current size " << current_size << ")" << std::endl;
+}
+
 unsigned MlDeviceBundle::i103ProjectorCount()
 {
 	const unsigned n_all = (unsigned)baseMLO->mymodel.PPref.size();
@@ -451,8 +492,8 @@ unsigned MlDeviceBundle::i103ProjectorCount()
 		return n_all;
 	const unsigned n_body = std::min((unsigned)baseMLO->mymodel.nr_bodies, n_all);
 #if !defined(ACC_DOUBLE_PRECISION) && !defined(PROJECTOR_NO_TEXTURES) && defined(RELION_CUDA_FLOAT2_TEX)
-	static const bool wanted = []() { const char *e = std::getenv("RELION_I103_OVERLAP_UPLOAD"); return !(e != NULL && e[0] == '0'); }();
-	if (!wanted || n_all <= n_body || i72g::mode() == 0 || baseMLO->mydata.is_tomo || baseMLO->mymodel.ref_dim != 3)
+	const int m = i103Mode();
+	if ((m != 2 && m != 3) || n_all <= n_body || i72g::mode() == 0 || baseMLO->mydata.is_tomo || baseMLO->mymodel.ref_dim != 3)
 		return n_body;
 	const size_t tex_bytes = sizeof(float2); // one interleaved float2 cudaArray per projector
 	size_t need = 0, own = 0;
@@ -472,17 +513,179 @@ unsigned MlDeviceBundle::i103ProjectorCount()
 	size_t free_b = 0, total_b = 0;
 	HANDLE_ERROR(cudaMemGetInfo(&free_b, &total_b));
 	const size_t shares = (size_t)std::max(1, rank_shared_count);
-	const size_t reserve = shares * std::max<size_t>((size_t)1 << 30, total_b / 10);
-	const size_t required = shares * (need + own) + reserve;
+	const size_t required = shares * (need + own) + shares * i103Reserve(total_b);
 	const bool fit = free_b > required;
-	static std::atomic<int> last_decision(-1);
-	if (last_decision.exchange(fit ? 1 : 0) != (fit ? 1 : 0))
-		std::cout << " I103: multi-body overlap projectors on GPU " << device_id << ": " << (fit ? "yes" : "no (host other-body sum)")
-		          << " (" << (n_all - n_body) << " entries, " << (need >> 20) << " MiB; free " << (free_b >> 20)
-		          << " MiB, required " << (required >> 20) << " MiB for " << shares << " follower(s) on this GPU)" << std::endl;
+	i103Decision(device_id, fit ? 1 : 0, "textures", n_all - n_body, need, free_b, required, shares, baseMLO->mymodel.current_size);
 	return fit ? n_all : n_body;
 #else
 	return n_body;
+#endif
+}
+
+void MlDeviceBundle::i103FreeOverlap()
+{
+	for (size_t e = 0; e < i103Pk.size(); e++)
+	{
+		I103Packed &P = i103Pk[e];
+		if (P.d != NULL && cudaFree(P.d) != cudaSuccess) cudaGetLastError();
+		if (P.off != NULL && cudaFree(P.off) != cudaSuccess) cudaGetLastError();
+		if (P.len != NULL && cudaFree(P.len) != cudaSuccess) cudaGetLastError();
+		P = I103Packed();
+	}
+	i103Pk.clear();
+}
+
+size_t MlDeviceBundle::i103OverlapBytes() const
+{
+	size_t b = 0;
+	for (size_t e = 0; e < i103Pk.size(); e++)
+		b += i103Pk[e].bytes;
+	return b;
+}
+
+void MlDeviceBundle::i103UploadOverlap()
+{
+	i103FreeOverlap();
+#if !defined(ACC_DOUBLE_PRECISION) && !defined(PROJECTOR_NO_TEXTURES) && defined(RELION_CUDA_FLOAT2_TEX)
+	const int m = i103Mode();
+	const int n_all = (int)baseMLO->mymodel.PPref.size();
+	const int n_body = std::min(baseMLO->mymodel.nr_bodies, n_all);
+	if ((m != 1 && m != 3) || baseMLO->mymodel.nr_bodies <= 1 || n_all <= n_body || i72g::mode() == 0 ||
+	    baseMLO->mydata.is_tomo || baseMLO->mymodel.ref_dim != 3 || baseMLO->mymodel.data_dim != 2)
+		return;
+	HANDLE_ERROR(cudaSetDevice(device_id));
+
+	// Row lengths from the bits of the double map: one past the last voxel that is not +0.0 (a -0.0 is kept).
+	std::vector< std::vector<unsigned> > lens(n_all);
+	std::vector<size_t> elems(n_all, 0);
+	size_t need = 0;
+	for (int e = n_body; e < n_all; e++)
+	{
+		const MultidimArray<Complex> &d = baseMLO->mymodel.PPref[e].data;
+		if (d.data == NULL || ZSIZE(d) <= 1 || XSIZE(d) <= 0 || YSIZE(d) <= 0)
+			return;
+		const long X = XSIZE(d), rows = (long)YSIZE(d) * (long)ZSIZE(d);
+		std::vector<unsigned> &L = lens[e];
+		L.assign(rows, 0);
+		const Complex *base = d.data;
+#ifdef _OPENMP
+		#pragma omp parallel for schedule(static) if(!omp_in_parallel())
+#endif
+		for (long r = 0; r < rows; r++)
+		{
+			const Complex *row = base + (size_t)r * (size_t)X;
+			long l = X;
+			while (l > 0)
+			{
+				unsigned long long a, b;
+				std::memcpy(&a, &row[l - 1].real, sizeof(a));
+				std::memcpy(&b, &row[l - 1].imag, sizeof(b));
+				if ((a | b) != 0ULL)
+					break;
+				l--;
+			}
+			L[r] = (unsigned)l;
+		}
+		size_t n = 0;
+		for (long r = 0; r < rows; r++)
+			n += L[r];
+		elems[e] = n;
+		need += n * sizeof(float2) + (size_t)rows * (sizeof(unsigned long long) + sizeof(unsigned));
+	}
+
+	// Fit next to everything already on this GPU (idle pool slabs released first), for every follower sharing it.
+	if (allocator != NULL && allocator->isDynamicMode())
+		allocator->trimIdleSlabs();
+	size_t free_b = 0, total_b = 0;
+	HANDLE_ERROR(cudaMemGetInfo(&free_b, &total_b));
+	const size_t shares = (size_t)std::max(1, rank_shared_count);
+	const size_t required = shares * (need + i103Reserve(total_b));
+	const bool fit = free_b > required;
+	i103Decision(device_id, fit ? 1 : 0, "compact", (unsigned)(n_all - n_body), need, free_b, required, shares,
+	             baseMLO->mymodel.current_size);
+	if (!fit)
+		return;
+
+	const size_t cap = (size_t)8 << 20; // float2 elements per staging chunk (64 MiB)
+	float2 *stage = NULL;
+	bool pinned = false;
+	if (cudaHostAlloc((void **)&stage, cap * sizeof(float2), cudaHostAllocDefault) == cudaSuccess && stage != NULL)
+		pinned = true;
+	else
+	{
+		cudaGetLastError();
+		stage = (float2 *)std::malloc(cap * sizeof(float2));
+		if (stage == NULL)
+			return;
+	}
+	bool ok = true;
+	i103Pk.resize(n_all);
+	for (int e = n_body; ok && e < n_all; e++)
+	{
+		const MultidimArray<Complex> &d = baseMLO->mymodel.PPref[e].data;
+		const long X = XSIZE(d), rows = (long)YSIZE(d) * (long)ZSIZE(d);
+		const std::vector<unsigned> &L = lens[e];
+		std::vector<unsigned long long> off(rows);
+		unsigned long long acc = 0;
+		for (long r = 0; r < rows; r++)
+		{
+			off[r] = acc;
+			acc += L[r];
+		}
+		I103Packed &P = i103Pk[e];
+		P.xdim = (int)X; P.ydim = (int)YSIZE(d); P.zdim = (int)ZSIZE(d);
+		P.yinit = (int)STARTINGY(d); P.zinit = (int)STARTINGZ(d);
+		P.bytes = elems[e] * sizeof(float2) + (size_t)rows * (sizeof(unsigned long long) + sizeof(unsigned));
+		if (cudaMalloc((void **)&P.d, std::max<size_t>(1, elems[e]) * sizeof(float2)) != cudaSuccess ||
+		    cudaMalloc((void **)&P.off, (size_t)rows * sizeof(unsigned long long)) != cudaSuccess ||
+		    cudaMalloc((void **)&P.len, (size_t)rows * sizeof(unsigned)) != cudaSuccess)
+		{
+			cudaGetLastError();
+			ok = false;
+			break;
+		}
+		HANDLE_ERROR(cudaMemcpy(P.off, off.data(), (size_t)rows * sizeof(unsigned long long), cudaMemcpyHostToDevice));
+		HANDLE_ERROR(cudaMemcpy(P.len, L.data(), (size_t)rows * sizeof(unsigned), cudaMemcpyHostToDevice));
+		// Same float conversion as AccProjector::initMdl, in chunks of whole rows.
+		long r0 = 0;
+		while (r0 < rows)
+		{
+			long r1 = r0;
+			while (r1 < rows && (off[r1] + L[r1] - off[r0]) <= cap)
+				r1++;
+			if (r1 == r0)
+				r1 = r0 + 1; // unreachable: a row holds at most XSIZE (< cap) voxels
+			const Complex *base = d.data;
+			const unsigned long long o0 = off[r0];
+#ifdef _OPENMP
+			#pragma omp parallel for schedule(static) if((r1 - r0) > 1024 && !omp_in_parallel())
+#endif
+			for (long r = r0; r < r1; r++)
+			{
+				const Complex *row = base + (size_t)r * (size_t)X;
+				float2 *dst = stage + (off[r] - o0);
+				for (unsigned x = 0; x < L[r]; x++)
+				{
+					dst[x].x = (float)row[x].real;
+					dst[x].y = (float)row[x].imag;
+				}
+			}
+			const size_t n = (size_t)((r1 < rows ? off[r1] : acc) - o0);
+			if (n > 0)
+				HANDLE_ERROR(cudaMemcpy(P.d + o0, stage, n * sizeof(float2), cudaMemcpyHostToDevice));
+			r0 = r1;
+		}
+	}
+	if (pinned)
+		cudaFreeHost(stage);
+	else
+		std::free(stage);
+	if (!ok)
+	{
+		i103FreeOverlap();
+		i103Decision(device_id, 0, "compact allocation failed", (unsigned)(n_all - n_body), need, free_b, required, shares,
+		             baseMLO->mymodel.current_size);
+	}
 #endif
 }
 
