@@ -103,6 +103,8 @@ public:
 	size_t checkFixedSizedObjects(int shares);
 	void setupFixedSizedObjects();
 	void setupTunableSizedObjects(size_t allocationSize);
+	// I103: number of PPref entries to upload (multi-body: body projectors, plus the overlap variants when they fit)
+	unsigned i103ProjectorCount();
 	void uploadProjectors(const std::vector<bool> *skip_direct_uploaded = NULL);
 	void rebuildCoarseProjectionPlans();
 	void prepareForNextIteration(const std::vector<bool> *uploaded_gpu_direct = NULL);
