@@ -69,6 +69,27 @@ static bool i102MemLogOn()
 	return on;
 }
 
+// RELION_I102_CHECK=1: FNV-1a hash of every host projector, to compare arms with and without compact masks.
+static void i102PprefHash(int rank, int iter, const MlModel &model)
+{
+	static const bool on = []() { const char *e = getenv("RELION_I102_CHECK"); return (e != NULL && e[0] == '1'); }();
+	if (!on)
+		return;
+	for (size_t e = 0; e < model.PPref.size(); e++)
+	{
+		const unsigned char *p = (const unsigned char *)MULTIDIM_ARRAY(model.PPref[e].data);
+		const size_t nb = (size_t)MULTIDIM_SIZE(model.PPref[e].data) * sizeof(Complex);
+		unsigned long long h = 1469598103934665603ULL;
+		for (size_t k = 0; k < nb; k++)
+		{
+			h ^= p[k];
+			h *= 1099511628211ULL;
+		}
+		printf("I102_PPREF_HASH rank=%d iter=%d entry=%d bytes=%zu fnv=%016llx\n", rank, iter, (int)e, nb, h);
+	}
+	fflush(stdout);
+}
+
 static void i102MemLog(int rank, int iter, const char *phase, const MlModel &model, const MlWsumModel &wsum)
 {
 	if (!i102MemLogOn())
@@ -1711,6 +1732,7 @@ void MlOptimiserMpi::expectation()
 		}
 
 		i102MemLog(node->rank, iter, "exp_setup", mymodel, wsum_model);
+		i102PprefHash(node->rank, iter, mymodel);
 #ifdef _CUDA_ENABLED
 		// I102: in multi-body runs every bundle now holds the body projectors (PPref[0..nr_bodies-1]) on the GPU.
 		// The host copy of a body projector is only read again by the host other-body subtraction, which reads
