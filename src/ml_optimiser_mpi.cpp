@@ -263,6 +263,24 @@ static void bb6WidenAffinity(int nr_threads, int rank, bool is_leader)
 // H11: Sleep between MPI_Test polls on leader job-request wait so rank 0 does not
 // busy-spin a CPU core during the E-step (adapted from genisvalentin/relion, GPLv2).
 // Opt-out: RELION_H11_LEADER_SLEEP=0.
+#ifdef _CUDA_ENABLED
+// I103 (with RELION_I102_MEMLOG=1): device memory at the end of the E-step, per bundle: free/total VRAM, the dynamic
+// pool's largest size this iteration and the bytes of compact overlap projectors. Calibrates the I103 VRAM reserve.
+static void i103VramLog(int rank, int iter, MlDeviceBundle *b)
+{
+	static const bool on = []() { const char *e = std::getenv("RELION_I102_MEMLOG"); return e != NULL && e[0] == '1'; }();
+	if (!on || b == NULL)
+		return;
+	size_t free_b = 0, total_b = 0;
+	if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
+		cudaGetLastError();
+	std::cout << "I103_VRAM rank=" << rank << " iter=" << iter << " device=" << b->device_id
+	          << " free_MiB=" << (free_b >> 20) << " total_MiB=" << (total_b >> 20)
+	          << " pool_peak_MiB=" << ((b->allocator != NULL ? b->allocator->i103PeakPoolBytes() : 0) >> 20)
+	          << " overlap_MiB=" << (b->i103OverlapBytes() >> 20) << std::endl;
+}
+#endif
+
 static bool h11LeaderSleep()
 {
 	static const bool on = !(std::getenv("RELION_H11_LEADER_SLEEP") != nullptr && std::getenv("RELION_H11_LEADER_SLEEP")[0] == '0');
@@ -1764,6 +1782,20 @@ void MlOptimiserMpi::expectation()
 	// before sampling free VRAM on shared GPUs (collective across ALL ranks including leader).
 	MPI_Barrier(MPI_COMM_WORLD);
 
+#ifdef _CUDA_ENABLED
+	// I103: compact device copies of the multi-body overlap projectors for the I72-G1 GPU other-body sum. Uploaded
+	// once every follower's fixed-size objects exist, so a shared GPU is judged by its real free memory, and before
+	// the pool is sized below (another barrier, as the pool sizing samples free memory on shared GPUs).
+	if (do_gpu && mymodel.nr_bodies > 1)
+	{
+		if (!node->isLeader())
+			for (int i = 0; i < accDataBundles.size(); i ++)
+				((MlDeviceBundle*)accDataBundles[i])->i103UploadOverlap(
+						(i < (int)threadcountOnDevice.size()) ? (int)threadcountOnDevice[i] : nr_threads);
+		MPI_Barrier(MPI_COMM_WORLD);
+	}
+#endif
+
 	if (do_gpu && ! node->isLeader())
 	{
 		for (int i = 0; i < accDataBundles.size(); i ++)
@@ -2646,6 +2678,10 @@ void MlOptimiserMpi::expectation()
 #endif
 					b->allocator->syncReadyEvents();
 					b->allocator->freeReadyAllocs();
+#ifdef _CUDA_ENABLED
+					i103VramLog(node->rank, iter, b);
+					b->i103NotePoolPeak();
+#endif
 
 #if defined DEBUG_CUDA || defined DEBUG_HIP
 					if (b->allocator->getNumberOfAllocs() != 0)
