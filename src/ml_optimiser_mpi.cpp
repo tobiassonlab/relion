@@ -1638,6 +1638,8 @@ void MlOptimiserMpi::expectation()
 #endif
 			MlDeviceBundle *b = new MlDeviceBundle(this);
 			b->setDevice(gpuDevices[i]);
+			// I103: followers sharing this GPU (sizes the VRAM check for the multi-body overlap projectors)
+			b->rank_shared_count = (i < (int)gpuDeviceShares.size()) ? std::max(1, gpuDeviceShares[i]) : 1;
 			b->setupFixedSizedObjects();
 			accDataBundles.push_back((void*)b);
 #ifdef TIMING
