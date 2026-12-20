@@ -103,7 +103,7 @@ static void i102MemLog(int rank, int iter, const char *phase, const MlModel &mod
 		else if (line.compare(0, 6, "VmHWM:") == 0) hwm_kb = atol(line.c_str() + 6);
 	}
 	double masks = 0., iref = 0., ppref = 0., bpref = 0.;
-	for (size_t i = 0; i < model.masks_bodies.size(); i++) masks += (double)MULTIDIM_SIZE(model.masks_bodies[i]) * sizeof(RFLOAT);
+	masks = model.bodyMaskBytes();
 	for (size_t i = 0; i < model.Iref.size(); i++) iref += (double)MULTIDIM_SIZE(model.Iref[i]) * sizeof(RFLOAT);
 	for (size_t i = 0; i < model.PPref.size(); i++) ppref += (double)MULTIDIM_SIZE(model.PPref[i].data) * sizeof(Complex);
 	for (size_t i = 0; i < wsum.BPref.size(); i++)
