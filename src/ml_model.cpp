@@ -1420,6 +1420,18 @@ void MlModel::initialisePdfDirection(long long int newsize)
 
 bool MlModel::compact_body_masks = false;
 
+int MlModel::multibodyHostMemMode()
+{
+	static const int mode = []() -> int {
+		const char *e = getenv("RELION_MULTIBODY_HOST_MEM");
+		if (e == NULL || e[0] == '\0')
+			return 1;
+		const int v = atoi(e);
+		return v < 0 ? 0 : (v > 2 ? 2 : v);
+	}();
+	return mode;
+}
+
 // I102: store a body mask as the bounding box of the voxels whose bit pattern is not +0.0 (so -0.0 and NaN stay
 // inside the box). Expanding with bodyMaskFull() therefore restores the original array bit for bit.
 void MlModel::compactBodyMask(MultidimArray<RFLOAT> &mask)
@@ -1462,9 +1474,8 @@ void MlModel::compactBodyMask(MultidimArray<RFLOAT> &mask)
 	FOR_ALL_ELEMENTS_IN_ARRAY3D(box)
 		A3D_ELEM(box, k, i, j) = A3D_ELEM(mask, k, i, j);
 
-	// RELION_I102_CHECK=1: prove that the expansion restores the original array bit for bit
-	static const bool check = []() { const char *e = getenv("RELION_I102_CHECK"); return (e != NULL && e[0] == '1'); }();
-	if (check)
+	// RELION_MULTIBODY_HOST_MEM=2: prove that the expansion restores the original array bit for bit
+	if (multibodyHostMemMode() == 2)
 	{
 		MultidimArray<RFLOAT> full;
 		full.initZeros(ZSIZE(mask), YSIZE(mask), XSIZE(mask));
@@ -1472,8 +1483,8 @@ void MlModel::compactBodyMask(MultidimArray<RFLOAT> &mask)
 		FOR_ALL_ELEMENTS_IN_ARRAY3D(box)
 			A3D_ELEM(full, k, i, j) = A3D_ELEM(box, k, i, j);
 		if (std::memcmp(MULTIDIM_ARRAY(full), MULTIDIM_ARRAY(mask), MULTIDIM_SIZE(mask) * sizeof(RFLOAT)) != 0)
-			REPORT_ERROR("I102_CHECK: compact body mask does not expand to the original bits");
-		std::cout << " I102_CHECK compact body mask bit-exact: box " << XSIZE(box) << "x" << YSIZE(box) << "x" << ZSIZE(box)
+			REPORT_ERROR("RELION_MULTIBODY_HOST_MEM=2: compact body mask does not expand to the original bits");
+		std::cout << " [RELION_MULTIBODY_HOST_MEM=2] compact body mask bit-exact: box " << XSIZE(box) << "x" << YSIZE(box) << "x" << ZSIZE(box)
 		          << " of " << XSIZE(mask) << "x" << YSIZE(mask) << "x" << ZSIZE(mask) << std::endl;
 	}
 	mask.moveFrom(box);
@@ -1581,7 +1592,31 @@ void MlModel::recomputeOverlapMask(int imask, MultidimArray<RFLOAT> &out) const
 		ov_p[n] = ob_p[n] - ov_p[n];
 }
 
+// RELION_MULTIBODY_HOST_MEM=2: compare a full-grid mask view with the stock copy kept by initialiseBodies
+static void checkBodyMaskView(const MultidimArray<RFLOAT> &v, const std::vector<MultidimArray<RFLOAT> > &ref, int imask)
+{
+	if (imask < 0 || imask >= (int)ref.size() || MULTIDIM_SIZE(ref[imask]) == 0)
+		return;
+	const MultidimArray<RFLOAT> &r = ref[imask];
+	if (!v.sameShape(r) || STARTINGZ(v) != STARTINGZ(r) || STARTINGY(v) != STARTINGY(r) || STARTINGX(v) != STARTINGX(r) ||
+	    std::memcmp(MULTIDIM_ARRAY(v), MULTIDIM_ARRAY(r), MULTIDIM_SIZE(r) * sizeof(RFLOAT)) != 0)
+		REPORT_ERROR("RELION_MULTIBODY_HOST_MEM=2: body mask " + integerToString(imask) + " differs from the stock mask");
+	// One line per process when the first check passes, then every 1000th, so the log shows the checks ran
+	static std::atomic<long> n_ok(0);
+	const long n = ++n_ok;
+	if (n == 1 || n % 1000 == 0)
+		std::cout << " [RELION_MULTIBODY_HOST_MEM=2] body mask views bit-identical to the stock masks: " << n << std::endl;
+}
+
 const MultidimArray<RFLOAT> &MlModel::bodyMaskFull(int imask, MultidimArray<RFLOAT> &scratch) const
+{
+	const MultidimArray<RFLOAT> &v = bodyMaskFullView(imask, scratch);
+	if (multibodyHostMemMode() == 2)
+		checkBodyMaskView(v, masks_bodies_ref, imask);
+	return v;
+}
+
+const MultidimArray<RFLOAT> &MlModel::bodyMaskFullView(int imask, MultidimArray<RFLOAT> &scratch) const
 {
 	const char kind = bodyMaskKind(imask);
 	if (kind == 2)
@@ -1622,6 +1657,8 @@ void MlModel::initialiseBodies(FileName fn_masks, FileName fn_root_out, bool als
 	masks_bodies_f.resize(MD.numberOfObjects());
 	mask_recipe_i.assign(MD.numberOfObjects(), -1);
 	mask_recipe_o.assign(MD.numberOfObjects(), -1);
+	masks_bodies_ref.clear();
+	masks_bodies_ref.resize(MD.numberOfObjects());
 	body_mask_full_zdim = body_mask_full_ydim = body_mask_full_xdim = 0; // set again by the first compactBodyMask()
 	com_bodies.resize(MD.numberOfObjects());
 	rotate_direction_bodies.resize(MD.numberOfObjects());
@@ -1647,6 +1684,8 @@ void MlModel::initialiseBodies(FileName fn_masks, FileName fn_root_out, bool als
 
 		Imask().setXmippOrigin();
 		masks_bodies[nr_bodies] = Imask();
+		if (compact_body_masks && multibodyHostMemMode() == 2)
+			masks_bodies_ref[nr_bodies] = Imask();
 		if (compact_body_masks && !norm_body_mask_overlap)
 		{
 			compactBodyMask(masks_bodies[nr_bodies]);
@@ -1866,7 +1905,11 @@ void MlModel::initialiseBodies(FileName fn_masks, FileName fn_root_out, bool als
 		}
 		if (compact_body_masks)
 			for (int ibody = 0; ibody < nr_bodies; ibody++)
+			{
+				if (multibodyHostMemMode() == 2)
+					masks_bodies_ref[ibody] = masks_bodies[ibody]; // the normalised masks are the stock ones here
 				compactBodyMask(masks_bodies[ibody]);
+			}
 
 #ifdef DEBUG_OVERLAP
 		for (int ibody = 0; ibody < nr_bodies; ibody++)
@@ -1949,6 +1992,7 @@ void MlModel::initialiseBodies(FileName fn_masks, FileName fn_root_out, bool als
 						{
 							// I102: keep only the recipe; recomputing must reproduce this mask bit for bit
 							const int e = (int)masks_bodies.size();
+							masks_bodies_ref.push_back(multibodyHostMemMode() == 2 ? overlap_mask : MultidimArray<RFLOAT>());
 							masks_bodies.push_back(MultidimArray<RFLOAT>());
 							masks_bodies_f.push_back(MultidimArray<float>());
 							mask_kind.push_back(2);
@@ -1960,10 +2004,12 @@ void MlModel::initialiseBodies(FileName fn_masks, FileName fn_root_out, bool als
 								STARTINGZ(chk) == STARTINGZ(overlap_mask) && STARTINGY(chk) == STARTINGY(overlap_mask) &&
 								STARTINGX(chk) == STARTINGX(overlap_mask) &&
 								std::memcmp(MULTIDIM_ARRAY(chk), MULTIDIM_ARRAY(overlap_mask), MULTIDIM_SIZE(chk) * sizeof(RFLOAT)) == 0;
+							if (!same && multibodyHostMemMode() == 2)
+								REPORT_ERROR("RELION_MULTIBODY_HOST_MEM=2: overlap mask not reproduced bit for bit on recomputation");
 							if (!same)
 							{
 								if (rank == 0)
-									std::cerr << " WARNING: I102 overlap mask " << ibody + 1 << "/" << obody + 1
+									std::cerr << " WARNING: multi-body overlap mask " << ibody + 1 << "/" << obody + 1
 									          << " not reproduced bit for bit on recomputation; keeping a stored copy" << std::endl;
 								mask_kind[e] = 0;
 								mask_recipe_i[e] = mask_recipe_o[e] = -1;
@@ -1972,7 +2018,10 @@ void MlModel::initialiseBodies(FileName fn_masks, FileName fn_root_out, bool als
 							}
 						}
 						else
+						{
 							masks_bodies.push_back(overlap_mask);
+							masks_bodies_ref.push_back(MultidimArray<RFLOAT>());
+						}
 						// And keep track of which ibody this entry belonged to
 						pointer_body_overlap_inv.push_back(obody);
 

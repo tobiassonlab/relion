@@ -62,25 +62,30 @@
 #endif
 
 // I102: multi-body host-memory helpers.
-//  - RELION_I102_PPREF_RELEASE=0 keeps the stock lifetime of the host projectors (PPref).
-//  - RELION_I102_MEMLOG=1 prints one "I102_MEM" line per rank and phase (RSS, HWM and the main model arrays).
+//  - RELION_MULTIBODY_HOST_MEM=0 keeps the stock lifetime of the host projectors (PPref); 1 (default) and 2 release them
+//    early (see MlModel::multibodyHostMemMode()).
+//  - RELION_MULTIBODY_HOST_MEM_LOG=1 prints one "I102_MEM" line per rank and phase (RSS, HWM and the main model
+//    arrays); =2 also prints an FNV-1a hash of every host projector ("I102_PPREF_HASH") to compare runs.
 static bool i102PprefRelease()
 {
-	static const bool on = []() { const char *e = getenv("RELION_I102_PPREF_RELEASE"); return !(e != NULL && e[0] == '0'); }();
-	return on;
+	return MlModel::multibodyHostMemMode() >= 1;
+}
+
+static int i102LogLevel()
+{
+	static const int lvl = []() { const char *e = getenv("RELION_MULTIBODY_HOST_MEM_LOG"); return (e != NULL) ? atoi(e) : 0; }();
+	return lvl;
 }
 
 static bool i102MemLogOn()
 {
-	static const bool on = []() { const char *e = getenv("RELION_I102_MEMLOG"); return (e != NULL && e[0] == '1'); }();
-	return on;
+	return i102LogLevel() >= 1;
 }
 
-// RELION_I102_CHECK=1: FNV-1a hash of every host projector, to compare arms with and without compact masks.
+// RELION_MULTIBODY_HOST_MEM_LOG=2: FNV-1a hash of every host projector, to compare runs with and without compact masks.
 static void i102PprefHash(int rank, int iter, const MlModel &model)
 {
-	static const bool on = []() { const char *e = getenv("RELION_I102_CHECK"); return (e != NULL && e[0] == '1'); }();
-	if (!on)
+	if (i102LogLevel() < 2)
 		return;
 	for (size_t e = 0; e < model.PPref.size(); e++)
 	{

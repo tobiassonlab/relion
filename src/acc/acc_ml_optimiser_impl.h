@@ -1986,6 +1986,8 @@ void getFourierTransformsAndCtfs(long int part_id,
 					// The following line gets the correct pointer to account for overlap in the bodies
 					int oobody = DIRECT_A2D_ELEM(baseMLO->mymodel.pointer_body_overlap, ibody, obody);
 					Projector &proj_oob = baseMLO->mymodel.PPref[oobody];
+					if (MULTIDIM_SIZE(proj_oob.data) == 0) // I102: entries read here are never released early
+						REPORT_ERROR("BUG: host projector " + integerToString(oobody) + " was released but is needed for the other-body subtraction");
 					const RFLOAT oridim_f = (RFLOAT)baseMLO->image_full_size[optics_group];
 
 					if (use_mb_cache && !accMLO->shiftsIs3D && !accMLO->dataIs3D &&
