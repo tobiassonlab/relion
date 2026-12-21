@@ -54,6 +54,67 @@
 #include <limits>
 #include <exception>
 
+// I102: multi-body host-memory helpers.
+//  - RELION_I102_PPREF_RELEASE=0 keeps the stock lifetime of the host projectors (PPref).
+//  - RELION_I102_MEMLOG=1 prints one "I102_MEM" line per rank and phase (RSS, HWM and the main model arrays).
+static bool i102PprefRelease()
+{
+	static const bool on = []() { const char *e = getenv("RELION_I102_PPREF_RELEASE"); return !(e != NULL && e[0] == '0'); }();
+	return on;
+}
+
+static bool i102MemLogOn()
+{
+	static const bool on = []() { const char *e = getenv("RELION_I102_MEMLOG"); return (e != NULL && e[0] == '1'); }();
+	return on;
+}
+
+// RELION_I102_CHECK=1: FNV-1a hash of every host projector, to compare arms with and without compact masks.
+static void i102PprefHash(int rank, int iter, const MlModel &model)
+{
+	static const bool on = []() { const char *e = getenv("RELION_I102_CHECK"); return (e != NULL && e[0] == '1'); }();
+	if (!on)
+		return;
+	for (size_t e = 0; e < model.PPref.size(); e++)
+	{
+		const unsigned char *p = (const unsigned char *)MULTIDIM_ARRAY(model.PPref[e].data);
+		const size_t nb = (size_t)MULTIDIM_SIZE(model.PPref[e].data) * sizeof(Complex);
+		unsigned long long h = 1469598103934665603ULL;
+		for (size_t k = 0; k < nb; k++)
+		{
+			h ^= p[k];
+			h *= 1099511628211ULL;
+		}
+		printf("I102_PPREF_HASH rank=%d iter=%d entry=%d bytes=%zu fnv=%016llx\n", rank, iter, (int)e, nb, h);
+	}
+	fflush(stdout);
+}
+
+static void i102MemLog(int rank, int iter, const char *phase, const MlModel &model, const MlWsumModel &wsum)
+{
+	if (!i102MemLogOn())
+		return;
+	long rss_kb = -1, hwm_kb = -1;
+	std::ifstream st("/proc/self/status");
+	std::string line;
+	while (std::getline(st, line))
+	{
+		if (line.compare(0, 6, "VmRSS:") == 0) rss_kb = atol(line.c_str() + 6);
+		else if (line.compare(0, 6, "VmHWM:") == 0) hwm_kb = atol(line.c_str() + 6);
+	}
+	double masks = 0., iref = 0., ppref = 0., bpref = 0.;
+	masks = model.bodyMaskBytes();
+	for (size_t i = 0; i < model.Iref.size(); i++) iref += (double)MULTIDIM_SIZE(model.Iref[i]) * sizeof(RFLOAT);
+	for (size_t i = 0; i < model.PPref.size(); i++) ppref += (double)MULTIDIM_SIZE(model.PPref[i].data) * sizeof(Complex);
+	for (size_t i = 0; i < wsum.BPref.size(); i++)
+		bpref += (double)MULTIDIM_SIZE(wsum.BPref[i].data) * sizeof(Complex) + (double)MULTIDIM_SIZE(wsum.BPref[i].weight) * sizeof(RFLOAT);
+	const double MiB = 1024. * 1024.;
+	printf("I102_MEM rank=%d iter=%d phase=%s rss_MiB=%ld hwm_MiB=%ld masks_MiB=%.0f iref_MiB=%.0f ppref_MiB=%.0f bpref_alloc_MiB=%.0f n_masks=%d n_ppref=%d\n",
+	       rank, iter, phase, rss_kb / 1024, hwm_kb / 1024, masks / MiB, iref / MiB, ppref / MiB, bpref / MiB,
+	       (int)model.masks_bodies.size(), (int)model.PPref.size());
+	fflush(stdout);
+}
+
 //#define PRINT_GPU_MEM_INFO
 //#define DEBUG
 //#define DEBUG_MPIEXP2
@@ -1008,6 +1069,8 @@ will still yield good performance and possibly a more stable execution. \n" << s
 		MlOptimiser::write(DO_WRITE_SAMPLING, DONT_WRITE_DATA, DO_WRITE_OPTIMISER, DO_WRITE_MODEL, node->rank);
 	}
 
+	i102MemLog(node->rank, iter, "init", mymodel, wsum_model);
+
 #ifdef DEBUG
     std::cerr<<"MlOptimiserMpi::initialise Done"<<std::endl;
 #endif
@@ -1667,7 +1730,33 @@ void MlOptimiserMpi::expectation()
 			HANDLE_ERROR(accGPUSetDevice(did));
 			HANDLE_ERROR(accGPUDeviceSynchronize());
 		}
+
+		i102MemLog(node->rank, iter, "exp_setup", mymodel, wsum_model);
+		i102PprefHash(node->rank, iter, mymodel);
+#ifdef _CUDA_ENABLED
+		// I102: in multi-body runs every bundle now holds the body projectors (PPref[0..nr_bodies-1]) on the GPU.
+		// The host copy of a body projector is only read again by the host other-body subtraction, which reads
+		// PPref[pointer_body_overlap(ibody, obody)] for ibody != obody. Release the host copies nobody reads.
+		if (i102PprefRelease() && mymodel.nr_bodies > 1 && !accDataBundles.empty())
+		{
+			const int n_ppref = (int)mymodel.PPref.size();
+			std::vector<bool> host_read(n_ppref, false);
+			for (int ib = 0; ib < mymodel.nr_bodies; ib++)
+				for (int ob = 0; ob < mymodel.nr_bodies; ob++)
+					if (ib != ob)
+					{
+						const int e = DIRECT_A2D_ELEM(mymodel.pointer_body_overlap, ib, ob);
+						if (e >= 0 && e < n_ppref)
+							host_read[e] = true;
+					}
+			const int n_uploaded = std::min(mymodel.nr_bodies, n_ppref);
+			for (int e = 0; e < n_uploaded; e++)
+				if (!host_read[e])
+					mymodel.PPref[e].data.clear();
+		}
+#endif
 	}
+	i102MemLog(node->rank, iter, "exp_upload", mymodel, wsum_model);
 
 	// Ensure all follower ranks have finished fixed-size projector/backprojector allocation
 	// before sampling free VRAM on shared GPUs (collective across ALL ranks including leader).
@@ -2395,10 +2484,18 @@ void MlOptimiserMpi::expectation()
 			}
 //		TODO: define MPI_COMM_SLAVES!!!!	MPI_Barrier(node->MPI_COMM_SLAVES);
 			i85FinishNoiseGrids(node->rank);
+			i102MemLog(node->rank, iter, "exp_loopend", mymodel, wsum_model);
 
 #if defined _CUDA_ENABLED || defined _HIP_ENABLED
 			if (do_gpu)
 			{
+				// I102: the host projectors are not read after the particle loop (stock clears them at the end of
+				// expectation). Release them before the device back-projectors are downloaded into BPref, so the
+				// two never have to be resident at the same time.
+				if (i102PprefRelease())
+					for (size_t iclass = 0; iclass < mymodel.PPref.size(); iclass++)
+						mymodel.PPref[iclass].data.clear();
+
 				for (int i = 0; i < accDataBundles.size(); i ++)
 				{
 #ifdef TIMING
@@ -2716,6 +2813,7 @@ void MlOptimiserMpi::expectation()
 		for (size_t iclass = 0; iclass < mymodel.PPref.size(); iclass++)
 			mymodel.PPref[iclass].data.clear();
 	}
+	i102MemLog(node->rank, iter, "exp_end", mymodel, wsum_model);
 
 
 #ifdef DEBUG
@@ -4776,9 +4874,10 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 			getFSC(FT1, FT2, fsc_unmasked);
 
 			const MultidimArray<RFLOAT> *Imask_ptr = NULL;
+			MultidimArray<RFLOAT> body_mask_view; // full-grid view of a compactly stored body mask (I102)
 			if (mymodel.nr_bodies > 1)
 			{
-				Imask_ptr = &mymodel.masks_bodies[ibody];
+				Imask_ptr = &mymodel.bodyMaskFull(ibody, body_mask_view);
 			}
 			else
 			{
@@ -5837,6 +5936,7 @@ void MlOptimiserMpi::iterate()
 #endif
 
 		MPI_Barrier(MPI_COMM_WORLD);
+		i102MemLog(node->rank, iter, "combine", mymodel, wsum_model);
 
 		// Pre-reconstruction half-set gauge lock for experimental deep joint pose+scale:
 		// Rescale each half-set's BPref strictly by its own independent half-set mean(alpha)
@@ -5922,7 +6022,10 @@ void MlOptimiserMpi::iterate()
 			// Sjors 27-oct-2015
 			// Calculate gold-standard FSC curve
 			if (do_phase_random_fsc && (fn_mask != "None" || mymodel.nr_bodies > 1) )
+			{
 				reconstructUnregularisedMapAndCalculateSolventCorrectedFSC();
+				i102MemLog(node->rank, iter, "fsc", mymodel, wsum_model);
+			}
 			else
 				compareTwoHalves();
 #ifdef DEBUG
@@ -5985,6 +6088,7 @@ void MlOptimiserMpi::iterate()
 #endif
 
 		maximization();
+		i102MemLog(node->rank, iter, "maximization", mymodel, wsum_model);
 
 		// Make sure all nodes have the same resolution, set the data_vs_prior array from half1 also for half2
 		// Because there is an if-statement on ave_Pmax to set the image size, also make sure this one is the same for both halves

@@ -106,7 +106,27 @@ public:
 	std::vector<MultidimArray<Complex> > Igrad2;
 
 	// Vector with masks for all bodies in multi-body refinement
+	// (base masks first, then the overlap variants; see initialiseBodies)
 	std::vector<MultidimArray<RFLOAT> > masks_bodies;
+
+	// Compact body-mask storage (relion_refine only, see compact_body_masks): when enabled,
+	// each masks_bodies entry holds only the bounding box of its non-zero voxels (logical
+	// origin kept). Always read masks through bodyMaskFull(), which restores the full grid
+	// bit for bit (every voxel outside the box is +0.0 in the uncompacted mask).
+	static bool compact_body_masks;
+	long int body_mask_full_zdim, body_mask_full_ydim, body_mask_full_xdim;
+	long int body_mask_full_zinit, body_mask_full_yinit, body_mask_full_xinit;
+	// Storage kind of each masks_bodies entry under compact_body_masks (empty = all kind 0):
+	//  0 = double array in masks_bodies (full grid or bounding box),
+	//  1 = bounding box held as float in masks_bodies_f (only when every value converts back to the same double:
+	//      masks read from float MRC files; resampled masks often have tiny non-zero values on the whole grid,
+	//      where the bounding box alone saves nothing),
+	//  2 = overlap variant not stored at all: bodyMaskFull() recomputes it with the stock initialiseBodies
+	//      arithmetic from (mask_recipe_i, mask_recipe_o); initialiseBodies verifies the recomputation bit for bit
+	//      and keeps a stored copy instead if it differs.
+	std::vector<char> mask_kind;
+	std::vector<MultidimArray<float> > masks_bodies_f;
+	std::vector<int> mask_recipe_i, mask_recipe_o;
 
 	// Vector with center-of-mass coordinates for all bodies in multi-body refinement
 	std::vector<Matrix1D<RFLOAT> > com_bodies;
@@ -263,6 +283,8 @@ public:
 		avg_norm_correction(0),
 		sigma2_offset(0),
 		tau2_fudge_factor(0),
+		body_mask_full_zdim(0), body_mask_full_ydim(0), body_mask_full_xdim(0),
+		body_mask_full_zinit(0), body_mask_full_yinit(0), body_mask_full_xinit(0),
 		orientational_prior_mode(0),
 		sigma2_rot(0),
 		sigma2_tilt(0),
@@ -336,6 +358,12 @@ public:
 			Igrad1 = MD.Igrad1;
 			Igrad2 = MD.Igrad2;
 			masks_bodies = MD.masks_bodies;
+			mask_kind = MD.mask_kind;
+			masks_bodies_f = MD.masks_bodies_f;
+			mask_recipe_i = MD.mask_recipe_i;
+			mask_recipe_o = MD.mask_recipe_o;
+			body_mask_full_zdim = MD.body_mask_full_zdim; body_mask_full_ydim = MD.body_mask_full_ydim; body_mask_full_xdim = MD.body_mask_full_xdim;
+			body_mask_full_zinit = MD.body_mask_full_zinit; body_mask_full_yinit = MD.body_mask_full_yinit; body_mask_full_xinit = MD.body_mask_full_xinit;
 			com_bodies = MD.com_bodies;
 			orient_bodies = MD.orient_bodies;
 			sigma_tilt_bodies = MD.sigma_tilt_bodies;
@@ -382,6 +410,11 @@ public:
 		Igrad1.clear();
 		Igrad2.clear();
 		masks_bodies.clear();
+		mask_kind.clear();
+		masks_bodies_f.clear();
+		mask_recipe_i.clear();
+		mask_recipe_o.clear();
+		body_mask_full_zdim = body_mask_full_ydim = body_mask_full_xdim = 0;
 		com_bodies.clear();
 		orient_bodies.clear();
 		sigma_tilt_bodies.clear();
@@ -455,6 +488,19 @@ public:
 
 	/** Read in the binary masks provided by the user and then make a soft edge on those */
 	void initialiseBodies(FileName fn_masks, FileName fn_root_out, bool also_initialise_rest = false, int rank = 0);
+
+	// Compact body-mask storage (see compact_body_masks)
+	void compactBodyMask(MultidimArray<RFLOAT> &mask);
+	// Move masks_bodies[imask] into float storage (kind 1) if that is exact; returns true if it did
+	bool floatBodyMask(int imask);
+	// Recompute overlap variant imask (kind 2) into out, with the arithmetic of initialiseBodies
+	void recomputeOverlapMask(int imask, MultidimArray<RFLOAT> &out) const;
+	char bodyMaskKind(int imask) const { return (imask >= 0 && imask < (int)mask_kind.size()) ? mask_kind[imask] : 0; }
+	// Host bytes held by all body masks (any storage kind)
+	double bodyMaskBytes() const;
+	bool bodyMaskIsCompact(int imask) const;
+	// Full-grid view of masks_bodies[imask]: the stored array itself, or scratch filled bit-exactly from the compact copy
+	const MultidimArray<RFLOAT> &bodyMaskFull(int imask, MultidimArray<RFLOAT> &scratch) const;
 
 	/** Write out a Bild file with the COMs and directions or rotation for each body */
 	void writeBildFileBodies(FileName fn_bild);
