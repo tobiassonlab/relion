@@ -45,9 +45,22 @@ struct Body
 	double rmax2;                          // r_max_ref_2 of project() (an int there)
 	cudaTextureObject_t re, im;            // point-filtered real / imaginary arrays of the device projector
 	cudaTextureObject_t cplx;              // point-filtered K1 interleaved copy (same values); used when non-zero
+	// I103: compact copy of an overlap projector (MlDeviceBundle::I103Packed); used when pk != NULL. Row (z, y) holds
+	// x = 0 .. pkLen[row]-1 at pk[pkOff[row]]; every voxel beyond is +0.0 in the full map, so fetches equal the texture.
+	const float2 *pk;
+	const unsigned long long *pkOff;
+	const unsigned *pkLen;
 	int xdim, ydim, zdim, yinit, zinit;
 	int noshift;
 };
+
+// I103: one voxel of a compact overlap projector (x, y, z are array indices, already bounds-checked against the map).
+static __device__ __forceinline__ float2 pk_voxel(const Body &b, int x, int y, int z)
+{
+	const size_t r = (size_t)z * (size_t)b.ydim + (size_t)y;
+	const unsigned len = __ldg(b.pkLen + r);
+	return ((unsigned)x < len) ? __ldg(b.pk + (size_t)__ldg(b.pkOff + r) + (size_t)x) : make_float2(0.f, 0.f);
+}
 
 struct Bodies
 {
@@ -103,13 +116,24 @@ static __global__ void obody_sum(double *__restrict__ out, int Y, int X, Bodies 
 				z0 -= b.zinit;
 				if (!(x0 < 0 || x0 + 1 >= b.xdim || y0 < 0 || y0 + 1 >= b.ydim || z0 < 0 || z0 + 1 >= b.zdim))
 				{
-					const float X0 = x0 + 0.5f, X1 = x0 + 1.5f, Y0 = y0 + 0.5f, Y1 = y0 + 1.5f, Z0 = z0 + 0.5f, Z1 = z0 + 1.5f;
+					float2 d000, d001, d010, d011, d100, d101, d110, d111;
+					if (b.pk != NULL)
+					{
+						d000 = pk_voxel(b, x0, y0, z0);         d001 = pk_voxel(b, x0 + 1, y0, z0);
+						d010 = pk_voxel(b, x0, y0 + 1, z0);     d011 = pk_voxel(b, x0 + 1, y0 + 1, z0);
+						d100 = pk_voxel(b, x0, y0, z0 + 1);     d101 = pk_voxel(b, x0 + 1, y0, z0 + 1);
+						d110 = pk_voxel(b, x0, y0 + 1, z0 + 1); d111 = pk_voxel(b, x0 + 1, y0 + 1, z0 + 1);
+					}
+					else
+					{
+						const float X0 = x0 + 0.5f, X1 = x0 + 1.5f, Y0 = y0 + 0.5f, Y1 = y0 + 1.5f, Z0 = z0 + 0.5f, Z1 = z0 + 1.5f;
 #define I72_V(X, Y, Z) (b.cplx ? tex3D<float2>(b.cplx, X, Y, Z) : make_float2(tex3D<float>(b.re, X, Y, Z), tex3D<float>(b.im, X, Y, Z)))
-					const float2 d000 = I72_V(X0, Y0, Z0), d001 = I72_V(X1, Y0, Z0);
-					const float2 d010 = I72_V(X0, Y1, Z0), d011 = I72_V(X1, Y1, Z0);
-					const float2 d100 = I72_V(X0, Y0, Z1), d101 = I72_V(X1, Y0, Z1);
-					const float2 d110 = I72_V(X0, Y1, Z1), d111 = I72_V(X1, Y1, Z1);
+						d000 = I72_V(X0, Y0, Z0); d001 = I72_V(X1, Y0, Z0);
+						d010 = I72_V(X0, Y1, Z0); d011 = I72_V(X1, Y1, Z0);
+						d100 = I72_V(X0, Y0, Z1); d101 = I72_V(X1, Y0, Z1);
+						d110 = I72_V(X0, Y1, Z1); d111 = I72_V(X1, Y1, Z1);
 #undef I72_V
+					}
 					const double x00r = I72_LI(fx, (double)d000.x, (double)d001.x), x00i = I72_LI(fx, (double)d000.y, (double)d001.y);
 					const double x01r = I72_LI(fx, (double)d100.x, (double)d101.x), x01i = I72_LI(fx, (double)d100.y, (double)d101.y);
 					const double x10r = I72_LI(fx, (double)d010.x, (double)d011.x), x10i = I72_LI(fx, (double)d010.y, (double)d011.y);

@@ -44,6 +44,42 @@ public:
 
 	int rank_shared_count;
 
+	// I103: device copies of the multi-body overlap projectors (PPref[nr_bodies..]) for the I72-G1 GPU other-body
+	// sum, in a compact layout: row (z, y) keeps x = 0 .. len-1, where len is one past the last voxel whose double
+	// value is not +0.0. Every voxel beyond is +0.0f in the full (texture) copy too, so fetches return identical values
+	// while the zero corners of the Fourier box (about half of it) take no memory. Body entries stay empty: the body
+	// projectors are the textures in `projectors`.
+	struct I103Packed
+	{
+		float2 *d;
+		unsigned long long *off;
+		unsigned *len;
+		int xdim, ydim, zdim, yinit, zinit;
+		size_t bytes;
+		I103Packed() : d(NULL), off(NULL), len(NULL), xdim(0), ydim(0), zdim(0), yinit(0), zinit(0), bytes(0) {}
+	};
+	std::vector<I103Packed> i103Pk;
+	const I103Packed *i103Packed(int e) const
+	{
+		return (e >= 0 && e < (int)i103Pk.size() && i103Pk[e].d != NULL) ? &i103Pk[e] : NULL;
+	}
+	// RELION_I103_OVERLAP_UPLOAD: 0 = body projectors only (stock), 1 = compact overlap copies (default),
+	// 2 = overlap variants as full textures, 3 = both, with a per-call bit comparison of the two GPU sums.
+	static int i103Mode();
+	static void i103CheckCount(bool equal);
+	// Upload the compact overlap copies if they fit next to everything already allocated on this GPU, leaving room for
+	// the E-step pool of `threads` worker threads on this device. Call once all fixed-size objects of every follower
+	// sharing the GPU exist (MPI: after the post-setup barrier).
+	void i103UploadOverlap(int threads);
+	// Pool reserve for the E-step: the pool peak recorded for this device in an earlier iteration, scaled to the
+	// current image size, else a model fitted on Ada (128 MiB + 1.25 KiB per thread and full-size pixel); >= 1 GiB.
+	size_t i103PoolReserve(int threads) const;
+	// Record this bundle's pool peak at the end of the E-step (feeds i103PoolReserve in later iterations).
+	void i103NotePoolPeak() const;
+	void i103FreeOverlap();
+	size_t i103OverlapBytes() const;
+	int i103FullSize() const;
+
 	bool haveWarnedRefinementMem;
 
 	// Opaque per-iteration GPU cache for --skip_align (cleared before allocator leak checks & in destructor)
@@ -103,6 +139,8 @@ public:
 	size_t checkFixedSizedObjects(int shares);
 	void setupFixedSizedObjects();
 	void setupTunableSizedObjects(size_t allocationSize);
+	// I103: number of PPref entries to upload (multi-body: body projectors, plus the overlap variants when they fit)
+	unsigned i103ProjectorCount();
 	void uploadProjectors(const std::vector<bool> *skip_direct_uploaded = NULL);
 	void rebuildCoarseProjectionPlans();
 	void prepareForNextIteration(const std::vector<bool> *uploaded_gpu_direct = NULL);
@@ -152,6 +190,7 @@ public:
 #ifdef RELION_CUDA_FLOAT2_TEX
 		clearLayered2DProjector();
 #endif
+		i103FreeOverlap();
 		projectors.clear();
 		backprojectors.clear();
 		coarseProjectionPlans.clear();
