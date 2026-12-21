@@ -92,6 +92,7 @@ Several opt-in algorithmic extensions (`--per_particle_scale`, `--dynamic_automa
 ### Public Benchmark Datasets
 - **EMPIAR-10028** (*Plasmodium falciparum* 80S Ribosome, `360px`, 105,247 particles): Wong, W., Bai, X. C., Brown, A., Fernandez, I. S., Hanssen, E., Condron, M., Tan, Y. H., Baum, J., & Scheres, S. H. W. (2014). Cryo-EM structure of the *Plasmodium falciparum* 80S ribosome bound to the anti-protozoan drug emetine. *eLife* 3, e03080. https://doi.org/10.7554/eLife.03080 (EMPIAR accession `10028`).
 - **EMPIAR-10204** (Beta-Galactosidase / RELION 5.0 Single-Particle Tutorial subset, `256px`, 24 JEOL CRYO ARM 200 K2 movies, `0.885 A/px`, 4,760 particles): Kato, T., Terahara, N., & Namba, K. (2018). The first reconstruction of beta-galactosidase solved by cryoARM200. EMPIAR accession `10204`, https://doi.org/10.6019/EMPIAR-10204 (EMDB `EMD-6840`).
+- **EMPIAR-10180** (Pre-catalytic spliceosome B complex, 327,490 particles, 4-body Multi-Body `flex_analyse` benchmark): Plaschka, C., Lin, P.-C., & Nagai, K. (2017). Structure of a pre-catalytic spliceosome. *Nature* 546, 617-621. https://doi.org/10.1038/nature22799 (EMPIAR accession `10180`).
 
 ### Open-Source Optimization & AI Development Credits
 - **`genisvalentin/relion`** (GPL-2.0): Genis Valentin & contributors (`relion-opt-v16` @ `8f018c20` and `feature/cpu-polishing` PR #2). https://github.com/genisvalentin/relion

@@ -20,6 +20,7 @@
 
 
 #include "src/gui_mainwindow.h"
+#include "src/local_cache.h"
 
 #define STR_HELPER(x) #x
 #define STR(x) STR_HELPER(x)
@@ -443,11 +444,42 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 		menubar->add("Jobs/Harshly clean all jobs",  FL_ALT+'h', cb_harshly_clean_all_jobs, this);
 	}
 
+	// Load persisted workstation local NVMe cache path if unset in environment
+	relion_neon::loadPersistedLocalCacheSettings();
+	relion_cache::reloadConfig();
+
+	// Non-intrusive NFS/SMB slow-storage advisor (stdout info only, never blocks X11/automation)
+	if (relion_cache::isRemotePath(".", /*ignore_force=*/true))
+	{
+		const bool cache_ready = !relion_cache::getCacheDir().empty();
+		const char *sdir = getenv("RELION_SCRATCH_DIR");
+		if (!cache_ready && (sdir == NULL || sdir[0] == '\0'))
+		{
+			std::cout << " [RELION-5 Neon Storage Advisor] Project directory resides on remote storage ("
+			          << relion_cache::describePathFilesystem(".")
+			          << ") with no active local NVMe cache configured.\n"
+			          << "   Tip: Open Neon -> Storage and Cache -> Set Local NVMe Cache Directory "
+			          << "(or export RELION_LOCAL_CACHE_DIR) for automatic lazy NVMe caching across all jobs,\n"
+			          << "   or configure Compute -> Copy particles to scratch directory for legacy scratch." << std::endl;
+		}
+	}
+
 	// RELION-5 Neon ergonomic controls (env vars + standard other_args flags + UI scale)
+	menubar->add("Neon/Storage and Cache/Set Local NVMe Cache Directory...", 0, cb_neon_set_local_cache_dir, this);
+	menubar->add("Neon/Storage and Cache/Set Local Cache Limit (GiB)...", 0, cb_neon_set_local_cache_gb, this, FL_MENU_DIVIDER);
+	menubar->add("Neon/Storage and Cache/Cache Mode: Auto on NFS (Default)", 0, cb_neon_set_local_cache_mode, this, FL_MENU_RADIO);
+	menubar->add("Neon/Storage and Cache/Cache Mode: Off (Legacy Scratch Only)", 0, cb_neon_set_local_cache_mode, this, FL_MENU_RADIO);
+	menubar->add("Neon/Storage and Cache/Cache Mode: Live Self-Check (=2)", 0, cb_neon_set_local_cache_mode, this, FL_MENU_RADIO | FL_MENU_DIVIDER);
+	menubar->add("Neon/Storage and Cache/Async 3D Checkpoints (Default: On)", 0, cb_neon_toggle_async_3d_write, this, FL_MENU_TOGGLE);
+	menubar->add("Neon/Storage and Cache/1-Movie Look-Ahead Prefetch (Default: On)", 0, cb_neon_toggle_movie_prefetch, this, FL_MENU_TOGGLE);
+	menubar->add("Neon/Storage and Cache/Local-Staged Parallel NFS Output (Default: On)", 0, cb_neon_toggle_local_stage_out, this, FL_MENU_TOGGLE | FL_MENU_DIVIDER);
+	menubar->add("Neon/Storage and Cache/Show Storage and Cache Status...", 0, cb_neon_show_storage_status, this);
+
 	menubar->add("Neon/Blush/Persistent GPU Daemon (Default: On)", 0, cb_neon_toggle_blush_daemon, this, FL_MENU_TOGGLE);
 	menubar->add("Neon/Blush/Keep Blush Temp Files (Debug)", 0, cb_neon_toggle_blush_keep_files, this, FL_MENU_TOGGLE);
 	menubar->add("Neon/Blush/torch.compile (Experimental)", 0, cb_neon_toggle_blush_compile, this, FL_MENU_TOGGLE | FL_MENU_DIVIDER);
 	menubar->add("Neon/Blush/Precision: FP32 Lossless (Default)", 0, cb_neon_set_blush_precision, this, FL_MENU_RADIO);
+	menubar->add("Neon/Blush/Precision: Auto (Microbenchmarked)", 0, cb_neon_set_blush_precision, this, FL_MENU_RADIO);
 	menubar->add("Neon/Blush/Precision: BF16 (Experimental)", 0, cb_neon_set_blush_precision, this, FL_MENU_RADIO);
 	menubar->add("Neon/Blush/Precision: FP16 (Experimental)", 0, cb_neon_set_blush_precision, this, FL_MENU_RADIO | FL_MENU_DIVIDER);
 	menubar->add("Neon/Blush/Set Batch Size...", 0, cb_neon_set_blush_batch, this);
@@ -462,7 +494,8 @@ GuiMainWindow::GuiMainWindow(int w, int h, const char* title, FileName fn_pipe,
 	menubar->add("Neon/Version B Tools/Post-Hoc spIsoNet Anisotropy Restore...", 0, cb_neon_preset_posthoc_spisonet, this, FL_MENU_DIVIDER);
 	menubar->add("Neon/Version B Tools/Diagnostics: 3DFSC and Orientation Audit...", 0, cb_neon_preset_diag_orient, this);
 	menubar->add("Neon/Version B Tools/Diagnostics: Class3D Convergence Audit...", 0, cb_neon_preset_diag_class3d, this);
-	menubar->add("Neon/Version B Tools/Diagnostics: Per-Particle Scale Audit...", 0, cb_neon_preset_diag_scale, this, FL_MENU_DIVIDER);
+	menubar->add("Neon/Version B Tools/Diagnostics: Per-Particle Scale Audit...", 0, cb_neon_preset_diag_scale, this);
+	menubar->add("Neon/Version B Tools/Diagnostics: CTF and Tilted-Ice Plane Audit...", 0, cb_neon_preset_diag_ctf, this, FL_MENU_DIVIDER);
 	menubar->add("Neon/Version B Tools/CryoSPARC to STAR (pyem v0.69)...", 0, cb_neon_preset_csparc2star, this);
 
 	menubar->add("Neon/UI Scale/100% (Compact)", 0, cb_neon_set_scale_100, this, FL_MENU_RADIO);
@@ -1081,9 +1114,10 @@ void GuiMainWindow::layoutWidgets(int W, int H)
 
 	// Col 1: Finished jobs + Filter input
 	const int flt_lbl_w = relion_neon::scaled(42);
-	const int hdr1_w = std::max(relion_neon::scaled(88), col_w / 2 - 14);
+	const int hdr1_max = std::max(relion_neon::scaled(64), col_w - flt_lbl_w - 60);
+	const int hdr1_w = std::min(hdr1_max, std::max(relion_neon::scaled(72), col_w / 2 - 14));
 	const int flt_x = col1_x + hdr1_w + flt_lbl_w;
-	const int flt_w = std::max(60, col1_x + col_w - flt_x);
+	const int flt_w = std::max(40, col1_x + col_w - flt_x);
 	if (hdr_finished)
 		hdr_finished->resize(col1_x, content_y, hdr1_w, hdr_h);
 	if (finished_filter_input)
@@ -1215,6 +1249,20 @@ void GuiMainWindow::syncNeonMenuState()
 		}
 	};
 
+	const char *cache_mode_env = getenv("RELION_LOCAL_CACHE");
+	int cache_mode = (cache_mode_env != NULL && cache_mode_env[0] != '\0') ? std::atoi(cache_mode_env) : 1;
+	setToggle("Neon/Storage and Cache/Cache Mode: Auto on NFS (Default)", cache_mode == 1);
+	setToggle("Neon/Storage and Cache/Cache Mode: Off (Legacy Scratch Only)", cache_mode <= 0);
+	setToggle("Neon/Storage and Cache/Cache Mode: Live Self-Check (=2)", cache_mode >= 2);
+
+	auto envDefaultOn = [](const char *name) -> bool {
+		const char *v = getenv(name);
+		return (v == NULL || v[0] == '\0') ? true : (std::atoi(v) > 0);
+	};
+	setToggle("Neon/Storage and Cache/Async 3D Checkpoints (Default: On)", envDefaultOn("RELION_ASYNC_3D_WRITE"));
+	setToggle("Neon/Storage and Cache/1-Movie Look-Ahead Prefetch (Default: On)", envDefaultOn("RELION_MOVIE_PREFETCH"));
+	setToggle("Neon/Storage and Cache/Local-Staged Parallel NFS Output (Default: On)", envDefaultOn("RELION_LOCAL_STAGE_OUT"));
+
 	setToggle("Neon/Blush/Persistent GPU Daemon (Default: On)", !relion_neon::envFlagIsTrue("RELION_BLUSH_NO_DAEMON"));
 	setToggle("Neon/Blush/Keep Blush Temp Files (Debug)", relion_neon::envFlagIsTrue("RELION_BLUSH_KEEP_FILES"));
 	setToggle("Neon/Blush/torch.compile (Experimental)", relion_neon::envFlagIsTrue("RELION_BLUSH_COMPILE"));
@@ -1223,6 +1271,7 @@ void GuiMainWindow::syncNeonMenuState()
 	std::string prec = (prec_env != NULL) ? std::string(prec_env) : "";
 	std::transform(prec.begin(), prec.end(), prec.begin(), [](unsigned char c){ return (char)std::tolower(c); });
 	setToggle("Neon/Blush/Precision: FP32 Lossless (Default)", (prec.empty() || prec == "fp32" || prec == "float32"));
+	setToggle("Neon/Blush/Precision: Auto (Microbenchmarked)", (prec == "auto"));
 	setToggle("Neon/Blush/Precision: BF16 (Experimental)", (prec == "bf16" || prec == "bfloat16"));
 	setToggle("Neon/Blush/Precision: FP16 (Experimental)", (prec == "fp16" || prec == "float16"));
 
@@ -1251,7 +1300,8 @@ static void Gui_Timer_CB(void *userdata)
 	}
 
 	// Update the stdout and stderr windows if we're currently pointing at a running job
-	if (current_job >= 0 && pipeline.processList[current_job].status == PROC_RUNNING)
+	if (current_job >= 0 && current_job < (int)pipeline.processList.size() &&
+	    pipeline.processList[current_job].status == PROC_RUNNING)
 		o->fillStdOutAndErr();
 
 	// Check for job completion if the pipeline has been changed
@@ -1421,7 +1471,7 @@ void GuiMainWindow::fillToAndFromJobLists()
 	input_processes.clear();
 	output_processes.clear();
 
-	if (current_job >= 0)
+	if (current_job >= 0 && current_job < (int)pipeline.processList.size())
 	{
 		// Where do the input nodes come from?
 		for (long int inode = 0; inode < (pipeline.processList[current_job]).inputNodeList.size(); inode++)
@@ -1561,6 +1611,8 @@ void GuiMainWindow::updateJobLists()
 
 void GuiMainWindow::loadJobFromPipeline(int this_job)
 {
+	if (this_job < 0 || this_job >= (int)pipeline.processList.size())
+		return;
 	// Set the "static int" to which job we're currently pointing
 	current_job = this_job;
 	int itype = pipeline.processList[current_job].type;
@@ -1568,36 +1620,42 @@ void GuiMainWindow::loadJobFromPipeline(int this_job)
 	current_browse_directory = pipeline.processList[current_job].name;
 
 	// What type of job is this?
+	bool found_tab = false;
 	for ( int t=0; t<nr_browse_tabs; t++ )
 	{
-		if ( gui_jobwindows[t]->myjob.type == itype )
+		if ( gui_jobwindows[t] != NULL && gui_jobwindows[t]->myjob.type == itype )
+		{
 			browser->value(t+1);
+			found_tab = true;
+			break;
+		}
 	}
 
-	// change GUI to the corresponding jobwindow
-	cb_select_browsegroup_i();
+	if (!found_tab)
+	{
+		fl_message("Warning: job type is not available in this GUI mode (SPA vs Tomo), only updating lower half of the GUI...");
+	}
+	else
+	{
+		// change GUI to the corresponding jobwindow
+		cb_select_browsegroup_i();
 
-	// Re-read the settings for this job and update the values inside the GUI
-	int iwin = (browser->value() - 1);
-	if (gui_jobwindows[iwin]->myjob.read(pipeline.processList[current_job].name, is_main_continue))
-    {
-        gui_jobwindows[iwin]->updateMyGui();
+		// Re-read the settings for this job and update the values inside the GUI
+		int iwin = (browser->value() - 1);
+		if (iwin >= 0 && iwin < nr_browse_tabs && gui_jobwindows[iwin] != NULL &&
+		    gui_jobwindows[iwin]->myjob.read(pipeline.processList[current_job].name, is_main_continue))
+		{
+			gui_jobwindows[iwin]->updateMyGui();
 
-        // If a finished or running job was loaded from the pipeline: set this to be a continuation job
-        // If a scheduled job was loaded, only set is_main_continue to true when it is PROC_SCHEDULED
-        //if (pipeline.processList[current_job].status == PROC_SCHEDULED && !gui_jobwindows[iwin]->myjob.is_continue)
-        //	is_main_continue = false;
-        //else
-        //	is_main_continue = true;
-
-        // Any job loaded from the pipeline will initially be set as a continuation job
-        is_main_continue = true;
-        cb_toggle_continue_i();
-    }
-    else
-    {
-        fl_message("Warning: unrecognised job type, only updating lower half of the GUI...");
-    }
+			// Any job loaded from the pipeline will initially be set as a continuation job
+			is_main_continue = true;
+			cb_toggle_continue_i();
+		}
+		else
+		{
+			fl_message("Warning: unrecognised job type, only updating lower half of the GUI...");
+		}
+	}
 
     // Set the alias in the window
     alias_current_job->value((getJobNameForDisplay(pipeline.processList[current_job])).c_str());
@@ -1683,7 +1741,7 @@ void GuiMainWindow::cb_select_finished_job_i()
 
 	// Show the 'selected' group, hide the others
 	int idx = finished_job_browser->value() - 1;
-	if (idx >= 0) // only if a non-empty line was selected
+	if (idx >= 0 && idx < (int)finished_processes.size()) // only if a non-empty line was selected
 		loadJobFromPipeline(finished_processes[idx]);
 }
 
@@ -1701,7 +1759,7 @@ void GuiMainWindow::cb_select_running_job_i()
 
 	// Show the 'selected' group, hide the others
 	int idx = running_job_browser->value() - 1;
-	if (idx >= 0) // only if a non-empty line was selected
+	if (idx >= 0 && idx < (int)running_processes.size()) // only if a non-empty line was selected
 		loadJobFromPipeline(running_processes[idx]);
 
 }
@@ -1721,7 +1779,7 @@ void GuiMainWindow::cb_select_scheduled_job_i()
 
 	// Show the 'selected' group, hide the others
 	int idx = scheduled_job_browser->value() - 1;
-	if (idx < 0) return;
+	if (idx < 0 || idx >= (int)scheduled_processes.size()) return;
 
 	// only if a non-empty line was selected
 	loadJobFromPipeline(scheduled_processes[idx]);
@@ -1742,7 +1800,7 @@ void GuiMainWindow::cb_select_input_job_i()
 
 	// Show the 'selected' group, hide the others
 	int idx = input_job_browser->value() - 1;
-	if (idx >= 0) // only if a non-empty line was selected
+	if (idx >= 0 && idx < (int)input_processes.size()) // only if a non-empty line was selected
 	{
 		loadJobFromPipeline(input_processes[idx]);
 	}
@@ -1762,7 +1820,7 @@ void GuiMainWindow::cb_select_output_job_i()
 
 	// Show the 'selected' group, hide the others
 	int idx = output_job_browser->value() - 1;
-	if (idx >= 0) // only if a non-empty line was selected
+	if (idx >= 0 && idx < (int)output_processes.size()) // only if a non-empty line was selected
 		loadJobFromPipeline(output_processes[idx]);
 }
 
@@ -1777,7 +1835,9 @@ void GuiMainWindow::cb_display_io_node_i()
 {
 	// Run relion_display on the output node
 	int idx = display_io_node->value();
+	if (idx < 0 || idx >= (int)io_nodes.size()) return;
 	long int mynode = io_nodes[idx];
+	if (mynode < 0 || mynode >= (long int)pipeline.nodeList.size()) return;
 	std::string command;
 
 	// Second line for backward compatibility with earlier alpha versions of relion-4.0....
@@ -1974,7 +2034,7 @@ void GuiMainWindow::cb_toggle_continue_i()
 	{
 		if (do_overwrite_continue)
 		{
-			if (current_job < 0) return;
+			if (current_job < 0 || current_job >= (int)pipeline.processList.size()) return;
 			run_button->label("Overwrite!");
 			run_button->color(NEON_BTN_OVERWRITE);
 			if (pipeline.processList[current_job].alias != "None")
@@ -2011,7 +2071,8 @@ void GuiMainWindow::cb_toggle_continue_i()
 	}
 
 	int my_window = (browser->value() - 1);
-	gui_jobwindows[my_window]->toggle_new_continue(is_main_continue && !do_overwrite_continue);
+	if (my_window >= 0 && my_window < nr_browse_tabs && gui_jobwindows[my_window] != NULL)
+		gui_jobwindows[my_window]->toggle_new_continue(is_main_continue && !do_overwrite_continue);
 }
 
 void GuiMainWindow::cb_print_cl(Fl_Widget* o, void* v)
@@ -2023,6 +2084,11 @@ void GuiMainWindow::cb_print_cl(Fl_Widget* o, void* v)
 void GuiMainWindow::cb_print_cl_i()
 {
 	int iwin = browser->value() - 1;
+	if (iwin < 0 || iwin >= nr_browse_tabs || gui_jobwindows[iwin] == NULL)
+	{
+		fl_message("Please select a job type from the left-hand list first.");
+		return;
+	}
 	// And update the job inside it
 	gui_jobwindows[iwin]->updateMyJob();
 
@@ -2043,11 +2109,36 @@ void GuiMainWindow::cb_print_cl_i()
 		}
 		else
 		{
+			std::string env_prefix;
+			const std::map<std::string, std::string> &jev = gui_jobwindows[iwin]->myjob.job_env_vars;
+			for (std::map<std::string, std::string>::const_iterator eit = jev.begin(); eit != jev.end(); ++eit)
+			{
+				std::string kclean, vclean;
+				for (size_t ci = 0; ci < eit->first.size(); ci++)
+				{
+					unsigned char ch = (unsigned char)eit->first[ci];
+					if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
+						kclean.push_back((char)ch);
+				}
+				for (size_t ci = 0; ci < eit->second.size(); ci++)
+				{
+					unsigned char ch = (unsigned char)eit->second[ci];
+					if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+					    ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == ',')
+						vclean.push_back((char)ch);
+				}
+				if (!kclean.empty() && !vclean.empty())
+				{
+					if (env_prefix.empty())
+						env_prefix = "env ";
+					env_prefix += kclean + "=\"" + vclean + "\" ";
+				}
+			}
 			std::string command= "", mesg = " The command is: ";
-			for (int icom = 0; icom < commands.size(); icom++)
+			for (int icom = 0; icom < (int)commands.size(); icom++)
 			{
 				if (icom > 0) command += " && ";
-				command += commands[icom];
+				command += env_prefix + commands[icom];
 			}
 			fl_input("%s", command.c_str(), mesg.c_str());
 			// Don't free the returned string! It comes from Fl_Input::value(), which returns
@@ -2086,6 +2177,13 @@ void GuiMainWindow::cb_run_i(bool only_schedule, bool do_open_edit)
 	long int my_overwrite_job_counter = pipeline.job_counter;
 	if (do_overwrite_continue)
 	{
+		if (current_job < 0 || current_job >= (int)pipeline.processList.size())
+		{
+			do_overwrite_continue = false;
+			cb_toggle_continue_i();
+			run_button->activate();
+			return;
+		}
 		std::string ask = "Are you sure you want to overwrite this job?";
 
 		if (pipeline.checkDependency(current_job))
@@ -2097,6 +2195,8 @@ void GuiMainWindow::cb_run_i(bool only_schedule, bool do_open_edit)
 		if (!proceed)
 		{
 			do_overwrite_continue = false;
+			cb_toggle_continue_i();
+			run_button->activate();
 			return;
 		}
 		else
@@ -2111,6 +2211,12 @@ void GuiMainWindow::cb_run_i(bool only_schedule, bool do_open_edit)
 
 	// Get which jobtype the GUI is on now
 	int iwin = browser->value() - 1;
+	if (iwin < 0 || iwin >= nr_browse_tabs || gui_jobwindows[iwin] == NULL)
+	{
+		fl_message("Please select a job type from the left-hand list first.");
+		run_button->activate();
+		return;
+	}
 	// And update the job inside it
 	gui_jobwindows[iwin]->updateMyJob();
 
@@ -2340,19 +2446,21 @@ void GuiMainWindow::cb_cleanup_i(int myjob, bool do_verb, bool do_harsh)
 	// Allow cleaning the currently selected job from the GUI
 	if (myjob < 0)
 	{
-		if (current_job < 0)
+		if (current_job < 0 || current_job >= (int)pipeline.processList.size())
 		{
 			fl_message("Please select a job.");
 			return;
 		}
 		myjob = current_job;
 	}
+	if (myjob < 0 || myjob >= (int)pipeline.processList.size())
+		return;
 
 	int proceed = 1;
 	if (do_verb)
 	{
 		std::string ask;
-		ask = "Are you sure you want to clean up intermediate files from " + pipeline.processList[current_job].name + "?";
+		ask = "Are you sure you want to clean up intermediate files from " + pipeline.processList[myjob].name + "?";
 		proceed = fl_choice("%s", "Cancel", "Clean up", NULL, ask.c_str());
 	}
 
@@ -2361,7 +2469,7 @@ void GuiMainWindow::cb_cleanup_i(int myjob, bool do_verb, bool do_harsh)
 		if (use_ccpem_pipeliner)
 		{
 			std::string isharsh = (do_harsh) ? "--harsh" : "";
-			std::string jobname  = pipeline.processList[current_job].name;
+			std::string jobname  = pipeline.processList[myjob].name;
 			std::string command  = "reSPYon --cleanup " + jobname + " " + isharsh;
 			int res = system(command.c_str());
 		}
@@ -2383,7 +2491,7 @@ void GuiMainWindow::cb_set_alias(Fl_Widget* o, void* v)
 
 void GuiMainWindow::cb_set_alias_i(std::string alias)
 {
-	if (current_job < 0)
+	if (current_job < 0 || current_job >= (int)pipeline.processList.size())
 	{
 		fl_message("Please select a job.");
 		return;
@@ -2451,7 +2559,7 @@ void GuiMainWindow::cb_abort(Fl_Widget* o, void* v)
 
 void GuiMainWindow::cb_abort_i(std::string alias)
 {
-	if (current_job < 0)
+	if (current_job < 0 || current_job >= (int)pipeline.processList.size())
 	{
 		fl_message("Please select a job.");
 		return;
@@ -2500,7 +2608,7 @@ void GuiMainWindow::cb_mark_as_failed(Fl_Widget* o, void* v)
 
 void GuiMainWindow::cb_mark_as_finished_i(bool is_failed)
 {
-	if (current_job < 0)
+	if (current_job < 0 || current_job >= (int)pipeline.processList.size())
 	{
 		fl_message("You can only mark existing jobs as finished!");
 		return;
@@ -2556,7 +2664,7 @@ void GuiMainWindow::cb_edit_note_i(bool is_project_note)
 	}
 	else
 	{
-		if (current_job < 0)
+		if (current_job < 0 || current_job >= (int)pipeline.processList.size())
 		{
 			fl_message(" You can only edit the note for existing jobs ... ");
 			return;
@@ -2582,6 +2690,11 @@ void GuiMainWindow::cb_save_i()
 {
 	// Get which job we're dealing with, and update it from the GUI
 	int iwin = browser->value() - 1;
+	if (iwin < 0 || iwin >= nr_browse_tabs || gui_jobwindows[iwin] == NULL)
+	{
+		fl_message("Please select a job type from the left-hand list first.");
+		return;
+	}
 	gui_jobwindows[iwin]->updateMyJob();
 
 	// SHWS 16092021: to prevent empty labels when saving a job.star from the GUI, go through getCommandLineJob, which also sets deeper levels of labels
@@ -2635,26 +2748,45 @@ void GuiMainWindow::cb_load_i()
 	fl_filename_relative(relname,sizeof(relname),chooser.value());
 	FileName fn_job = relname;
 	RelionJob thisjob;
-	if (thisjob.read(fn_job, is_main_continue, true)) // true means initialise
-    {
-        // What type of job is this?
-        for (int t = 0; t < nr_browse_tabs; t++) {
-            if (gui_jobwindows[t]->myjob.type == thisjob.type) {
-                browser->value(t + 1);
-                gui_jobwindows[t]->myjob = thisjob;
-                gui_jobwindows[t]->updateMyGui();
-                break;
-            }
-        }
-        cb_select_browsegroup_i();
+	bool loaded_is_continue = false;
+	if (thisjob.read(fn_job, loaded_is_continue, true)) // true means initialise
+	{
+		// Match both job type AND SPA/Tomo mode so we never abort in updateMyJob()
+		int matched_tab = -1;
+		for (int t = 0; t < nr_browse_tabs; t++)
+		{
+			if (gui_jobwindows[t] != NULL &&
+			    gui_jobwindows[t]->myjob.type == thisjob.type &&
+			    gui_jobwindows[t]->is_tomo == thisjob.is_tomo)
+			{
+				matched_tab = t;
+				break;
+			}
+		}
+		if (matched_tab < 0)
+		{
+			fl_message("Warning: loaded job (%s) is not available in this GUI mode (SPA vs Tomo), ignoring load request ...",
+			           thisjob.is_tomo ? "Tomography" : "Single-Particle");
+			return;
+		}
+		current_job = -1;
+		browser->value(matched_tab + 1);
+		cb_select_browsegroup_i();
+		// A job.star loaded via File -> Load is a template for a new job (current_job == -1),
+		// never an existing pipeline entry; keep continue mode OFF so PipeLine::runJob() never
+		// indexes processList[-1].
+		thisjob.is_continue = false;
+		gui_jobwindows[matched_tab]->myjob = thisjob;
+		gui_jobwindows[matched_tab]->updateMyGui();
 
-        // Make the current continue-setting active
-        cb_toggle_continue_i();
-    }
-    else
-    {
-        fl_message("Warning: unrecognised job type, ignoring load request ...");
-    }
+		is_main_continue = false;
+		do_overwrite_continue = false;
+		cb_toggle_continue_i();
+	}
+	else
+	{
+		fl_message("Warning: unrecognised job type, ignoring load request ...");
+	}
 }
 
 // Load button call-back function
@@ -2807,6 +2939,12 @@ void GuiMainWindow::cb_reread_pipeline_i()
 	pipeline.read(DO_LOCK, lock_message);
 	// With the locking system, each read needs to be followed soon with a write
 	pipeline.write(DO_LOCK);
+	if (current_job >= (int)pipeline.processList.size())
+		current_job = -1;
+	updateJobLists();
+	stdout_cache.invalidate();
+	stderr_cache.invalidate();
+	fillStdOutAndErr();
 }
 
 
@@ -2863,7 +3001,7 @@ void GuiMainWindow::cb_start_pipeliner_i()
 	int sw = relion_neon::scaled(460);
 	int sh = relion_neon::scaled(360);
 	relion_neon::clampWindowToWorkArea(sw, sh);
-	SchedulerWindow* w = new SchedulerWindow(sw, sh, "RELION-5 Neon — Select jobs to execute");
+	SchedulerWindow* w = new SchedulerWindow(sw, sh, "RELION-5 Neon - Select jobs to execute");
 	w->fill(pipeline.name, job_names);
 }
 
@@ -3081,10 +3219,12 @@ void GuiMainWindow::cb_neon_toggle_blush_compile(Fl_Widget*, void* v)
 void GuiMainWindow::cb_neon_set_blush_precision(Fl_Widget*, void* v)
 {
 	GuiMainWindow *T = (GuiMainWindow*)v;
-	if (T == NULL || T->menubar == NULL || T->menubar->mvalue() == NULL)
+	if (T == NULL || T->menubar == NULL || T->menubar->mvalue() == NULL || T->menubar->mvalue()->label() == NULL)
 		return;
 	std::string lbl(T->menubar->mvalue()->label());
-	if (lbl.find("BF16") != std::string::npos)
+	if (lbl.find("Auto") != std::string::npos)
+		setenv("RELION_BLUSH_PRECISION", "auto", 1);
+	else if (lbl.find("BF16") != std::string::npos)
 		setenv("RELION_BLUSH_PRECISION", "bf16", 1);
 	else if (lbl.find("FP16") != std::string::npos)
 		setenv("RELION_BLUSH_PRECISION", "fp16", 1);
@@ -3265,11 +3405,215 @@ void GuiMainWindow::cb_neon_set_refresh_pause(Fl_Widget*, void* v)
 	T->syncNeonMenuState();
 }
 
+void GuiMainWindow::cb_neon_set_local_cache_dir(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL)
+		return;
+	const char *cur = getenv("RELION_LOCAL_CACHE_DIR");
+	const bool had_prev = (cur != NULL);
+	const std::string prev_val = had_prev ? std::string(cur) : std::string("");
+	const char *res = fl_input(
+		"Local NVMe cache directory (RELION_LOCAL_CACHE_DIR).\n"
+		"Auto-activates ONLY for remote NFS/SMB particle stacks (zero overhead on local NVMe).\n"
+		"Legacy --scratch_dir / --keep_scratch / --reuse_scratch / --preread_images remain unaffected.\n"
+		"Leave empty to clear:",
+		(cur != NULL) ? cur : "");
+	if (res == NULL)
+		return;
+	std::string s(res);
+	while (!s.empty() && std::isspace((unsigned char)s.front())) s.erase(s.begin());
+	while (!s.empty() && std::isspace((unsigned char)s.back())) s.pop_back();
+	while (s.size() > 1 && s.back() == '/') s.pop_back();
+	if (s.empty())
+	{
+		unsetenv("RELION_LOCAL_CACHE_DIR");
+		relion_neon::savePersistedLocalCacheDir("");
+		relion_cache::reloadConfig();
+		T->syncNeonMenuState();
+		return;
+	}
+	if (!relion_neon::isSafeRcPath(s))
+	{
+		fl_message("Please enter a valid absolute local directory path (no '..', '.', or spaces).");
+		return;
+	}
+
+	// Walk up to nearest existing ancestor to reject remote NFS/SMB mounts BEFORE creating dirs!
+	struct stat st_target;
+	if (::stat(s.c_str(), &st_target) == 0 && !S_ISDIR(st_target.st_mode))
+	{
+		fl_message("'%s' exists and is not a directory.", s.c_str());
+		return;
+	}
+	std::string probe = s;
+	struct stat st_probe;
+	while (::stat(probe.c_str(), &st_probe) != 0)
+	{
+		size_t slash = probe.find_last_of('/');
+		if (slash == std::string::npos || slash == 0)
+		{
+			probe = "/";
+			break;
+		}
+		probe = probe.substr(0, slash);
+	}
+	if (relion_cache::isRemotePath(probe, /*ignore_force=*/true))
+	{
+		fl_message("'%s' resides on a remote filesystem (%s).\nPlease choose a local NVMe/SSD path instead.",
+		           s.c_str(), relion_cache::describePathFilesystem(probe).c_str());
+		return;
+	}
+
+	setenv("RELION_LOCAL_CACHE_DIR", s.c_str(), 1);
+	relion_cache::reloadConfig();
+	if (relion_cache::getMode() > 0 && relion_cache::getCacheDir().empty())
+	{
+		// Roll back unwritable/rejected path cleanly and inform the user
+		if (had_prev)
+			setenv("RELION_LOCAL_CACHE_DIR", prev_val.c_str(), 1);
+		else
+			unsetenv("RELION_LOCAL_CACHE_DIR");
+		relion_cache::reloadConfig();
+		fl_message("Could not create or write to local cache directory '%s'.\nCheck permissions and ensure it is on a local filesystem.", s.c_str());
+		return;
+	}
+	relion_neon::savePersistedLocalCacheDir(s);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_set_local_cache_gb(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL)
+		return;
+	const char *cur = getenv("RELION_LOCAL_CACHE_GB");
+	const char *res = fl_input(
+		"Maximum local NVMe cache size in GiB (RELION_LOCAL_CACHE_GB, automatic LRU eviction).\n"
+		"Leave empty to use default (50%% of local drive up to 500 GiB):",
+		(cur != NULL) ? cur : "");
+	if (res == NULL)
+		return;
+	std::string s(res);
+	while (!s.empty() && std::isspace((unsigned char)s.front())) s.erase(s.begin());
+	while (!s.empty() && std::isspace((unsigned char)s.back())) s.pop_back();
+	if (s.empty())
+	{
+		unsetenv("RELION_LOCAL_CACHE_GB");
+		relion_neon::savePersistedLocalCacheGb("");
+	}
+	else
+	{
+		char *endp = NULL;
+		double val = std::strtod(s.c_str(), &endp);
+		if (endp == s.c_str() || *endp != '\0' || !std::isfinite(val) || val < 1.0 || val > 100000.0)
+		{
+			fl_message("Please enter a valid cache size in GiB between 1 and 100000, or leave empty for default.");
+			return;
+		}
+		std::ostringstream oss;
+		oss << (long long)std::llround(val);
+		s = oss.str();
+		setenv("RELION_LOCAL_CACHE_GB", s.c_str(), 1);
+		relion_neon::savePersistedLocalCacheGb(s);
+	}
+	relion_cache::reloadConfig();
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_set_local_cache_mode(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL || T->menubar == NULL || T->menubar->mvalue() == NULL || T->menubar->mvalue()->label() == NULL)
+		return;
+	const char *lbl = T->menubar->mvalue()->label();
+	if (std::strstr(lbl, "Off") != NULL)
+		setenv("RELION_LOCAL_CACHE", "0", 1);
+	else if (std::strstr(lbl, "=2") != NULL)
+		setenv("RELION_LOCAL_CACHE", "2", 1);
+	else
+		unsetenv("RELION_LOCAL_CACHE");
+	relion_cache::reloadConfig();
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_toggle_async_3d_write(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL) return;
+	const char *cur = getenv("RELION_ASYNC_3D_WRITE");
+	if (cur != NULL && cur[0] != '\0' && std::atoi(cur) <= 0)
+		unsetenv("RELION_ASYNC_3D_WRITE");
+	else
+		setenv("RELION_ASYNC_3D_WRITE", "0", 1);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_toggle_movie_prefetch(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL) return;
+	const char *cur = getenv("RELION_MOVIE_PREFETCH");
+	if (cur != NULL && cur[0] != '\0' && std::atoi(cur) <= 0)
+		unsetenv("RELION_MOVIE_PREFETCH");
+	else
+		setenv("RELION_MOVIE_PREFETCH", "0", 1);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_toggle_local_stage_out(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	if (T == NULL) return;
+	const char *cur = getenv("RELION_LOCAL_STAGE_OUT");
+	if (cur != NULL && cur[0] != '\0' && std::atoi(cur) <= 0)
+		unsetenv("RELION_LOCAL_STAGE_OUT");
+	else
+		setenv("RELION_LOCAL_STAGE_OUT", "0", 1);
+	T->syncNeonMenuState();
+}
+
+void GuiMainWindow::cb_neon_show_storage_status(Fl_Widget*, void* v)
+{
+	(void)v;
+	relion_cache::reloadConfig();
+	const bool is_remote = relion_cache::isRemotePath(".", /*ignore_force=*/true);
+	const std::string proj_fs = relion_cache::describePathFilesystem(".");
+	const std::string cdir = relion_cache::getCacheDir();
+	const char *raw_cdir = getenv("RELION_LOCAL_CACHE_DIR");
+	const int cmode = relion_cache::getMode();
+	const char *legacy_sdir = getenv("RELION_SCRATCH_DIR");
+
+	std::ostringstream oss;
+	oss << "RELION-5 Neon v5.0.4 - Storage and Local NVMe Cache Status\n";
+	oss << "========================================================\n\n";
+	oss << "Project Directory Filesystem:  " << proj_fs << (is_remote ? " (Remote / Slow Storage Detected)" : " (Local Storage)") << "\n\n";
+	oss << "Persistent Source-Mirrored Local NVMe Cache:\n";
+	oss << "  Mode (RELION_LOCAL_CACHE):          "
+	    << (cmode == 0 ? "0 (OFF / Legacy only)" : (cmode == 2 ? "2 (ON + Live Bitwise Self-Check)" : "1 (ON, auto on remote mounts)")) << "\n";
+	oss << "  Cache Dir (RELION_LOCAL_CACHE_DIR): ";
+	if (!cdir.empty())
+		oss << cdir << " (active)\n";
+	else if (raw_cdir != NULL && raw_cdir[0] != '\0')
+		oss << raw_cdir << (cmode == 0 ? " (disabled by mode=0)\n" : " (unusable / not writable or remote)\n");
+	else
+		oss << "(not configured)\n";
+	if (!cdir.empty())
+		oss << "  Budget (RELION_LOCAL_CACHE_GB):     " << relion_cache::getCacheBudgetGb() << " GiB (automatic LRU eviction)\n";
+	oss << "\nLegacy RELION Scratch Compatibility (100% Preserved):\n";
+	oss << "  Default RELION_SCRATCH_DIR:      " << ((legacy_sdir && legacy_sdir[0]) ? legacy_sdir : "(unset)") << "\n";
+	oss << "  Precedence: --preread_images, --scratch_dir (--keep_scratch/--reuse_scratch),\n";
+	oss << "              and --auto_scratch ALWAYS take precedence over RELION_LOCAL_CACHE_DIR.\n";
+	oss << "  Default job.star compatibility:  100% Stock RELION 5.1.1 zero-warning clean.\n";
+
+	ShowHelpText info(oss.str().c_str());
+}
+
 void GuiMainWindow::cb_neon_show_settings(Fl_Widget*, void* v)
 {
 	GuiMainWindow *T = (GuiMainWindow*)v;
 	std::ostringstream oss;
-	oss << "RELION-5 Neon — Active Performance & UI Settings\n";
+	oss << "RELION-5 Neon - Active Performance & UI Settings\n";
 	oss << "================================================\n\n";
 	oss << "UI Scale:          " << (int)std::lround(T->ui_scale * 100.0) << "% (persisted in ~/.relion_neon_rc)\n";
 	oss << "Log Refresh Rate:  " << (T->update_every_sec > 0 ? (std::to_string(T->update_every_sec) + " s") : "Paused") << "\n\n";
@@ -3280,7 +3624,36 @@ void GuiMainWindow::cb_neon_show_settings(Fl_Widget*, void* v)
 	const char *bsz = getenv("RELION_BLUSH_BATCH_SIZE");
 	oss << "  Batch Size:             " << ((bsz && bsz[0]) ? bsz : "default") << "\n";
 	oss << "  Keep Temp Files:        " << (relion_neon::envFlagIsTrue("RELION_BLUSH_KEEP_FILES") ? "ON" : "OFF (default, /dev/shm auto-cleanup)") << "\n";
-	oss << "  torch.compile:          " << (relion_neon::envFlagIsTrue("RELION_BLUSH_COMPILE") ? "ON" : "OFF (default)") << "\n\n";
+	oss << "  torch.compile:          " << (relion_neon::envFlagIsTrue("RELION_BLUSH_COMPILE") ? "ON" : "OFF (default)") << "\n";
+	const char *blush_mpi = getenv("RELION_BLUSH_MPI_PARALLEL");
+	oss << "  MPI Class3D Parallel:   " << ((blush_mpi && blush_mpi[0]) ? blush_mpi : "1 (default ON)") << "\n\n";
+
+	oss << "Neon v5.0.4 Runtime Optimizations (0=off, 1=on default, 2=live self-check):\n";
+	auto showOpt = [&](const char *name, const char *def_label) {
+		const char *val = getenv(name);
+		oss << "  " << name << ": " << ((val && val[0]) ? val : def_label) << "\n";
+	};
+	showOpt("RELION_LOCAL_CACHE", "1 (default ON for remote mounts)");
+	showOpt("RELION_LOCAL_CACHE_DIR", "(not set)");
+	showOpt("RELION_LOCAL_CACHE_GB", "(auto 50% up to 500 GiB)");
+	showOpt("RELION_ASYNC_3D_WRITE", "1 (default ON)");
+	showOpt("RELION_MOVIE_PREFETCH", "1 (default ON)");
+	showOpt("RELION_LOCAL_STAGE_OUT", "1 (default ON)");
+	showOpt("RELION_IO_NFS_OPT", "1 (default ON)");
+	showOpt("RELION_AUTO_SCRATCH_ROOT", "(auto /tmp or $TMPDIR)");
+	showOpt("RELION_SIDESPLITTER_AUTO_GPU", "1 (default ON)");
+	showOpt("RELION_VDAM_PIPE_OPT", "1 (default ON)");
+	showOpt("RELION_VDAM_MGPU_OPT", "1 (default ON)");
+	showOpt("RELION_REFINE_THR_OPT", "1 (default ON)");
+	showOpt("RELION_MAX_GPU_SCORERS", "8 (default)");
+	showOpt("RELION_RECON_SLAB_GPU", "1 (default ON)");
+	showOpt("RELION_RECON_SLAB_2STREAM", "1 (default ON)");
+	showOpt("RELION_MULTIBODY_GPU_OPT", "1 (default ON)");
+	showOpt("RELION_CTF_REG_FAST", "1 (default ON)");
+	showOpt("RELION_POLISH_GPU_ASYNC", "1 (default ON)");
+	showOpt("RELION_POLISH_GPU_FP32", "0 (default OFF, exact FP64)");
+	showOpt("RELION_SMALL_L2_OPT", "1 (default ON)");
+	oss << "\n";
 
 	int iwin = browser->value() - 1;
 	if (!T->is_showing_initial_screen && iwin >= 0 && iwin < T->nr_browse_tabs &&
@@ -3399,7 +3772,7 @@ void GuiMainWindow::cb_neon_preset_posthoc_spisonet(Fl_Widget*, void* v)
 	params.push_back(std::make_pair("angpix", "-1"));
 	T->loadNeonExternalPreset(
 		"Post-Hoc spIsoNet Anisotropy Restore", "posthoc_spisonet", params,
-		"1. On the Input tab, select Input 3D reference (*half1*.mrc — half2 is auto-paired!) and Input 3D mask.\n"
+		"1. On the Input tab, select Input 3D reference (*half1*.mrc - half2 is auto-paired!) and Input 3D mask.\n"
 		"2. On the Params tab, adjust epochs (default 5), n_subvolume (200), GPU ID, and optional calibrated angpix.\n"
 		"3. Click Run! Tip: you can also enable this directly inside any PostProcess job's Neon tab.");
 }
@@ -3436,6 +3809,20 @@ void GuiMainWindow::cb_neon_preset_diag_scale(Fl_Widget*, void* v)
 		"Per-Particle Scale Audit", "diag_scale", params,
 		"1. On the Input tab, select Input particles (_data.star from a per-particle-scale run).\n"
 		"2. Click Run! Audits _rlnCtfScalefactor distribution, clustering, and correlation with defocus/class.");
+}
+
+void GuiMainWindow::cb_neon_preset_diag_ctf(Fl_Widget*, void* v)
+{
+	GuiMainWindow *T = (GuiMainWindow*)v;
+	std::vector<std::pair<std::string, std::string> > params;
+	params.push_back(std::make_pair("fit_planes", "Yes"));
+	params.push_back(std::make_pair("min_particles_per_mic", "15"));
+	params.push_back(std::make_pair("apix", "-1"));
+	T->loadNeonExternalPreset(
+		"CTF and Tilted-Ice Plane Diagnostics", "diag_ctf", params,
+		"1. On the Input tab, select Input particles (particles.star or CtfRefine output).\n"
+		"2. On the Params tab, choose whether to fit robust Huber 2D tilted-ice planes (fit_planes=Yes/No), minimum particles per micrograph, and optional pixel size (-1 = from STAR).\n"
+		"3. Click Run! Writes ctf_diag.json and ctf_diag.png.");
 }
 
 void GuiMainWindow::cb_neon_preset_csparc2star(Fl_Widget*, void* v)

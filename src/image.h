@@ -64,6 +64,7 @@
 #include "src/funcs.h"
 #include "src/memory.h"
 #include "src/filename.h"
+#include "src/local_cache.h"
 #include "src/multidim_array.h"
 #include "src/transformations.h"
 #include "src/metadata_table.h"
@@ -343,8 +344,31 @@ public:
 		}
 		else
 		{
-			if ((fimg  = fopen(fileName.c_str(), wmChar.c_str())) == NULL)
-				REPORT_ERROR((std::string)"Image::openFile cannot open: " + name);
+			fimg = NULL;
+			if (mode == WRITE_READONLY && (ext_name == "mrcs" || ext_name == "MRCS") && relion_cache::isEnabled())
+			{
+				relion_cache::OpenResult cres = relion_cache::openForRead(fileName);
+				if (cres.fd >= 0)
+				{
+					if (cres.from_cache && relion_cache::getMode() == 2 && !cres.source_path.empty())
+					{
+						std::string verr;
+						if (!relion_cache::verifyFdAgainstSource(cres.fd, cres.source_path, 0, verr))
+						{
+							::close(cres.fd);
+							REPORT_ERROR("RELION_LOCAL_CACHE=2 fImageHandler self-check FAILED: " + verr);
+						}
+					}
+					fimg = fdopen(cres.fd, "r");
+					if (fimg == NULL)
+						::close(cres.fd);
+				}
+			}
+			if (fimg == NULL)
+			{
+				if ((fimg  = fopen(fileName.c_str(), wmChar.c_str())) == NULL)
+					REPORT_ERROR((std::string)"Image::openFile cannot open: " + name);
+			}
 
 			if (ext_name=="mrcs" && wmChar=="r")
 			{

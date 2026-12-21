@@ -32,6 +32,7 @@
 #include <thread>
 #include <unordered_map>
 #include "src/exp_model.h"
+#include "src/local_cache.h"
 #include "src/mrcs_reader.h"
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -727,6 +728,8 @@ void Experiment::deleteDataOnScratch()
 
 void Experiment::copyParticlesToScratch(int verb, bool do_copy, bool also_do_ctf_image, RFLOAT keep_free_scratch_Gb)
 {
+	// Legacy --scratch_dir / --auto_scratch staging must never double-copy into RELION_LOCAL_CACHE_DIR
+	relion_cache::ScopedDisable disable_local_cache;
 	// This function relies on prepareScratchDirectory() being called before!
 	const long int nr_part = (long int)particles.size();
 	const int nr_og = numberOfOpticsGroups();
@@ -943,10 +946,14 @@ void Experiment::copyParticlesToScratch(int verb, bool do_copy, bool also_do_ctf
 		std::atomic<int> active_workers{n_readers};
 		std::mutex state_mtx;
 		std::string err_msg;
+		std::exception_ptr worker_exc = nullptr;
 		std::vector<size_t> fallback_groups;
 
 		auto worker_fn = [&]()
 		{
+			relion_cache::ScopedDisable worker_disable_local_cache;
+			try
+			{
 			std::vector<uint8_t> raw_buf;
 			std::vector<float> float_buf;
 			while (!aborted.load(std::memory_order_relaxed))
@@ -1020,6 +1027,14 @@ void Experiment::copyParticlesToScratch(int verb, bool do_copy, bool also_do_ctf
 					fallback_groups.push_back(gidx);
 				}
 			}
+			}
+			catch (...)
+			{
+				std::lock_guard<std::mutex> lk(state_mtx);
+				if (!worker_exc)
+					worker_exc = std::current_exception();
+				aborted.store(true, std::memory_order_relaxed);
+			}
 			active_workers.fetch_sub(1, std::memory_order_release);
 		};
 
@@ -1050,8 +1065,23 @@ void Experiment::copyParticlesToScratch(int verb, bool do_copy, bool also_do_ctf
 				workers[t].join();
 		}
 
+		if (worker_exc)
+		{
+			for (int og = 0; og < nr_og; og++)
+			{
+				if (out_fds[og] >= 0) { ::close(out_fds[og]); out_fds[og] = -1; }
+			}
+			std::rethrow_exception(worker_exc);
+		}
+
 		if (had_error.load())
+		{
+			for (int og = 0; og < nr_og; og++)
+			{
+				if (out_fds[og] >= 0) { ::close(out_fds[og]); out_fds[og] = -1; }
+			}
 			REPORT_ERROR(err_msg);
+		}
 
 		if (aborted.load())
 		{
@@ -1633,8 +1663,283 @@ bool Experiment::ensureParticleCachedOnScratch(long int part_id, FileName &fn_ou
 	return true;
 }
 
+void Experiment::ensureParticlesCachedOnScratchBatch(
+	const std::vector<long int> &part_ids,
+	std::vector<FileName> &fns_out)
+{
+	const size_t n = part_ids.size();
+	fns_out.resize(n);
+	if (!lazy_scratch || !lazy_scratch->active || is_3D || is_tomo || n == 0)
+	{
+		for (size_t i = 0; i < n; i++)
+		{
+			const long int pid = part_ids[i];
+			if (pid < 0 || pid >= (long int)particles.size())
+			{
+				fns_out[i] = "";
+				continue;
+			}
+			FileName fn;
+			if (!getImageNameOnScratch(pid, fn))
+				fn = particles[pid].name;
+			fns_out[i] = std::move(fn);
+		}
+		return;
+	}
+
+	std::vector<size_t> wait_indices;
+
+	// Scope claimed slots + rollback guard BEFORE wait_indices so uncommitted slots
+	// are always released (1 -> 0) before waiting on any slot (prevents self/AB-BA deadlock).
+	{
+	struct ClaimedItem
+	{
+		size_t out_idx;
+		long int part_id;
+		int og;
+		long int dst_slot;
+		std::atomic<uint8_t> *slot_state;
+		bool committed;
+	};
+
+	std::vector<ClaimedItem> claimed;
+	claimed.reserve(n);
+
+	// RAII rollback guard for all claimed slots that fail to commit
+	struct BatchClaimGuard
+	{
+		std::vector<ClaimedItem> &items;
+		explicit BatchClaimGuard(std::vector<ClaimedItem> &it) : items(it) {}
+		~BatchClaimGuard()
+		{
+			for (size_t k = 0; k < items.size(); k++)
+			{
+				if (!items[k].committed && items[k].slot_state != nullptr)
+					items[k].slot_state->store(0, std::memory_order_release);
+			}
+		}
+	} claim_guard(claimed);
+
+	for (size_t i = 0; i < n; i++)
+	{
+		const long int pid = part_ids[i];
+		if (pid < 0 || pid >= (long int)particles.size())
+		{
+			fns_out[i] = "";
+			continue;
+		}
+		const int og = particles[pid].optics_group;
+		const long int dst_slot = particles[pid].optics_group_id;
+		if (og < 0 || og >= (int)lazy_scratch->nr_slots.size()
+			|| dst_slot < 0 || dst_slot >= lazy_scratch->nr_slots[og]
+			|| lazy_scratch->out_fds[og] < 0)
+		{
+			fns_out[i] = particles[pid].name;
+			continue;
+		}
+
+		std::atomic<uint8_t> &st = lazy_scratch->lazy_slot_state[og][dst_slot];
+		uint8_t cur = st.load(std::memory_order_acquire);
+		if (cur == 2)
+		{
+			fns_out[i].compose(dst_slot + 1, lazy_scratch->out_mrcs_names[og]);
+			continue;
+		}
+		uint8_t expected = 0;
+		if (st.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire))
+		{
+			claimed.push_back(ClaimedItem{i, pid, og, dst_slot, &st, false});
+		}
+		else if (expected == 2)
+		{
+			fns_out[i].compose(dst_slot + 1, lazy_scratch->out_mrcs_names[og]);
+		}
+		else
+		{
+			wait_indices.push_back(i);
+		}
+	}
+
+	if (!claimed.empty())
+	{
+		struct StackBatch
+		{
+			FileName fn_stack;
+			std::vector<MrcsFastReader::SliceRequest> reqs; // dst_index = index into claimed[]
+		};
+		std::unordered_map<std::string, size_t> stack_map;
+		std::vector<StackBatch> batches;
+		std::vector<size_t> fallback_claimed;
+
+		for (size_t c = 0; c < claimed.size(); c++)
+		{
+			long int imgno = 0;
+			FileName fn_stack;
+			particles[claimed[c].part_id].name.decompose(imgno, fn_stack);
+			if (MrcsFastReader::isFastMrcsEligible(fn_stack, imgno))
+			{
+				auto it = stack_map.find(fn_stack);
+				size_t bidx;
+				if (it == stack_map.end())
+				{
+					bidx = batches.size();
+					stack_map[fn_stack] = bidx;
+					batches.push_back(StackBatch{fn_stack, {}});
+				}
+				else
+				{
+					bidx = it->second;
+				}
+				batches[bidx].reqs.push_back(MrcsFastReader::SliceRequest{imgno - 1, c});
+			}
+			else
+			{
+				fallback_claimed.push_back(c);
+			}
+		}
+
+		std::vector<uint8_t> raw_buf;
+		std::vector<float> float_buf;
+		for (size_t b = 0; b < batches.size(); b++)
+		{
+			auto &reqs = batches[b].reqs;
+			if (reqs.size() > 1)
+			{
+				std::sort(reqs.begin(), reqs.end(),
+					[](const MrcsFastReader::SliceRequest &a, const MrcsFastReader::SliceRequest &b) {
+						return (a.slice_idx != b.slice_idx) ? (a.slice_idx < b.slice_idx) : (a.dst_index < b.dst_index);
+					});
+			}
+			bool write_failed = false;
+			bool ok = MrcsFastReader::readSortedStackRaw(
+				batches[b].fn_stack,
+				reqs,
+				raw_buf,
+				[&](size_t c_idx, const uint8_t *raw_slice, const MrcsFastReader::MrcsStackMeta &meta) -> bool
+				{
+					ClaimedItem &item = claimed[c_idx];
+					const int og = item.og;
+					if (meta.nx != lazy_scratch->og_nx[og] || meta.ny != lazy_scratch->og_ny[og])
+						return false;
+					const size_t sbytes = lazy_scratch->og_slice_bytes[og];
+					const off_t dst_off = static_cast<off_t>(1024) + static_cast<off_t>(item.dst_slot) * static_cast<off_t>(sbytes);
+					const size_t npix = static_cast<size_t>(meta.nx) * static_cast<size_t>(meta.ny);
+					const void *src_ptr = NULL;
+					if (meta.mode == 2 && !meta.swap)
+					{
+						src_ptr = raw_slice;
+					}
+					else
+					{
+						float_buf.resize(npix);
+						MrcsFastReader::decodeSlice<float>(raw_slice, npix, meta.mode, meta.swap, float_buf.data());
+						src_ptr = float_buf.data();
+					}
+					if (!MrcsFastReader::pwriteFull(lazy_scratch->out_fds[og], src_ptr, sbytes, dst_off))
+					{
+						write_failed = true;
+						return false;
+					}
+					item.committed = true;
+					item.slot_state->store(2, std::memory_order_release);
+					fns_out[item.out_idx].compose(item.dst_slot + 1, lazy_scratch->out_mrcs_names[og]);
+					return true;
+				},
+				/*advise_dontneed=*/true,
+				/*max_coalesce_bytes=*/(8ULL << 20),
+				/*fd_cache=*/&lazy_scratch->src_fd_cache);
+
+			if (!ok)
+			{
+				for (size_t r = 0; r < reqs.size(); r++)
+				{
+					const size_t c_idx = reqs[r].dst_index;
+					if (!claimed[c_idx].committed)
+					{
+						if (write_failed)
+							fns_out[claimed[c_idx].out_idx] = particles[claimed[c_idx].part_id].name;
+						else
+							fallback_claimed.push_back(c_idx);
+					}
+				}
+			}
+		}
+
+		for (size_t k = 0; k < fallback_claimed.size(); k++)
+		{
+			ClaimedItem &item = claimed[fallback_claimed[k]];
+			const int og = item.og;
+			const size_t sbytes = lazy_scratch->og_slice_bytes[og];
+			const off_t dst_off = static_cast<off_t>(1024) + static_cast<off_t>(item.dst_slot) * static_cast<off_t>(sbytes);
+			bool wrote = false;
+			{
+				std::lock_guard<std::mutex> lk(lazy_scratch->fallback_io_mtx);
+				Image<RFLOAT> img;
+				img.read(particles[item.part_id].name);
+				const size_t npix = static_cast<size_t>(NZYXSIZE(img()));
+				if (XSIZE(img()) == lazy_scratch->og_nx[og] && YSIZE(img()) == lazy_scratch->og_ny[og] && npix * sizeof(float) == sbytes)
+				{
+					float_buf.resize(npix);
+					const RFLOAT *src_p = MULTIDIM_ARRAY(img());
+					for (size_t p = 0; p < npix; p++)
+						float_buf[p] = static_cast<float>(src_p[p]);
+					wrote = MrcsFastReader::pwriteFull(lazy_scratch->out_fds[og], float_buf.data(), sbytes, dst_off);
+				}
+			}
+			if (wrote)
+			{
+				item.committed = true;
+				item.slot_state->store(2, std::memory_order_release);
+				fns_out[item.out_idx].compose(item.dst_slot + 1, lazy_scratch->out_mrcs_names[og]);
+			}
+			else
+			{
+				fns_out[item.out_idx] = particles[item.part_id].name;
+			}
+		}
+	}
+	} // BatchClaimGuard releases any uncommitted claimed slots before wait_indices!
+
+	// Resolve any slots that were concurrently being filled by another thread
+	for (size_t k = 0; k < wait_indices.size(); k++)
+	{
+		const size_t i = wait_indices[k];
+		const long int pid = part_ids[i];
+		FileName fn;
+		if (!ensureParticleCachedOnScratch(pid, fn))
+			fn = particles[pid].name;
+		fns_out[i] = std::move(fn);
+	}
+}
+
+uint64_t Experiment::estimateScratchBytes() const
+{
+	uint64_t total = 0;
+	const int n_og = obsModel.numberOfOpticsGroups();
+	std::vector<uint64_t> og_counts(n_og > 0 ? (size_t)n_og : 1, 0);
+	for (size_t i = 0; i < particles.size(); i++)
+	{
+		const int og = particles[i].optics_group;
+		if (og >= 0 && og < (int)og_counts.size())
+			og_counts[og]++;
+	}
+	for (int og = 0; og < n_og; og++)
+	{
+		if (og_counts[og] == 0)
+			continue;
+		const int box = obsModel.getBoxSize(og);
+		if (box <= 0)
+			return 0;
+		const uint64_t slice_bytes = static_cast<uint64_t>(box) * static_cast<uint64_t>(box) * sizeof(float);
+		total += 1024ULL + og_counts[og] * slice_bytes;
+	}
+	return total;
+}
+
 void Experiment::prereadImages(int verb, int nr_reader_threads)
 {
+	// Legacy --preread_images loads all particles into RAM once; skip NVMe cache double-copy
+	relion_cache::ScopedDisable disable_local_cache;
 	const long int nr_part = (long int)particles.size();
 	if (nr_part <= 0)
 		return;
@@ -1707,13 +2012,18 @@ void Experiment::prereadImages(int verb, int nr_reader_threads)
 		n_threads = std::max(1, (int)stack_groups.size());
 
 	std::atomic<size_t> next_group{0};
+	std::atomic<bool> failed{false};
 	std::mutex fb_mtx;
+	std::exception_ptr worker_exc = nullptr;
 	std::vector<size_t> fallback_groups;
 
 	auto worker_fn = [&]()
 	{
+		relion_cache::ScopedDisable worker_disable_local_cache;
+		try
+		{
 		std::vector<uint8_t> raw_buf;
-		while (true)
+		while (!failed.load(std::memory_order_relaxed))
 		{
 			const size_t gidx = next_group.fetch_add(1, std::memory_order_relaxed);
 			if (gidx >= stack_groups.size())
@@ -1741,6 +2051,14 @@ void Experiment::prereadImages(int verb, int nr_reader_threads)
 				fallback_groups.push_back(gidx);
 			}
 		}
+		}
+		catch (...)
+		{
+			std::lock_guard<std::mutex> lk(fb_mtx);
+			if (!worker_exc)
+				worker_exc = std::current_exception();
+			failed.store(true, std::memory_order_relaxed);
+		}
 	};
 
 	if (n_threads <= 1)
@@ -1756,6 +2074,9 @@ void Experiment::prereadImages(int verb, int nr_reader_threads)
 		for (size_t t = 0; t < workers.size(); t++)
 			workers[t].join();
 	}
+
+	if (worker_exc)
+		std::rethrow_exception(worker_exc);
 
 	for (size_t fi = 0; fi < fallback_groups.size(); fi++)
 	{
@@ -2150,14 +2471,9 @@ bool Experiment::read(FileName fn_exp, FileName fn_tomo, FileName fn_motion,
 #endif
 }
 
-// Write to file
-void Experiment::write(FileName fn_out, bool remove_offset_priors)
+// Write to stream (shared by synchronous Experiment::write and async checkpoint serializer)
+void Experiment::writeToStream(std::ostream &ofs, bool remove_offset_priors)
 {
-    std::vector<char> io_buf(4ULL << 20);
-    std::ofstream ofs;
-    ofs.rdbuf()->pubsetbuf(io_buf.data(), (std::streamsize)io_buf.size());
-    ofs.open(fn_out.c_str());
-
     if (is_tomo) obsModel.generalMdt.write(ofs);
 
     obsModel.opticsMdt.write(ofs);
@@ -2179,5 +2495,14 @@ void Experiment::write(FileName fn_out, bool remove_offset_priors)
             MDbodies[ibody].write(ofs);
         }
     }
+}
 
+// Write to file
+void Experiment::write(FileName fn_out, bool remove_offset_priors)
+{
+    std::vector<char> io_buf(4ULL << 20);
+    std::ofstream ofs;
+    ofs.rdbuf()->pubsetbuf(io_buf.data(), (std::streamsize)io_buf.size());
+    ofs.open(fn_out.c_str());
+    writeToStream(ofs, remove_offset_priors);
 }

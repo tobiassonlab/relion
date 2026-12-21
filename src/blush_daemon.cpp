@@ -232,7 +232,7 @@ BlushDaemonClient& BlushDaemonClient::instance()
 }
 
 BlushDaemonClient::BlushDaemonClient()
-	: active(false), is_owner(false), child_pid(-1)
+	: active(false), is_owner(false), child_pid(-1), num_workers(1)
 {}
 
 BlushDaemonClient::~BlushDaemonClient()
@@ -482,7 +482,22 @@ bool BlushDaemonClient::ping()
 	std::string resp, err;
 	if (!sendRequest("{\"cmd\":\"ping\"}\n", resp, err))
 		return false;
-	return responseIsOk(resp, err);
+	if (!responseIsOk(resp, err))
+		return false;
+	num_workers = 1;
+	const size_t pos = resp.find("\"num_workers\"");
+	if (pos != std::string::npos)
+	{
+		const size_t colon = resp.find(':', pos);
+		if (colon != std::string::npos)
+		{
+			char *endp = NULL;
+			long v = std::strtol(resp.c_str() + colon + 1, &endp, 10);
+			if (endp != resp.c_str() + colon + 1 && v >= 1 && v <= 64)
+				num_workers = (int)v;
+		}
+	}
+	return true;
 }
 
 bool BlushDaemonClient::runStarFile(const std::string &star_file, const std::string &blush_args, std::string &err_out)

@@ -1005,7 +1005,7 @@ inline unsigned computeOccNy(unsigned npxb, unsigned long orientation_num, int d
 	unsigned ny = 1u;
 	if (npxb < resident)
 	{
-		const unsigned max_ny_cap = relion_cuda::isLargeL2(prof) ? 16u : 4u;
+		const unsigned max_ny_cap = relion_cuda::isMidOrLargeL2(prof) ? 16u : 4u;
 		const unsigned long occ_cap = (4ul * (unsigned long)resident + (unsigned long)npxb - 1ul) / (unsigned long)npxb;
 		const unsigned long ori_cap = std::max<unsigned long>(1ul, orientation_num / 8ul);
 		ny = (unsigned)std::min<unsigned long>((unsigned long)max_ny_cap, std::min(occ_cap, ori_cap));

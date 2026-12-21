@@ -32,7 +32,10 @@
 #include <cmath>
 #include "src/acc/acc_projector.h"
 #include "src/acc/acc_projectorkernel_impl.h"
+#include "src/acc/cuda/architecture_policy.h"
 #include "src/acc/cuda/cuda_settings.h"
+#include "src/acc/settings.h"
+#include "src/error.h"
 
 #ifndef D2C_R2_VARIANT
 #define D2C_R2_VARIANT 1
@@ -317,8 +320,12 @@ __global__ void __launch_bounds__(TO*TT*G) diff2_coarse_tiled_kernel(
 	const int ltid = tid % NT1;
 	const int tt = ltid % TT;
 	const int to = ltid / TT;
-	const int o0 = blockIdx.x * OB;
-	const int t0 = blockIdx.z * TB;
+	const bool swizzle_l2 = (dbg & 4) != 0;
+	const int ob = swizzle_l2 ? (int)blockIdx.y : (int)blockIdx.x;
+	const int pb = swizzle_l2 ? (int)blockIdx.z : (int)blockIdx.y;
+	const int tb = swizzle_l2 ? (int)blockIdx.x : (int)blockIdx.z;
+	const int o0 = ob * OB;
+	const int t0 = tb * TB;
 
 	for (int i = tid; i < OB * 6; i += NT)
 	{
@@ -338,7 +345,7 @@ __global__ void __launch_bounds__(TO*TT*G) diff2_coarse_tiled_kernel(
 			acc[k][j] = 0.f;
 	}
 
-	const int pbeg = blockIdx.y * chunks_per_split * SPC;
+	const int pbeg = pb * chunks_per_split * SPC;
 	const int pend = min(P, pbeg + chunks_per_split * SPC);
 
 	for (int pc = pbeg; pc < pend; pc += SPC)
@@ -491,7 +498,7 @@ __global__ void __launch_bounds__(TO*TT*G) diff2_coarse_tiled_kernel(
 			if (o < O && t < T)
 			{
 				XFLOAT v = acc[k][j];
-				if (EXPANDED && blockIdx.y == 0)
+				if (EXPANDED && pb == 0)
 					v += Bt[t];
 				atomicAdd(&g_diff2s[(size_t)o * T + t], v);
 			}
@@ -549,8 +556,12 @@ __global__ void __launch_bounds__(TO*TT*G) diff2_coarse_v3_kernel(
 	const int ltid = tid % NT1;
 	const int tt = ltid % TT;
 	const int to = ltid / TT;
-	const int o0 = blockIdx.x * OB;
-	const int t0 = blockIdx.z * TB;
+	const bool swizzle_l2 = (dbg & 4) != 0;
+	const int ob = swizzle_l2 ? (int)blockIdx.y : (int)blockIdx.x;
+	const int pb = swizzle_l2 ? (int)blockIdx.z : (int)blockIdx.y;
+	const int tb = swizzle_l2 ? (int)blockIdx.x : (int)blockIdx.z;
+	const int o0 = ob * OB;
+	const int t0 = tb * TB;
 
 	for (int i = tid; i < OB * 6; i += NT)
 	{
@@ -571,7 +582,7 @@ __global__ void __launch_bounds__(TO*TT*G) diff2_coarse_v3_kernel(
 			acc[k][j] = 0.f;
 	}
 
-	const int pbeg = blockIdx.y * chunks_per_split * SPC;
+	const int pbeg = pb * chunks_per_split * SPC;
 	const int pend = min(P, pbeg + chunks_per_split * SPC);
 
 	float2 pre[NPROJ];
@@ -768,7 +779,7 @@ __global__ void __launch_bounds__(TO*TT*G) diff2_coarse_v3_kernel(
 			if (o < O && t < T)
 			{
 				XFLOAT v = acc[k][j];
-				if (EXPANDED && blockIdx.y == 0)
+				if (EXPANDED && pb == 0)
 					v += Bt[t];
 				atomicAdd(&g_diff2s[(size_t)o * T + t], v);
 			}
@@ -1118,8 +1129,11 @@ void launchCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp, cons
 	if (bps <= 0)
 	{
 		auto kfn = KSel<PIPE, RO, RT, TO, TT, PC, G, EXPANDED>::fn;
-		if (envInt("RELION_D2C_CARVEOUT", -1) >= 0)
-			cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, envInt("RELION_D2C_CARVEOUT", -1));
+		const int env_carve = envInt("RELION_D2C_CARVEOUT", -1);
+		if (env_carve >= 0)
+		{
+			cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, env_carve);
+		}
 		cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kfn, NT, 0);
 		if (bps <= 0) bps = 1;
 		if (dev < 64) bps_cache[dev].store(bps, std::memory_order_relaxed);
@@ -1130,19 +1144,104 @@ void launchCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp, cons
 	int base = gx * gz;
 	int target = 2 * numSMs() * bps;             // aim for ~2 full waves
 	int ksplit = forcedKsplit() > 0 ? forcedKsplit() : (target + base - 1) / base;
-	// H13: at most 16 pixel splits. Worker threads launch concurrently, so the two-wave target per launch over-splits
-	// small local searches (more partial-sum atomics, no gain in fill); forced 8 or 16 both beat the uncapped value on
-	// FIX-BG-L3 (local it11-20 -0.4 s). RELION_H13_KSPLIT_CAP=<n> (0 = uncapped).
-	static const int ksplit_cap = envInt("RELION_H13_KSPLIT_CAP", 16);
+	// H13: scale pixel-split cap with SM count (16 on <=64 SM GPUs, up to 42 on 170-SM GPUs)
+	// so high-SM GPUs (L40S/H100/RTX 5090/B200) saturate on small local searches while avoiding
+	// excess partial-sum atomics on mid/low SM cards. RELION_H13_KSPLIT_CAP=<n> (0 = uncapped).
+	static const int env_ksplit_cap = envInt("RELION_H13_KSPLIT_CAP", -1);
+	const int ksplit_cap = (env_ksplit_cap >= 0) ? env_ksplit_cap : std::max(16, numSMs() / 4);
+	const int l2_opt = getSmallL2OptMode();
+	const relion_cuda::DeviceProfile &dev_prof = relion_cuda::getDeviceProfile(dev);
+	const bool sub_tex_l2 = (dev_prof.l2Bytes > 0 && dev_prof.l2Bytes < (64 << 20));
 	if (forcedKsplit() <= 0 && ksplit_cap > 0 && ksplit > ksplit_cap) ksplit = ksplit_cap;
 	int maxsplit = (chunks + 1) / 2;              // keep >= 2 super-chunks per split
 	if (ksplit > maxsplit) ksplit = maxsplit;
 	if (ksplit < 1) ksplit = 1;
 	int cps = (chunks + ksplit - 1) / ksplit;
 	ksplit = (chunks + cps - 1) / cps;
-	dim3 grid(gx, ksplit, gz);
+
+	// Swizzling dim3(gz, gx, ksplit) only changes CTA launch order when gz > 1 (when gz == 1,
+	// dim3(1, gx, ksplit) and dim3(gx, ksplit, 1) have identical linear CTA order).
+	const bool do_swizzle = (l2_opt >= 1) && (sub_tex_l2 || l2_opt == 2)
+	                     && (gz > 1)
+	                     && (gx <= 65535) && (ksplit <= 65535);
+	const int kdbg = (dbgMode() & ~4) | (do_swizzle ? 4 : 0);
+	dim3 grid = do_swizzle ? dim3(gz, gx, ksplit) : dim3(gx, ksplit, gz);
+
+	if (l2_opt == 2 && do_swizzle && O > 0 && T > 0)
+	{
+		static std::atomic<int> l2_checks(0);
+		if (l2_checks.load(std::memory_order_relaxed) < 4)
+		{
+			const size_t n_ot = (size_t)O * (size_t)T;
+			XFLOAT *d_swz = nullptr, *d_ref = nullptr;
+			if (cudaMalloc(&d_swz, n_ot * sizeof(XFLOAT)) == cudaSuccess &&
+			    cudaMalloc(&d_ref, n_ot * sizeof(XFLOAT)) == cudaSuccess)
+			{
+				if (l2_checks.fetch_add(1, std::memory_order_relaxed) < 4)
+				{
+					bool ok = (cudaMemsetAsync(d_swz, 0, n_ot * sizeof(XFLOAT), stream) == cudaSuccess)
+					       && (cudaMemsetAsync(d_ref, 0, n_ot * sizeof(XFLOAT), stream) == cudaSuccess);
+					if (ok)
+					{
+						KSel<PIPE, RO, RT, TO, TT, PC, G, EXPANDED>::launch(dim3(gz, gx, ksplit), NT, stream,
+								eulers, img_t, fp, Bt, pxy, projector, d_swz, O, T, P, cps, (dbgMode() & ~4) | 4);
+						ok = (cudaPeekAtLastError() == cudaSuccess);
+					}
+					if (ok)
+					{
+						KSel<PIPE, RO, RT, TO, TT, PC, G, EXPANDED>::launch(dim3(gx, ksplit, gz), NT, stream,
+								eulers, img_t, fp, Bt, pxy, projector, d_ref, O, T, P, cps, (dbgMode() & ~4));
+						ok = (cudaPeekAtLastError() == cudaSuccess);
+					}
+					std::vector<XFLOAT> h_swz(n_ot), h_ref(n_ot);
+					if (ok)
+					{
+						ok = (cudaMemcpyAsync(h_swz.data(), d_swz, n_ot * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream) == cudaSuccess)
+						  && (cudaMemcpyAsync(h_ref.data(), d_ref, n_ot * sizeof(XFLOAT), cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+					}
+					// Always synchronize before freeing device buffers and host vectors
+					const bool sync_ok = (cudaStreamSynchronize(stream) == cudaSuccess);
+					cudaFree(d_swz);
+					cudaFree(d_ref);
+					if (!ok || !sync_ok)
+						REPORT_ERROR("RELION_SMALL_L2_OPT=2 self-check FAILED: CUDA launch/copy/sync error");
+					double max_ad = 0.0, max_ref = 0.0;
+					for (size_t i = 0; i < n_ot; i++)
+					{
+						const double vr = (double)h_ref[i];
+						const double vt = (double)h_swz[i];
+						if (!std::isfinite(vr) || !std::isfinite(vt))
+							REPORT_ERROR("RELION_SMALL_L2_OPT=2 self-check FAILED: non-finite diff2 value");
+						const double ad = std::fabs(vt - vr);
+						if (ad > max_ad) max_ad = ad;
+						if (std::fabs(vr) > max_ref) max_ref = std::fabs(vr);
+					}
+					const double rel = max_ad / std::max(1e-30, max_ref);
+					if (max_ad > 1e-6 + 5e-5 * max_ref)
+					{
+						REPORT_ERROR("RELION_SMALL_L2_OPT=2 self-check FAILED in diff2_coarse swizzle: max_rel=" + std::to_string(rel));
+					}
+					std::printf(" [RELION_SMALL_L2_OPT=2] PASS diff2_coarse swizzle (O=%d, T=%d, P=%d, ksplit=%d, max_rel=%.3e)\n",
+					            O, T, P, ksplit, rel);
+					std::fflush(stdout);
+				}
+				else
+				{
+					cudaFree(d_swz);
+					cudaFree(d_ref);
+				}
+			}
+			else
+			{
+				if (d_swz) cudaFree(d_swz);
+				if (d_ref) cudaFree(d_ref);
+				cudaGetLastError();
+			}
+		}
+	}
+
 	KSel<PIPE, RO, RT, TO, TT, PC, G, EXPANDED>::launch(grid, NT, stream,
-			eulers, img_t, fp, Bt, pxy, projector, diff2s, O, T, P, cps, dbgMode());
+			eulers, img_t, fp, Bt, pxy, projector, diff2s, O, T, P, cps, kdbg);
 }
 
 template<bool EXPANDED>
@@ -1209,8 +1308,11 @@ void launchWideTCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp,
 	int bps = (dev < 64) ? bps_cache[dev].load(std::memory_order_relaxed) : 0;
 	if (bps <= 0)
 	{
-		if (envInt("RELION_D2C_CARVEOUT", -1) >= 0)
-			cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, envInt("RELION_D2C_CARVEOUT", -1));
+		const int env_carve = envInt("RELION_D2C_CARVEOUT", -1);
+		if (env_carve >= 0)
+		{
+			cudaFuncSetAttribute(kfn, cudaFuncAttributePreferredSharedMemoryCarveout, env_carve);
+		}
 		cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bps, kfn, NT, 0);
 		if (bps <= 0) bps = 1;
 		if (dev < 64) bps_cache[dev].store(bps, std::memory_order_relaxed);
@@ -1220,15 +1322,16 @@ void launchWideTCfg(const XFLOAT *eulers, const float2 *img_t, const XFLOAT *fp,
 	int base = gx;                                // gz = 1: all T <= 64 handled in one CTA!
 	int target = 2 * numSMs() * bps;              // aim for ~2 full waves across all SMs
 	int ksplit = forcedKsplit() > 0 ? forcedKsplit() : (target + base - 1) / base;
-	// With gz=1 (2x-3x fewer z-blocks than cfg=50), allow up to 32 pixel splits by default so small O=150..500
-	// still fills all 128 SMs cleanly on RTX 4090; explicit RELION_D2C_WIDET_KSPLIT_CAP or RELION_H13_KSPLIT_CAP overrides.
-	static const int widet_ksplit_cap = []() {
+	// With gz=1, scale pixel-split cap with SM count (>=32, up to 42+ on 170-SM GPUs);
+	// explicit RELION_D2C_WIDET_KSPLIT_CAP or RELION_H13_KSPLIT_CAP overrides.
+	static const int env_widet_ksplit_cap = []() {
 		if (const char *s = getenv("RELION_D2C_WIDET_KSPLIT_CAP"))
 			if (*s) return atoi(s);
 		if (const char *s = getenv("RELION_H13_KSPLIT_CAP"))
 			if (*s) return atoi(s);
-		return 32;
+		return -1;
 	}();
+	const int widet_ksplit_cap = (env_widet_ksplit_cap >= 0) ? env_widet_ksplit_cap : std::max(32, numSMs() / 4);
 	if (forcedKsplit() <= 0 && widet_ksplit_cap > 0 && ksplit > widet_ksplit_cap)
 		ksplit = widet_ksplit_cap;
 	int maxsplit = (chunks + 1) / 2;              // keep >= 2 super-chunks per split

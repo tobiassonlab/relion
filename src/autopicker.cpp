@@ -521,6 +521,7 @@ void AutoPicker::usage()
 
 void AutoPicker::initialise(int rank)
 {
+	relionLiftNofileLimit();
 #ifdef TIMING
 	TIMING_A0  =           timer.setNew("Initialise()");
 	TIMING_A1  =           timer.setNew("--Init");

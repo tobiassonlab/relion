@@ -10,18 +10,184 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <fcntl.h>
 #include <limits>
+#include <signal.h>
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #include <vector>
 
 #include "src/error.h"
 #include "src/float16.h"
+#include "src/local_cache.h"
 
 namespace relion_io {
+
+// Runtime toggle for Wave 2 local-buffered / parallel-flush output writes (Extract, Subtract, Polish):
+//   0 = off (legacy direct single-threaded sibling temp write)
+//   1 = on (default: local NVMe staging + parallel NFS flush + write-through cache ingest on remote mounts)
+//   2 = live self-check (verifies written NFS output bytes bit-for-bit against local source buffer)
+inline int getLocalStageOutMode()
+{
+	static const int mode = []() -> int {
+		const char *e = std::getenv("RELION_LOCAL_STAGE_OUT");
+		if (e == NULL || e[0] == '\0')
+			return 1;
+		int v = std::atoi(e);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
+
+inline std::string parentDirOf(const std::string &path)
+{
+	const size_t slash = path.find_last_of('/');
+	if (slash == std::string::npos)
+		return ".";
+	if (slash == 0)
+		return "/";
+	return path.substr(0, slash);
+}
+
+inline bool isPathParentRemote(const std::string &path)
+{
+	return relion_cache::isRemotePath(parentDirOf(path));
+}
+
+inline void writeAllFd(int fd, const void *buf, size_t nbytes, const std::string &path);
+
+inline bool copyFileToAtomicTarget(
+	const std::string &local_src,
+	const std::string &dest_path,
+	bool verify_mode2)
+{
+	static std::atomic<uint64_t> nfs_tmp_seq(0);
+	std::ostringstream oss;
+	oss << dest_path << ".tmp." << (long)getpid() << "." << nfs_tmp_seq.fetch_add(1, std::memory_order_relaxed);
+	const std::string nfs_tmp = oss.str();
+
+	int sfd = ::open(local_src.c_str(), O_RDONLY);
+	if (sfd < 0)
+		REPORT_ERROR("copyFileToAtomicTarget: cannot open local stage " + local_src + ": " + std::strerror(errno));
+
+	int dfd = ::open(nfs_tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0666);
+	if (dfd < 0)
+	{
+		const int err = errno;
+		::close(sfd);
+		REPORT_ERROR("copyFileToAtomicTarget: cannot open " + nfs_tmp + ": " + std::strerror(err));
+	}
+
+	std::vector<unsigned char> buf(4ULL << 20);
+	try
+	{
+		while (true)
+		{
+			ssize_t n = ::read(sfd, buf.data(), buf.size());
+			if (n < 0)
+			{
+				if (errno == EINTR) continue;
+				REPORT_ERROR("copyFileToAtomicTarget: read failed on " + local_src + ": " + std::strerror(errno));
+			}
+			if (n == 0) break;
+			writeAllFd(dfd, buf.data(), static_cast<size_t>(n), nfs_tmp);
+		}
+	}
+	catch (...)
+	{
+		::close(sfd);
+		::close(dfd);
+		::unlink(nfs_tmp.c_str());
+		throw;
+	}
+
+	::close(sfd);
+	if (::close(dfd) != 0)
+	{
+		const int err = errno;
+		::unlink(nfs_tmp.c_str());
+		REPORT_ERROR("copyFileToAtomicTarget: close failed on " + nfs_tmp + ": " + std::strerror(err));
+	}
+	if (::rename(nfs_tmp.c_str(), dest_path.c_str()) != 0)
+	{
+		const int err = errno;
+		::unlink(nfs_tmp.c_str());
+		REPORT_ERROR("copyFileToAtomicTarget: rename " + nfs_tmp + " -> " + dest_path + " failed: " + std::strerror(err));
+	}
+
+	if (verify_mode2)
+	{
+		int lfd = ::open(local_src.c_str(), O_RDONLY);
+		if (lfd < 0)
+			REPORT_ERROR("RELION_LOCAL_STAGE_OUT=2: failed reopening local stage " + local_src);
+		std::string verr;
+		const bool ok = relion_cache::verifyFdAgainstSource(lfd, dest_path, 0, verr);
+		::close(lfd);
+		if (!ok)
+			REPORT_ERROR("RELION_LOCAL_STAGE_OUT=2 self-check FAILED: " + verr);
+	}
+	return true;
+}
+
+inline void sweepDeadStageOutFilesOnce(const std::string &sdir)
+{
+	static std::atomic<bool> swept{false};
+	if (swept.exchange(true, std::memory_order_relaxed))
+		return;
+	DIR *ds = ::opendir(sdir.c_str());
+	if (!ds)
+		return;
+	const time_t now = ::time(nullptr);
+	struct dirent *e = nullptr;
+	while ((e = ::readdir(ds)) != nullptr)
+	{
+		const std::string name(e->d_name);
+		if (name.size() > 5 && name.compare(0, 5, "mrcs_") == 0)
+		{
+			const std::string full = sdir + "/" + name;
+			struct stat st;
+			if (::lstat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode))
+			{
+				pid_t pid = static_cast<pid_t>(std::strtol(name.c_str() + 5, nullptr, 10));
+				const bool dead = (pid <= 0) || (::kill(pid, 0) == -1 && errno == ESRCH);
+				if (dead && (now - st.st_mtim.tv_sec) >= 5)
+					(void)::unlink(full.c_str());
+			}
+		}
+	}
+	::closedir(ds);
+}
+
+inline bool makeLocalStagePath(std::string &out_path)
+{
+	if (!relion_cache::isEnabled())
+		return false;
+	const std::string cdir = relion_cache::getCacheDir();
+	if (cdir.empty())
+		return false;
+	struct statvfs vfs;
+	if (::statvfs(cdir.c_str(), &vfs) != 0)
+		return false;
+	const uint64_t blk = (vfs.f_frsize > 0) ? static_cast<uint64_t>(vfs.f_frsize) : static_cast<uint64_t>(vfs.f_bsize);
+	const uint64_t avail = static_cast<uint64_t>(vfs.f_bavail) * blk;
+	if (avail < (2ULL << 30))
+		return false;
+	const std::string sdir = cdir + "/.stage_out";
+	if (::mkdir(sdir.c_str(), 0775) != 0 && errno != EEXIST)
+		return false;
+	sweepDeadStageOutFilesOnce(sdir);
+	static std::atomic<uint64_t> stg_seq(0);
+	std::ostringstream oss;
+	oss << sdir << "/mrcs_" << (long)getpid() << "_" << stg_seq.fetch_add(1, std::memory_order_relaxed) << ".mrcs";
+	out_path = oss.str();
+	return true;
+}
 
 // Dynamically query Linux /proc/meminfo MemAvailable (bytes) for sizing
 // streaming/prefetch/EER buffers cleanly across 64 GB..256+ GB workstations.
@@ -163,7 +329,8 @@ public:
 		  g_min_(std::numeric_limits<double>::max()),
 		  g_max_(-std::numeric_limits<double>::max()),
 		  g_sum_(0.0), g_sum2_(0.0), g_sum_std2_(0.0),
-		  has_slices_(false)
+		  has_slices_(false),
+		  staged_locally_(false)
 	{}
 
 	~MrcsBufferedStackWriter()
@@ -322,21 +489,44 @@ public:
 		buf_.clear();
 		buf_.reserve(flush_threshold_ + sliceBytes());
 
-		// Write to a sibling temp file and atomically rename() on finalize() so
-		// in-place transforms (--i s.mrcs --o s.mrcs) never truncate unread input
-		// and aborts never leave a half-written stack with a corrupt 0-slice header.
-		static std::atomic<uint64_t> tmp_seq(0);
-		std::ostringstream oss;
-		oss << path_ << ".tmp." << (long)getpid() << "." << tmp_seq.fetch_add(1, std::memory_order_relaxed);
-		tmp_path_ = oss.str();
+		// Write to a sibling temp file (or local NVMe stage file when RELION_LOCAL_STAGE_OUT>=1
+		// and target resides on remote NFS/SMB) and atomically rename() on finalize().
+		staged_locally_ = false;
+		const int stage_mode = getLocalStageOutMode();
+		if (stage_mode >= 1 && isPathParentRemote(path_))
+		{
+			std::string local_tmp;
+			if (makeLocalStagePath(local_tmp))
+			{
+				fd_ = ::open(local_tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0664);
+				if (fd_ >= 0)
+				{
+					tmp_path_ = local_tmp;
+					staged_locally_ = true;
+					if (flush_threshold_ < (32ULL << 20))
+					{
+						flush_threshold_ = (32ULL << 20);
+						buf_.reserve(flush_threshold_ + sliceBytes());
+					}
+				}
+			}
+		}
 
-		fd_ = ::open(tmp_path_.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0666);
 		if (fd_ < 0)
 		{
-			const int err = errno;
-			const std::string failed_tmp = tmp_path_;
-			tmp_path_.clear();
-			REPORT_ERROR("MrcsBufferedStackWriter::open: failed to open " + failed_tmp + ": " + std::strerror(err));
+			static std::atomic<uint64_t> tmp_seq(0);
+			std::ostringstream oss;
+			oss << path_ << ".tmp." << (long)getpid() << "." << tmp_seq.fetch_add(1, std::memory_order_relaxed);
+			tmp_path_ = oss.str();
+
+			fd_ = ::open(tmp_path_.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0666);
+			if (fd_ < 0)
+			{
+				const int err = errno;
+				const std::string failed_tmp = tmp_path_;
+				tmp_path_.clear();
+				REPORT_ERROR("MrcsBufferedStackWriter::open: failed to open " + failed_tmp + ": " + std::strerror(err));
+			}
 		}
 
 		// Write placeholder 1024-byte header; finalized once at close via pwrite(..., 0)
@@ -495,17 +685,37 @@ public:
 		buf_.clear();
 		buf_.shrink_to_fit();
 		const std::string finished_tmp = tmp_path_;
+		const bool was_local_stage = staged_locally_;
 		tmp_path_.clear();
+		staged_locally_ = false;
 		if (close_rc != 0)
 		{
 			::unlink(finished_tmp.c_str());
 			REPORT_ERROR("MrcsBufferedStackWriter::finalize: close failed on " + finished_tmp + ": " + std::strerror(close_err));
 		}
-		if (::rename(finished_tmp.c_str(), path_.c_str()) != 0)
+		if (was_local_stage)
 		{
-			const int rename_err = errno;
-			::unlink(finished_tmp.c_str());
-			REPORT_ERROR("MrcsBufferedStackWriter::finalize: rename " + finished_tmp + " -> " + path_ + " failed: " + std::strerror(rename_err));
+			try
+			{
+				copyFileToAtomicTarget(finished_tmp, path_, getLocalStageOutMode() == 2);
+			}
+			catch (...)
+			{
+				::unlink(finished_tmp.c_str());
+				throw;
+			}
+			// Write-through cache synergy: move completed local NVMe stack into RELION_LOCAL_CACHE_DIR
+			if (!relion_cache::ingestFromLocalFile(path_, finished_tmp, /*move_local=*/true))
+				(void)::unlink(finished_tmp.c_str());
+		}
+		else
+		{
+			if (::rename(finished_tmp.c_str(), path_.c_str()) != 0)
+			{
+				const int rename_err = errno;
+				::unlink(finished_tmp.c_str());
+				REPORT_ERROR("MrcsBufferedStackWriter::finalize: rename " + finished_tmp + " -> " + path_ + " failed: " + std::strerror(rename_err));
+			}
 		}
 	}
 
@@ -518,6 +728,11 @@ public:
 		const void *payload, size_t payload_bytes,
 		double amin, double amax, double amean, double arms)
 	{
+		unsigned char hdr[1024];
+		buildMrc2DStackHeader(hdr, nx, ny, nz, (angpix > 0.0 ? angpix : 1.0), write_float16, amin, amax, amean, arms);
+
+		const int stage_mode = getLocalStageOutMode();
+		// Write directly to sibling temp on destination FS (already 1 sequential buffer in RAM!)
 		static std::atomic<uint64_t> tmp_seq(0);
 		std::ostringstream oss;
 		oss << path << ".tmp." << (long)getpid() << "." << tmp_seq.fetch_add(1, std::memory_order_relaxed);
@@ -527,8 +742,6 @@ public:
 		if (fd < 0)
 			REPORT_ERROR("MrcsBufferedStackWriter::writeFullStack: failed to open " + tmp_path + ": " + std::strerror(errno));
 
-		unsigned char hdr[1024];
-		buildMrc2DStackHeader(hdr, nx, ny, nz, (angpix > 0.0 ? angpix : 1.0), write_float16, amin, amax, amean, arms);
 		try
 		{
 			writeAllFd(fd, hdr, 1024, tmp_path);
@@ -553,10 +766,44 @@ public:
 			::unlink(tmp_path.c_str());
 			REPORT_ERROR("MrcsBufferedStackWriter::writeFullStack: rename " + tmp_path + " -> " + path + " failed: " + std::strerror(err));
 		}
+
+		if (stage_mode == 2)
+		{
+			std::string verr;
+			if (!relion_cache::verifyReadAgainstSource(path, 0, hdr, 1024, verr))
+				REPORT_ERROR("RELION_LOCAL_STAGE_OUT=2 header self-check FAILED: " + verr);
+			if (payload_bytes > 0 && !relion_cache::verifyReadAgainstSource(path, 1024, payload, payload_bytes, verr))
+				REPORT_ERROR("RELION_LOCAL_STAGE_OUT=2 payload self-check FAILED: " + verr);
+		}
+
+		// Optional write-through local NVMe cache population when output is on remote NFS
+		if (stage_mode >= 1 && relion_cache::isEnabled() && isPathParentRemote(path))
+		{
+			std::string local_tmp;
+			if (makeLocalStagePath(local_tmp))
+			{
+				int lfd = ::open(local_tmp.c_str(), O_CREAT | O_TRUNC | O_WRONLY, 0664);
+				if (lfd >= 0)
+				{
+					bool ok = true;
+					try
+					{
+						writeAllFd(lfd, hdr, 1024, local_tmp);
+						if (payload_bytes > 0)
+							writeAllFd(lfd, payload, payload_bytes, local_tmp);
+					}
+					catch (...) { ok = false; }
+					if (::close(lfd) != 0) ok = false;
+					if (!ok || !relion_cache::ingestFromLocalFile(path, local_tmp, /*move_local=*/true))
+						(void)::unlink(local_tmp.c_str());
+				}
+			}
+		}
 	}
 
 	int slicesWritten() const { return nz_written_; }
 	bool isOpen() const { return fd_ >= 0; }
+	void abortAndCleanupPublic() noexcept { abortAndCleanup(); }
 
 private:
 	void abortAndCleanup() noexcept
@@ -584,6 +831,7 @@ private:
 	size_t flush_threshold_;
 	double g_min_, g_max_, g_sum_, g_sum2_, g_sum_std2_;
 	bool has_slices_;
+	bool staged_locally_;
 	std::vector<unsigned char> buf_;
 };
 

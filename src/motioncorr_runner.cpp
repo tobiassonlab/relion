@@ -770,7 +770,9 @@ void MotioncorrRunner::run()
 	}
 
 	MovieLoader::AsyncMoviePrefetcher prefetcher;
-	const bool use_prefetch = do_own && fn_micrographs.size() > 1 && !isMotionCorrEnvFlagTrue("RELION_NO_MOVIE_PREFETCH");
+	const bool use_prefetch = do_own && !fn_micrographs.empty()
+	                        && (MovieLoader::AsyncMoviePrefetcher::getMoviePrefetchMode() > 0)
+	                        && !isMotionCorrEnvFlagTrue("RELION_NO_MOVIE_PREFETCH");
 
 	auto enqueueOne = [&](long int next_idx)
 	{
@@ -787,6 +789,10 @@ void MotioncorrRunner::run()
 		req.clamp_frames = true;
 		prefetcher.enqueue(req);
 	};
+
+	// Kick off cold-start prefetch for movie 0 immediately
+	if (use_prefetch)
+		enqueueOne(0);
 
 	for (long int imic = 0; imic < static_cast<long int>(fn_micrographs.size()); imic++)
 	{

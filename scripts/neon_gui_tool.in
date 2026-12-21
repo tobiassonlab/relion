@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
 #
-# RELION-5 Neon Version B — Unified GUI External / PostProcess Helper (`relion_neon_gui_tool`).
+# RELION-5 Neon Version B - Unified GUI External / PostProcess Helper (`relion_neon_gui_tool`).
 #
 # Bridges RELION GUI jobs (PostProcess Neon tab & External job presets) cleanly to:
 #   - posthoc_spisonet : 3DFSC + spIsoNet AMP anisotropy restoration + PostProcess
@@ -10,6 +10,7 @@
 #   - rebalance        : relion_neon_diag orient --rebalance (smart orientation rebalancing)
 #   - diag_class3d     : relion_neon_diag class3d (switching / entropy / P_max)
 #   - diag_scale       : relion_neon_diag scale (per-particle scale audit)
+#   - diag_ctf         : relion_neon_diag ctf (defocus, astigmatism & tilted-ice plane audit)
 #   - recovar          : relion_recovar pipeline (isolated JAX/CUDA env, zdim >= 4 guard)
 #   - csparc2star      : relion_csparc2star (accelerated pyem v0.69)
 #
@@ -38,12 +39,36 @@ export MPLBACKEND=Agg
 
 exec "$python_executable" - "$script_dir" "$@" <<'PYEOF'
 import argparse
+import math
 import os
 import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+
+def parse_positive_float(raw, field_name):
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        val = float(s)
+    except ValueError:
+        raise ValueError(f"Invalid numeric value for {field_name}: {raw!r}")
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite value for {field_name}: {raw!r}")
+    return val if val > 0.0 else None
+
+
+def parse_int_or_default(raw, default_val, field_name):
+    s = str(raw if raw is not None else "").strip()
+    if not s:
+        return default_val
+    try:
+        return int(s)
+    except ValueError:
+        raise ValueError(f"Invalid integer value for {field_name}: {raw!r}")
 
 
 def run_cmd(cmd, env=None):
@@ -118,7 +143,7 @@ def main():
     ap = argparse.ArgumentParser(description="RELION-5 Neon GUI Tool Dispatcher", allow_abbrev=False)
     ap.add_argument("--tool", required=True,
                     choices=["posthoc_spisonet", "diag_orient", "rebalance",
-                             "diag_class3d", "diag_scale", "recovar", "csparc2star"])
+                             "diag_class3d", "diag_scale", "diag_ctf", "recovar", "csparc2star"])
     ap.add_argument("--o", "--output", dest="out_dir", required=True)
     ap.add_argument("--j", "--threads", dest="threads", type=int, default=4)
     ap.add_argument("--pipeline_control", "--pipeline-control", dest="pipeline_control", nargs="?", const="", default="")
@@ -149,6 +174,9 @@ def main():
     ap.add_argument("--passthrough", nargs="?", const="", default="")
     ap.add_argument("--copy_alpha", nargs="?", const="No", default="No")
     ap.add_argument("--copy_anisomag", nargs="?", const="No", default="No")
+    ap.add_argument("--fit_planes", nargs="?", const="Yes", default="Yes")
+    ap.add_argument("--min_particles_per_mic", nargs="?", const="15", default="15")
+    ap.add_argument("--apix", nargs="?", const="-1", default="-1")
     ap.add_argument("--extra_args", nargs="?", const="", default="")
 
     try:
@@ -231,8 +259,9 @@ def main():
 
             pp_cmd = [pp_bin, "--i", dst_h1, "--i2", dst_h2, "--mask", mask,
                       "--o", out_dir / "spisonet_postprocess", "--auto_bfac", "--autob_lowres", "10"]
-            if args.angpix and float(args.angpix) > 0:
-                pp_cmd += ["--angpix", str(args.angpix)]
+            angpix_val = parse_positive_float(args.angpix, "--angpix")
+            if angpix_val is not None:
+                pp_cmd += ["--angpix", str(angpix_val)]
             run_cmd(pp_cmd, env=env)
             out_nodes = [
                 (str(dst_h1), "DensityMap.mrc.relion.halfmap"),
@@ -253,8 +282,9 @@ def main():
                 cmd += ["--mask", args.in_mask]
             if args.in_parts:
                 cmd += ["--particles", args.in_parts]
-            if args.angpix and float(args.angpix) > 0:
-                cmd += ["--apix", str(args.angpix)]
+            angpix_val = parse_positive_float(args.angpix, "--angpix")
+            if angpix_val is not None:
+                cmd += ["--apix", str(angpix_val)]
             if args.threads > 0:
                 cmd += ["--threads", str(args.threads)]
             cmd += extra
@@ -296,6 +326,26 @@ def main():
                 bin_dir / "relion_neon_diag", "scale", "-i", args.in_parts,
                 "--json", out_dir / "scale_diag.json", "--plot", out_dir / "scale_diag.png", *extra
             ])
+
+        elif args.tool == "diag_ctf":
+            if not args.in_parts:
+                raise ValueError("diag_ctf requires Input particles STAR (--in_parts).")
+            cmd = [
+                bin_dir / "relion_neon_diag", "ctf", "-i", args.in_parts,
+                "--json", out_dir / "ctf_diag.json", "--plot", out_dir / "ctf_diag.png",
+            ]
+            if str(args.fit_planes).strip().lower() in ("yes", "true", "1"):
+                min_ppm = max(3, parse_int_or_default(args.min_particles_per_mic, 15, "--min_particles_per_mic"))
+                cmd += ["--fit-planes", "--min-particles-per-mic", str(min_ppm)]
+            eff_apix = parse_positive_float(args.apix, "--apix")
+            if eff_apix is None:
+                eff_apix = parse_positive_float(args.angpix, "--angpix")
+            if eff_apix is not None:
+                cmd += ["--apix", str(eff_apix)]
+            if args.threads > 0:
+                cmd += ["--threads", str(args.threads)]
+            cmd += extra
+            run_cmd(cmd)
 
         elif args.tool == "recovar":
             if not args.in_parts:

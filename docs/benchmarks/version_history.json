@@ -1,0 +1,399 @@
+{
+  "schema_version": 1,
+  "description": "Longitudinal public benchmark canary ledger across RELION-5 Neon releases vs Stock RELION 5.1.1.",
+  "releases": [
+    {
+      "version": "stock_5.1.1",
+      "date": "2026-12-18",
+      "git_ref": "3dem/relion ver5.1 @ e7823d26"
+    },
+    {
+      "version": "v5.0.0",
+      "date": "2026-12-18",
+      "git_ref": "tag v5.0.0"
+    },
+    {
+      "version": "v5.0.1",
+      "date": "2026-12-19",
+      "git_ref": "tag v5.0.1 (P2P ACS probe + Topaz 0.2.x)"
+    },
+    {
+      "version": "v5.0.2",
+      "date": "2026-12-20",
+      "git_ref": "tag v5.0.2 (PR #1 + OpenMP/FFTW livelock fix)"
+    },
+    {
+      "version": "v5.0.3",
+      "date": "2026-12-20",
+      "git_ref": "tag v5.0.3 @ 64810c64"
+    },
+    {
+      "version": "v5.0.4",
+      "date": "2026-12-21",
+      "git_ref": "tag v5.0.4 (all 11 Group A + Group B items)"
+    }
+  ],
+  "canaries": [
+    {
+      "id": "80s_105k_refine3d_std_full_2x4090",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX 4090 / 24C",
+      "metric": "wall_s",
+      "stock_5.1.1": 8070.1,
+      "v5.0.0": 834.1,
+      "v5.0.3": 768.69,
+      "parity": "3.25946 A (exact vs Stock), CC=0.99736"
+    },
+    {
+      "id": "80s_it021_j8_2x4090",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX 4090 / 24C",
+      "metric": "wall_s",
+      "stock_5.1.1": 315.5,
+      "v5.0.0": 34.18,
+      "v5.0.3": 32.33
+    },
+    {
+      "id": "80s_it021_j12_2x4090",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX 4090 / 24C",
+      "metric": "wall_s",
+      "v5.0.0": 41.29,
+      "v5.0.3": 33.63
+    },
+    {
+      "id": "80s_it021_j24_2x4090",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX 4090 / 24C",
+      "metric": "wall_s",
+      "v5.0.2": 41.22,
+      "v5.0.3": 33.69
+    },
+    {
+      "id": "80s_it021_j12_2xblackwell",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX PRO 4000 Blackwell / 12C",
+      "metric": "wall_s",
+      "v5.0.0": 50.91,
+      "v5.0.3": 42.77
+    },
+    {
+      "id": "80s_it021_j12_2xada4k",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX 4000 Ada / 12C",
+      "metric": "wall_s",
+      "v5.0.0": 54.28,
+      "v5.0.3": 52.34
+    },
+    {
+      "id": "80s_it021_1gpu_3080ti",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x RTX 3080 Ti (12G) / 14C",
+      "metric": "wall_s",
+      "v5.0.0": 113.44,
+      "v5.0.3": 98.97
+    },
+    {
+      "id": "80s_it021_1gpu_2080ti",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x RTX 2080 Ti (11G) / 14C",
+      "metric": "wall_s",
+      "v5.0.0": 192.71,
+      "v5.0.3": 178.27
+    },
+    {
+      "id": "80s_it021_1gpu_q5000",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x Quadro RTX 5000 (16G) / 4C",
+      "metric": "wall_s",
+      "v5.0.0": 266.77,
+      "v5.0.3": 257.08
+    },
+    {
+      "id": "80s_vdam_1gpu_4090",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x RTX 4090 (24G)",
+      "metric": "wall_s",
+      "stock_5.1.1": 1702.55,
+      "v5.0.0": 197.42,
+      "v5.0.3": 127.19,
+      "v5.0.4": 127.58
+    },
+    {
+      "id": "80s_vdam_2gpu_4090",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX 4090 (24G)",
+      "metric": "wall_s",
+      "stock_5.1.1": 1497.55,
+      "v5.0.3": 158.25,
+      "v5.0.4": 108.02
+    },
+    {
+      "id": "80s_vdam_1gpu_blackwell",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x RTX PRO 4000 Blackwell (24G)",
+      "metric": "wall_s",
+      "stock_5.1.1": 1685.15,
+      "v5.0.0": 204.6,
+      "v5.0.3": 137.83,
+      "v5.0.4": 136.39
+    },
+    {
+      "id": "80s_vdam_2gpu_blackwell",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX PRO 4000 Blackwell (24G)",
+      "metric": "wall_s",
+      "v5.0.3": 159.2,
+      "v5.0.4": 115.98
+    },
+    {
+      "id": "80s_vdam_1gpu_ada4k",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x RTX 4000 Ada (20G)",
+      "metric": "wall_s",
+      "stock_5.1.1": 1361.76,
+      "v5.0.0": 206.25,
+      "v5.0.3": 159.34,
+      "v5.0.4": 165.45
+    },
+    {
+      "id": "80s_vdam_2gpu_ada4k",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX 4000 Ada (20G, PCIe ACS)",
+      "metric": "wall_s",
+      "v5.0.3": 167.6,
+      "v5.0.4": 131.37
+    },
+    {
+      "id": "80s_vdam_1gpu_3080ti",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x RTX 3080 Ti (12G)",
+      "metric": "wall_s",
+      "stock_5.1.1": 2185.47,
+      "v5.0.0": 365.63,
+      "v5.0.3": 216.36,
+      "v5.0.4": 195.14
+    },
+    {
+      "id": "80s_vdam_2gpu_ws_c",
+      "dataset": "EMPIAR-10028",
+      "hardware": "RTX 3080 Ti (12G) + RTX 2080 Ti (11G)",
+      "metric": "wall_s",
+      "v5.0.3": 202.65,
+      "v5.0.4": 177.72
+    },
+    {
+      "id": "80s_vdam_1gpu_2080ti",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x RTX 2080 Ti (11G)",
+      "metric": "wall_s",
+      "stock_5.1.1": 2175.9,
+      "v5.0.0": 369.3,
+      "v5.0.3": 223.28
+    },
+    {
+      "id": "80s_vdam_1gpu_q5000",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x Quadro RTX 5000 (16G)",
+      "metric": "wall_s",
+      "stock_5.1.1": 2306.78,
+      "v5.0.0": 614.8,
+      "v5.0.3": 566.21
+    },
+    {
+      "id": "80s_recon_pad3_1083_4090",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x RTX 4090 (24G) / 24C",
+      "metric": "wall_s",
+      "v5.0.2": 724.58,
+      "v5.0.3": 45.13,
+      "parity": "r=1.0, rms_rel=1.61e-13"
+    },
+    {
+      "id": "80s_recon_pad3_1083_blackwell",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x RTX PRO 4000 Blackwell (24G) / 12C",
+      "metric": "wall_s",
+      "v5.0.2": 528.22,
+      "v5.0.3": 61.98
+    },
+    {
+      "id": "80s_recon_pad3_1083_ada4k",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x RTX 4000 Ada (20G) / 12C",
+      "metric": "wall_s",
+      "v5.0.2": 585.8,
+      "v5.0.3": 95.37
+    },
+    {
+      "id": "betagal_ctf_reg_sig300_4090",
+      "dataset": "EMPIAR-10204",
+      "hardware": "1x RTX 4090",
+      "metric": "wall_s",
+      "v5.0.2": 20.15,
+      "v5.0.3": 3.27
+    },
+    {
+      "id": "betagal_ctf_reg_sig300_blackwell",
+      "dataset": "EMPIAR-10204",
+      "hardware": "1x RTX PRO 4000 Blackwell",
+      "metric": "wall_s",
+      "v5.0.2": 19.15,
+      "v5.0.3": 4.12
+    },
+    {
+      "id": "betagal_polish_2gpu_fp64_4090",
+      "dataset": "EMPIAR-10204",
+      "hardware": "2x RTX 4090 / 24C",
+      "metric": "wall_s",
+      "stock_5.1.1": 225.59,
+      "v5.0.0": 19.19,
+      "v5.0.3": 15.47
+    },
+    {
+      "id": "betagal_polish_2gpu_fp64_blackwell",
+      "dataset": "EMPIAR-10204",
+      "hardware": "2x RTX PRO 4000 Blackwell / 12C",
+      "metric": "wall_s",
+      "stock_5.1.1": 233.57,
+      "v5.0.0": 22.41,
+      "v5.0.3": 17.7
+    },
+    {
+      "id": "betagal_polish_2gpu_fp64_ada4k",
+      "dataset": "EMPIAR-10204",
+      "hardware": "2x RTX 4000 Ada / 12C",
+      "metric": "wall_s",
+      "stock_5.1.1": 238.16,
+      "v5.0.0": 26.88,
+      "v5.0.3": 20.81
+    },
+    {
+      "id": "betagal_polish_2gpu_fp64_ws_c",
+      "dataset": "EMPIAR-10204",
+      "hardware": "RTX 3080 Ti + 2080 Ti / 14C",
+      "metric": "wall_s",
+      "stock_5.1.1": 420.66,
+      "v5.0.0": 50.78,
+      "v5.0.3": 27.18
+    },
+    {
+      "id": "betagal_polish_2gpu_fp64_ws_d",
+      "dataset": "EMPIAR-10204",
+      "hardware": "Quadro RTX 5000 + 2080 Ti / 4C",
+      "metric": "wall_s",
+      "stock_5.1.1": 536.41,
+      "v5.0.0": 69.31,
+      "v5.0.3": 52.79
+    },
+    {
+      "id": "80s_c3d_skip_K8_blush_2x4090",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX 4090 / 24C",
+      "metric": "wall_s",
+      "stock_5.1.1": 2040.07,
+      "v5.0.0": 172.89,
+      "v5.0.3": 159.78
+    },
+    {
+      "id": "splice_flex_analyse_327k",
+      "dataset": "EMPIAR-10180",
+      "hardware": "24C Zen 4 CPU",
+      "metric": "wall_s",
+      "stock_5.1.1": 140.6,
+      "v5.0.0": 63.2,
+      "v5.0.3": 60.8
+    },
+    {
+      "id": "80s_multibody_2body_5it_2x4090",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX 4090 / 24C",
+      "metric": "wall_s",
+      "stock_5.1.1": 1698.98,
+      "v5.0.3": 396.08,
+      "v5.0.4": 303.21,
+      "iso_stepup_v503_to_v504": "543.70 s -> 330.24 s (1.65x; steady-state 102.7 -> 57.5 s/iter = 1.79x)",
+      "parity": "Stock PP bit-exact: 3.6000 A (body1), 3.8592 A (body2); Half-2 canary 0/980 H1 diffs"
+    },
+    {
+      "id": "80s_multibody_2body_5it_2xblackwell",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX PRO 4000 Blackwell / 12C",
+      "metric": "wall_s",
+      "v5.0.3": 725.46,
+      "v5.0.4": 355.8
+    },
+    {
+      "id": "80s_multibody_2body_5it_2xada4k",
+      "dataset": "EMPIAR-10028",
+      "hardware": "2x RTX 4000 Ada / 12C",
+      "metric": "wall_s",
+      "v5.0.3": 792.74,
+      "v5.0.4": 521.8
+    },
+    {
+      "id": "80s_multibody_2body_2it_ws_c",
+      "dataset": "EMPIAR-10028",
+      "hardware": "RTX 3080 Ti (12G) + RTX 2080 Ti (11G) / 14C",
+      "metric": "wall_s",
+      "v5.0.3": 598.54,
+      "v5.0.4": 373.26
+    },
+    {
+      "id": "80s_recon_pad3_1083_20k_3080ti",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x RTX 3080 Ti (12G) / 14C",
+      "metric": "wall_s",
+      "v5.0.3": 69.28,
+      "v5.0.4": 61.39
+    },
+    {
+      "id": "80s_recon_pad3_1083_20k_2080ti",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x RTX 2080 Ti (11G) / 14C",
+      "metric": "wall_s",
+      "v5.0.3": 76.97,
+      "v5.0.4": 67.24
+    },
+    {
+      "id": "80s_recon_pad3_1083_10k_q5000",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x Quadro RTX 5000 (16G) / 4C",
+      "metric": "wall_s",
+      "v5.0.3": 94.87,
+      "v5.0.4": 78.72
+    },
+    {
+      "id": "80s_it021_10k_q5000_small_l2",
+      "dataset": "EMPIAR-10028",
+      "hardware": "1x Quadro RTX 5000 (16G, 4M L2) / 4C",
+      "metric": "wall_s",
+      "v5.0.3": 91.65,
+      "v5.0.4": 79.09
+    },
+    {
+      "id": "80s_nfs_async3d_ckpt_2x4090",
+      "dataset": "EMPIAR-10028 (shared NFS)",
+      "hardware": "2x RTX 4090 / 24C + NFS",
+      "metric": "wall_s",
+      "v5.0.3": 60.0,
+      "v5.0.4": 51.5
+    },
+    {
+      "id": "betagal_nfs_motioncorr_prefetch",
+      "dataset": "EMPIAR-10204 (shared NFS, 8 mov)",
+      "hardware": "24C CPU + NFS",
+      "metric": "wall_s",
+      "v5.0.3": 26.19,
+      "v5.0.4": 24.62
+    },
+    {
+      "id": "80s_nfs_subtract_stageout",
+      "dataset": "EMPIAR-10028 (shared NFS)",
+      "hardware": "1x RTX 4090 + NFS",
+      "metric": "wall_s",
+      "v5.0.3": 8.56,
+      "v5.0.4": 7.78
+    }
+  ]
+}

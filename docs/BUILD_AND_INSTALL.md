@@ -1,13 +1,13 @@
 # Build & Installation Guide
 
-This guide covers building **RELION-5 Neon** (`v5.0.0`) from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs, running the built-in test suites, and optionally installing the out-of-process companion tools under `neon_tools/`.
+This guide covers building **RELION-5 Neon** (`v5.0.4`) from source across Turing (`sm_75`), Ampere (`sm_86`), Ada Lovelace (`sm_89`), and Blackwell (`sm_120`) GPUs, running the built-in test suites, and optionally installing the out-of-process companion tools under `neon_tools/`.
 
 ---
 
 ## 1. Prerequisites
 
 - **OS**: Linux x86_64 (tested on Ubuntu 24.04 LTS)
-- **Compiler**: GCC 11+ (tested with GCC 13.3.0)
+- **Compiler**: GCC 11+ recommended (`GCC >= 8` required for `<charconv>` in `src/metadata_table.cpp`; tested with GCC 13.3.0). On older HPC clusters where the default MPI wrapper targets GCC 7, export `OMPI_CXX` and `OMPI_CC` pointing to GCC 8+ before running `cmake`.
 - **CUDA Toolkit**: CUDA 12.4+ (`12.6`-`12.9` tested; `sm_120` Blackwell requires CUDA 12.8+)
 - **MPI**: Open MPI 4.1+ (or MPICH)
 - **Core Libraries**: FFTW3 (double + single precision, OpenMP/threads), libtiff, libpng, libz, FLTK 1.3+ (for GUI), CMake 3.21+

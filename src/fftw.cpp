@@ -51,6 +51,7 @@
 #include <mutex>
 #include <string.h>
 #include <math.h>
+#include <sys/resource.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -131,8 +132,28 @@ void FourierTransformer::setFftwPlanThreads(int nthreads)
 	}
 }
 
+void relionLiftNofileLimit()
+{
+	static std::once_flag nofile_once;
+	std::call_once(nofile_once, []() {
+		struct rlimit rl;
+		if (::getrlimit(RLIMIT_NOFILE, &rl) != 0)
+			return;
+		const rlim_t target = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 16384)
+		                      ? static_cast<rlim_t>(16384)
+		                      : rl.rlim_max;
+		if (rl.rlim_cur < target)
+		{
+			struct rlimit next_rl = rl;
+			next_rl.rlim_cur = target;
+			(void)::setrlimit(RLIMIT_NOFILE, &next_rl);
+		}
+	});
+}
+
 void relionInitCpuThreading(int nr_threads)
 {
+	relionLiftNofileLimit();
 	if (nr_threads < 1)
 		nr_threads = 1;
 #ifdef _OPENMP
@@ -140,10 +161,14 @@ void relionInitCpuThreading(int nr_threads)
 #endif
 #if defined(HAVE_FFTW_THREADS) && !defined(MKLFFT)
 	static std::once_flag fftw_threads_init_once;
+	static int fftw_init_ok = 1;
+	static int fftwf_init_ok = 1;
 	std::call_once(fftw_threads_init_once, []() {
-		fftw_init_threads();
-		fftwf_init_threads();
+		fftw_init_ok = fftw_init_threads();
+		fftwf_init_ok = fftwf_init_threads();
 	});
+	if (fftw_init_ok == 0 || fftwf_init_ok == 0)
+		REPORT_ERROR("Multithreaded FFTW failed to initialize");
 #endif
 #if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
 	FourierTransformer::setFftwPlanThreads(nr_threads);
@@ -724,7 +749,12 @@ void randomizePhasesBeyondFourier(MultidimArray<Complex> &FT, int index, RandomS
 			}
 		}
 
-		#pragma omp parallel for schedule(static)
+		const bool use_omp_chunk = ((k_end - k0) > 1)
+#ifdef _OPENMP
+			&& !omp_in_parallel()
+#endif
+			;
+		#pragma omp parallel for schedule(static) if(use_omp_chunk)
 		for (long int k = k0; k < k_end; k++)
 		{
 			const long int kp = (k < xdim) ? k : k - zdim;

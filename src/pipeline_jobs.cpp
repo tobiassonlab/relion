@@ -258,17 +258,18 @@ float JobOption::getNumber(std::string &errmsg)
 	}
 	else
 	{
-		float retval;
-		int ok = sscanf(value.c_str(), "%f", &retval);
+		float retval = 0.f;
+		char trailing = '\0';
+		int ok = sscanf(value.c_str(), "%f %c", &retval, &trailing);
 
-		if (ok)
+		if (ok == 1 && std::isfinite(retval))
 		{
 			return retval;
 		}
 		else
 		{
-			errmsg = "Error in textToFloat of " + value;
-			return 0.;
+			errmsg = "Error in textToFloat of '" + value + "'";
+			return 0.f;
 		}
 	}
 }
@@ -394,6 +395,12 @@ bool RelionJob::read(std::string fn, bool &_is_continue, bool do_initialise)
 
 			if (do_initialise)
 				initialise(type);
+			else
+			{
+				// Reset every option to its default so missing legacy/stock keys never inherit stale values
+				for (std::map<std::string,JobOption>::iterator it=joboptions.begin(); it!=joboptions.end(); ++it)
+					(it->second).value = (it->second).default_value;
+			}
 
 			// Read in all the stored options
 			bool read_all = true;
@@ -436,9 +443,18 @@ bool RelionJob::read(std::string fn, bool &_is_continue, bool do_initialise)
 
 		MDhead.getValue(EMDL_JOB_IS_CONTINUE, is_continue);
 		_is_continue = is_continue;
-		MDhead.getValue(EMDL_JOB_IS_TOMO, is_tomo);
 		if (do_initialise)
+		{
+			is_tomo = false;
+			MDhead.getValue(EMDL_JOB_IS_TOMO, is_tomo);
 			initialise(type);
+		}
+		else
+		{
+			// Reset every option to its default so opening a Stock RELION job.star never leaks prior Neon toggles
+			for (std::map<std::string,JobOption>::iterator it=joboptions.begin(); it!=joboptions.end(); ++it)
+				(it->second).value = (it->second).default_value;
+		}
 
 		MDvals.read(fn_star, "joboptions_values");
 		std::string label, value;
@@ -503,6 +519,29 @@ bool RelionJob::read(std::string fn, bool &_is_continue, bool do_initialise)
 	}
 }
 
+static bool isNeonOnlyJobOption(int job_type, const std::string &key)
+{
+	if (key == "do_auto_scratch")
+		return true;
+	if (key.find("neon_") != std::string::npos)
+		return true;
+	if (job_type == PROC_MOTIONCORR &&
+	    (key == "do_own_motioncor_gpu" || key == "own_motioncor_gpu_ids"))
+		return true;
+	if (job_type == PROC_CTFFIND &&
+	    (key == "nr_threads" || key == "do_tilt_search" || key == "do_thickness" ||
+	     key.compare(0, 10, "thickness_") == 0))
+		return true;
+	if ((job_type == PROC_EXTRACT || job_type == PROC_SUBTRACT ||
+	     job_type == PROC_POST || job_type == PROC_RESMAP) &&
+	    (key == "nr_threads" || key == "use_gpu" || key == "gpu_ids"))
+		return true;
+	if ((job_type == PROC_MOTIONREFINE || job_type == PROC_CTFREFINE) &&
+	    (key == "use_gpu" || key == "gpu_ids"))
+		return true;
+	return false;
+}
+
 void RelionJob::write(std::string fn)
 {
 	// If fn is empty, use the hidden name
@@ -534,9 +573,13 @@ void RelionJob::write(std::string fn)
 	MDhead.setName("job");
 	MDhead.write(fh);
 
-	// Now make a table with all the values
+	// Now make a table with all the values.
+	// Omit Neon-only options when they are at their Stock-equivalent default value so
+	// default Neon job.star / .gui_*job.star files open in Stock RELION 5.1.1 with zero warnings.
 	for (std::map<std::string,JobOption>::iterator it=joboptions.begin(); it!=joboptions.end(); ++it)
 	{
+		if (isNeonOnlyJobOption(type, it->first) && (it->second).value == (it->second).default_value)
+			continue;
 		(it->second).writeToMetaDataTable(MDvals);
 	}
 	MDvals.setName("joboptions_values");
@@ -618,13 +661,13 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 		bool is_first_line = true;
 		bool emitted_neon_env = false;
 		bool emitted_job_env = false;
-		bool uses_blush_or_refine = false;
+		bool uses_relion_cmd = false;
 		for (size_t icom = 0; icom < commands.size(); icom++)
 		{
-			if (commands[icom].find("relion_refine") != std::string::npos ||
+			if (commands[icom].find("relion_") != std::string::npos ||
 			    commands[icom].find("--blush") != std::string::npos)
 			{
-				uses_blush_or_refine = true;
+				uses_relion_cmd = true;
 				break;
 			}
 		}
@@ -664,40 +707,66 @@ bool RelionJob::saveJobSubmissionScript(std::string newfilename, std::string out
 			}
 			else
 			{
-				// Propagate any active RELION_BLUSH_* environment settings AFTER all scheduler
-				// directives (#SBATCH/#PBS/#$) and right before command execution.
-				if (uses_blush_or_refine && !emitted_neon_env)
+				// Propagate any active RELION-5 Neon runtime environment settings AFTER all scheduler
+				// directives (#SBATCH/#PBS/#$) and BEFORE per-job job_env_vars (so per-job wins).
+				if (uses_relion_cmd && !emitted_neon_env)
 				{
 					emitted_neon_env = true;
-					static const char *blush_vars[] = {
+					static const char *neon_env_vars[] = {
+						"RELION_LOCAL_CACHE",
+						"RELION_LOCAL_CACHE_DIR",
+						"RELION_LOCAL_CACHE_GB",
+						"RELION_LOCAL_CACHE_MIN_FREE_GB",
+						"RELION_LOCAL_CACHE_MAX_FILE_GB",
+						"RELION_ASYNC_3D_WRITE",
+						"RELION_MOVIE_PREFETCH",
+						"RELION_MOVIE_PREFETCH_MAX_MB",
+						"RELION_LOCAL_STAGE_OUT",
 						"RELION_BLUSH_NO_DAEMON",
 						"RELION_BLUSH_KEEP_FILES",
 						"RELION_BLUSH_PRECISION",
+						"RELION_BLUSH_AUTO_BENCH",
 						"RELION_BLUSH_BATCH_SIZE",
-						"RELION_BLUSH_COMPILE"
+						"RELION_BLUSH_COMPILE",
+						"RELION_BLUSH_MPI_PARALLEL",
+						"RELION_IO_NFS_OPT",
+						"RELION_AUTO_SCRATCH_ROOT",
+						"RELION_SIDESPLITTER_AUTO_GPU",
+						"SIDESPLITTER_GPU",
+						"RELION_VDAM_PIPE_OPT",
+						"RELION_VDAM_MGPU_OPT",
+						"RELION_REFINE_THR_OPT",
+						"RELION_MAX_GPU_SCORERS",
+						"RELION_RECON_SLAB_GPU",
+						"RELION_RECON_SLAB_2STREAM",
+						"RELION_MULTIBODY_GPU_OPT",
+						"RELION_CTF_REG_FAST",
+						"RELION_POLISH_GPU_ASYNC",
+						"RELION_POLISH_GPU_FP32",
+						"RELION_SMALL_L2_OPT"
 					};
-					for (size_t iv = 0; iv < sizeof(blush_vars) / sizeof(blush_vars[0]); iv++)
+					for (size_t iv = 0; iv < sizeof(neon_env_vars) / sizeof(neon_env_vars[0]); iv++)
 					{
-						const char *val = getenv(blush_vars[iv]);
+						const char *val = getenv(neon_env_vars[iv]);
 						if (val != NULL && val[0] != '\0')
 						{
 							std::string sv(val);
-							// Strict allowlist for RELION_BLUSH_* scalar/enum values (zero shell/csh injection)
+							// Strict allowlist for scalar/enum/path/gpu-list values (zero shell/csh injection)
 							std::string clean;
 							clean.reserve(sv.size());
 							for (size_t ci = 0; ci < sv.size(); ci++)
 							{
 								unsigned char ch = (unsigned char)sv[ci];
 								if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
-								    (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':')
+								    (ch >= '0' && ch <= '9') || ch == '_' || ch == '.' || ch == '-' || ch == '/' || ch == ':' || ch == ',')
 									clean.push_back((char)ch);
 							}
 							if (!clean.empty())
 							{
 								if (is_csh)
-									fo << "setenv " << blush_vars[iv] << " \"" << clean << "\"" << std::endl;
+									fo << "setenv " << neon_env_vars[iv] << " \"" << clean << "\"" << std::endl;
 								else
-									fo << "export " << blush_vars[iv] << "=\"" << clean << "\"" << std::endl;
+									fo << "export " << neon_env_vars[iv] << "=\"" << clean << "\"" << std::endl;
 							}
 						}
 					}
@@ -792,7 +861,7 @@ void RelionJob::initialisePipeline(std::string &outputname, int job_counter)
 bool RelionJob::prepareFinalCommand(std::string &outputname, std::vector<std::string> &commands,
                                     std::string &final_command, bool do_makedir, std::string &error_message, bool do_dash_for_python)
 {
-	int nr_mpi;
+	int nr_mpi = 1;
 
 	// Create output directory if the outname contains a "/"
 	if (do_makedir)
@@ -1063,11 +1132,6 @@ void RelionJob::initialise(int _job_type)
 	{
 		has_mpi = has_thread = false;
 		initialiseTomoPickTomogramsJob();
-	}
-	else if (type == PROC_TOMO_SELECT_TILTSERIES)
-	{
-		has_mpi = has_thread = false;
-        initialiseTomoSelectTiltSeriesJob();
 	}
 	else if (type == PROC_TOMO_SUBTOMO)
 	{
@@ -3436,12 +3500,71 @@ Remember that running a single MPI follower on each node that runs as many threa
 	}
 	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will create a sub-directory in it called relion_volatile. If that relion_volatile directory already exists, it will be wiped. Then, the program will copy all input particles into a large stack inside the relion_volatile subdirectory. \
 Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
+	if (!is_tomo)
+	{
+		joboptions["do_auto_scratch"] = JobOption("Auto-stage particles to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
+	}
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
 This will affect the time it takes between the progress-bar in the expectation step reaching its end (the mouse gets to the cheese) and the start of the ensuing maximisation step. It will depend on your system setup which is most efficient.");
 
 	joboptions["use_gpu"] = JobOption("Use GPU acceleration?", false, "If set to Yes, the job will try to use GPU acceleration.");
 	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "This argument is not necessary. If left empty, the job itself will try to allocate available GPU resources. You can override the default allocation by providing a list of which GPUs (0,1,2,3, etc) to use. MPI-processes are separated by ':', threads by ','. For example: '0,0:1,1:0,0:1,1'");
+}
+
+static bool neonHasCliFlagToken(const std::string &args, const std::string &flag)
+{
+	std::istringstream iss(args);
+	std::string tok;
+	const std::string eq_prefix = flag + "=";
+	while (iss >> tok)
+	{
+		if (tok == flag || tok.compare(0, eq_prefix.size(), eq_prefix) == 0)
+			return true;
+	}
+	return false;
+}
+
+static bool neonAppendScratchOrAuto(std::map<std::string, JobOption> &joboptions, bool is_tomo,
+                                    std::string &command, std::string &error_message)
+{
+	if (joboptions["do_preread_images"].getBoolean())
+	{
+		command += " --preread_images ";
+		return true;
+	}
+	std::string scratch_str = joboptions["scratch_dir"].getString();
+	{
+		size_t s0 = scratch_str.find_first_not_of(" \t\r\n");
+		if (s0 == std::string::npos)
+			scratch_str.clear();
+		else
+			scratch_str = scratch_str.substr(s0, scratch_str.find_last_not_of(" \t\r\n") - s0 + 1);
+	}
+	const bool want_auto_scratch = (!is_tomo &&
+	    joboptions.find("do_auto_scratch") != joboptions.end() &&
+	    joboptions["do_auto_scratch"].getBoolean());
+	if (want_auto_scratch)
+	{
+		if (!scratch_str.empty())
+		{
+			error_message = "ERROR: Cannot enable both 'Auto-stage particles to local scratch' (--auto_scratch) and an explicit 'Copy particles to scratch directory' (--scratch_dir). Leave scratch directory empty to use --auto_scratch.";
+			return false;
+		}
+		const std::string other = (joboptions.find("other_args") != joboptions.end())
+		                          ? joboptions["other_args"].getString() : std::string("");
+		if (neonHasCliFlagToken(other, "--reuse_scratch") || neonHasCliFlagToken(other, "--scratch_dir"))
+		{
+			error_message = "ERROR: --auto_scratch cannot be combined with --reuse_scratch or --scratch_dir in Additional arguments.";
+			return false;
+		}
+		command += " --auto_scratch ";
+	}
+	else if (!scratch_str.empty())
+	{
+		command += " --scratch_dir " + scratch_str;
+	}
+	return true;
 }
 
 bool RelionJob::getCommandsClass2DJob(std::string &outputname, std::vector<std::string> &commands,
@@ -3537,10 +3660,8 @@ bool RelionJob::getCommandsClass2DJob(std::string &outputname, std::vector<std::
 		command += " --dont_combine_weights_via_disc";
 	if (!joboptions["do_parallel_discio"].getBoolean())
 		command += " --no_parallel_disc_io";
-	if (joboptions["do_preread_images"].getBoolean())
-		command += " --preread_images " ;
-	else if (joboptions["scratch_dir"].getString() != "")
-		command += " --scratch_dir " +  joboptions["scratch_dir"].getString();
+	if (!neonAppendScratchOrAuto(joboptions, is_tomo, command, error_message))
+		return false;
 	command += " --pool " + joboptions["nr_pool"].getString();
 	// Takanori observed bad 2D classifications with pad1, so use pad2 always. Memory isnt a problem here anyway.
 	command += " --pad 2 ";
@@ -3716,6 +3837,10 @@ Remember that running a single MPI follower on each node that runs as many threa
 	}
 	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will create a sub-directory in it called relion_volatile. If that relion_volatile directory already exists, it will be wiped. Then, the program will copy all input particles into a large stack inside the relion_volatile subdirectory. \
 Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
+	if (!is_tomo)
+	{
+		joboptions["do_auto_scratch"] = JobOption("Auto-stage particles to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
+	}
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
 This will affect the time it takes between the progress-bar in the expectation step reaching its end (the mouse gets to the cheese) and the start of the ensuing maximisation step. It will depend on your system setup which is most efficient.");
@@ -3835,10 +3960,8 @@ bool RelionJob::getCommandsInimodelJob(std::string &outputname, std::vector<std:
 		command += " --dont_combine_weights_via_disc";
 	if (!joboptions["do_parallel_discio"].getBoolean())
 		command += " --no_parallel_disc_io";
-	if (joboptions["do_preread_images"].getBoolean())
-		command += " --preread_images " ;
-	else if (joboptions["scratch_dir"].getString() != "")
-	command += " --scratch_dir " +  joboptions["scratch_dir"].getString();
+	if (!neonAppendScratchOrAuto(joboptions, is_tomo, command, error_message))
+		return false;
 	command += " --pool " + joboptions["nr_pool"].getString();
 	command += " --pad 1 ";
 
@@ -4125,6 +4248,10 @@ Remember that running a single MPI follower on each node that runs as many threa
 	}
 	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will create a sub-directory in it called relion_volatile. If that relion_volatile directory already exists, it will be wiped. Then, the program will copy all input particles into a large stack inside the relion_volatile subdirectory. \
 Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
+	if (!is_tomo)
+	{
+		joboptions["do_auto_scratch"] = JobOption("Auto-stage particles to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
+	}
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
 This will affect the time it takes between the progress-bar in the expectation step reaching its end (the mouse gets to the cheese) and the start of the ensuing maximisation step. It will depend on your system setup which is most efficient.");
@@ -4257,10 +4384,8 @@ bool RelionJob::getCommandsClass3DJob(std::string &outputname, std::vector<std::
 		command += " --dont_combine_weights_via_disc";
 	if (!joboptions["do_parallel_discio"].getBoolean())
 		command += " --no_parallel_disc_io";
-	if (joboptions["do_preread_images"].getBoolean())
-		command += " --preread_images " ;
-	else if (joboptions["scratch_dir"].getString() != "")
-		command += " --scratch_dir " +  joboptions["scratch_dir"].getString();
+	if (!neonAppendScratchOrAuto(joboptions, is_tomo, command, error_message))
+		return false;
 	command += " --pool " + joboptions["nr_pool"].getString();
 	if (joboptions["do_pad1"].getBoolean())
 		command += " --pad 1 ";
@@ -4719,6 +4844,10 @@ Remember that running a single MPI follower on each node that runs as many threa
 	}
 	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will create a sub-directory in it called relion_volatile. If that relion_volatile directory already exists, it will be wiped. Then, the program will copy all input particles into a large stack inside the relion_volatile subdirectory. \
 Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
+	if (!is_tomo)
+	{
+		joboptions["do_auto_scratch"] = JobOption("Auto-stage particles to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
+	}
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
 This will affect the time it takes between the progress-bar in the expectation step reaching its end (the mouse gets to the cheese) and the start of the ensuing maximisation step. It will depend on your system setup which is most efficient.");
@@ -4874,10 +5003,8 @@ bool RelionJob::getCommandsAutorefineJob(std::string &outputname, std::vector<st
 		command += " --dont_combine_weights_via_disc";
 	if (!joboptions["do_parallel_discio"].getBoolean())
 		command += " --no_parallel_disc_io";
-	if (joboptions["do_preread_images"].getBoolean())
-		command += " --preread_images " ;
-	else if (joboptions["scratch_dir"].getString() != "")
-		command += " --scratch_dir " +  joboptions["scratch_dir"].getString();
+	if (!neonAppendScratchOrAuto(joboptions, is_tomo, command, error_message))
+		return false;
 	command += " --pool " + joboptions["nr_pool"].getString();
 	if (joboptions["do_pad1"].getBoolean())
 		command += " --pad 1 ";
@@ -5271,6 +5398,10 @@ Remember that running a single MPI follower on each node that runs as many threa
 	}
 	joboptions["scratch_dir"] = JobOption("Copy particles to scratch directory:", std::string(default_scratch), "If a directory is provided here, then the job will create a sub-directory in it called relion_volatile. If that relion_volatile directory already exists, it will be wiped. Then, the program will copy all input particles into a large stack inside the relion_volatile subdirectory. \
 Provided this directory is on a fast local drive (e.g. an SSD drive), processing in all the iterations will be faster. If the job finishes correctly, the relion_volatile directory will be wiped. If the job crashes, you may want to remove it yourself.");
+	if (!is_tomo)
+	{
+		joboptions["do_auto_scratch"] = JobOption("Auto-stage particles to local scratch (Neon)?", false, "Opt-in RELION-5 Neon automatic scratch staging (--auto_scratch). Automatically stages particle stacks to fast local storage ($RELION_AUTO_SCRATCH_ROOT or /tmp) using parallel I/O whenever >= 2x stack size is free, and cleans up on exit. Mutually exclusive with an explicit scratch directory or --reuse_scratch. Defaults to No.");
+	}
 	joboptions["do_combine_thru_disc"] = JobOption("Combine iterations through disc?", false, "If set to Yes, at the end of every iteration all MPI followers will write out a large file with their accumulated results. The MPI leader will read in all these files, combine them all, and write out a new file with the combined results. \
 All MPI salves will then read in the combined results. This reduces heavy load on the network, but increases load on the disc I/O. \
 This will affect the time it takes between the progress-bar in the expectation step reaching its end (the mouse gets to the cheese) and the start of the ensuing maximisation step. It will depend on your system setup which is most efficient.");
@@ -5370,10 +5501,8 @@ bool RelionJob::getCommandsMultiBodyJob(std::string &outputname, std::vector<std
 			command += " --dont_combine_weights_via_disc";
 		if (!joboptions["do_parallel_discio"].getBoolean())
 			command += " --no_parallel_disc_io";
-		if (joboptions["do_preread_images"].getBoolean())
-			command += " --preread_images " ;
-		else if (joboptions["scratch_dir"].getString() != "")
-					command += " --scratch_dir " +  joboptions["scratch_dir"].getString();
+		if (!neonAppendScratchOrAuto(joboptions, is_tomo, command, error_message))
+			return false;
 		command += " --pool " + joboptions["nr_pool"].getString();
 		if (joboptions["do_pad1"].getBoolean())
 			command += " --pad 1 ";
@@ -6537,6 +6666,7 @@ The mask used for this postprocessing will be applied to the unfiltered half-map
 	// RELION-5 Neon Wave 8: strictly opt-in exact-FP64 GPU acceleration for Bayesian Polishing
 	joboptions["use_gpu"] = JobOption("Use GPU acceleration (Neon)?", false, "Opt-in exact-FP64 GPU acceleration (cuFFT + batched movie frame FFTs) for relion_motion_refine. Defaults to No.");
 	joboptions["gpu_ids"] = JobOption("Which GPUs to use:", std::string(""), "Optional GPU device IDs (e.g. '', '0', '0:1'). Leave empty for automatic GPU assignment.");
+	joboptions["do_neon_polish_fp32"] = JobOption("Use fast FP32 GPU FFTs (opt-in, ~1e-7 RMS)?", false, "Opt-in RELION-5 Neon FP32 cuFFT acceleration for GPU Bayesian Polishing (RELION_POLISH_GPU_FP32=1). Keeps particle accumulation in FP64 while running movie-frame cuFFTs in FP32 (~1e-7 relative RMS vs exact FP64). Defaults to No (exact FP64).");
 }
 
 bool RelionJob::getCommandsMotionrefineJob(std::string &outputname, std::vector<std::string> &commands,
@@ -6706,6 +6836,11 @@ bool RelionJob::getCommandsMotionrefineJob(std::string &outputname, std::vector<
 	if (joboptions.find("use_gpu") != joboptions.end() && joboptions["use_gpu"].getBoolean())
 	{
 		command += " --gpu \"" + joboptions["gpu_ids"].getString() + "\"";
+		if (joboptions.find("do_neon_polish_fp32") != joboptions.end() &&
+		    joboptions["do_neon_polish_fp32"].getBoolean())
+		{
+			job_env_vars["RELION_POLISH_GPU_FP32"] = "1";
+		}
 	}
 
 	// Other arguments for extraction
@@ -6874,7 +7009,14 @@ bool RelionJob::getCommandsCtfrefineJob(std::string &outputname, std::vector<std
 					{
 						command += " --reg_defocus_plane";
 					}
-					command += " --reg_defocus_min_particles " + joboptions["neon_reg_defocus_min_parts"].getString();
+					int min_parts = (int)joboptions["neon_reg_defocus_min_parts"].getNumber(error_message);
+					if (error_message != "") return false;
+					if (min_parts < 3)
+					{
+						error_message = "ERROR: Min particles per micrograph for spatially regularized defocus must be >= 3.";
+						return false;
+					}
+					command += " --reg_defocus_min_particles " + integerToString(min_parts);
 					if (joboptions["do_neon_tilt_prior"].getBoolean())
 						command += " --reg_defocus_use_tilt_prior";
 				}

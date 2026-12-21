@@ -14,6 +14,7 @@
 #include "src/acc/acc_projector.h"
 #include "src/acc/acc_projectorkernel_impl.h"
 #include "src/acc/cuda/cuda_settings.h"
+#include "src/acc/cuda/architecture_policy.h"
 #include "src/acc/cuda/cuda_kernels/cuda_device_utils.cuh"
 #ifdef _CUDA_ENABLED
 #include "src/acc/cuda/custom_allocator.cuh"
@@ -1952,7 +1953,8 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2(
 	const fd2fine::FineGroupTask * __restrict__ d_tasks,
 	const uint16_t * __restrict__ d_task_shifts,
 	unsigned act_n,
-	float sum_init)
+	float sum_init,
+	unsigned swizzle_w = 0u)
 {
 	static_assert(BLOCK_SZ % 32 == 0, "BLOCK_SZ must be a multiple of 32");
 	constexpr int NWARPS = BLOCK_SZ / 32;
@@ -1963,7 +1965,20 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2(
 	__shared__ float s_red[NWARPS][OG * TW];
 
 	const unsigned tid = threadIdx.x;
-	const fd2fine::FineGroupTask &task = d_tasks[blockIdx.x];
+	unsigned task_id = blockIdx.x;
+	unsigned k_slice = blockIdx.y;
+	if (swizzle_w > 0u && gridDim.y > 1u && gridDim.x > swizzle_w)
+	{
+		const unsigned bid = blockIdx.y * gridDim.x + blockIdx.x;
+		const unsigned tile_sz = swizzle_w * gridDim.y;
+		const unsigned tile = bid / tile_sz;
+		const unsigned t_base = tile * swizzle_w;
+		const unsigned w_cur = min(swizzle_w, gridDim.x - t_base);
+		const unsigned rem = bid - tile * tile_sz;
+		k_slice = rem / w_cur;
+		task_id = t_base + (rem - k_slice * w_cur);
+	}
+	const fd2fine::FineGroupTask &task = d_tasks[task_id];
 	const int ng = (int)task.ng;
 	const int nt = (int)task.nt;
 	const uint32_t shift_off = task.shift_off;
@@ -1983,7 +1998,7 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2(
 	__syncthreads();
 
 	const unsigned pix_per_split = (act_n + gridDim.y - 1u) / gridDim.y;
-	const unsigned p_beg = blockIdx.y * pix_per_split;
+	const unsigned p_beg = k_slice * pix_per_split;
 	const unsigned p_end = min(act_n, p_beg + pix_per_split);
 
 	float acc[OG][TW];
@@ -2159,7 +2174,7 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2(
 		{
 			g_diff2s[out_idx] += sum + sum_init;
 		}
-		else if (blockIdx.y == 0u)
+		else if (k_slice == 0u)
 		{
 			atomicAdd(&g_diff2s[out_idx], sum + sum_init);
 		}
@@ -2186,7 +2201,8 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2_tiled(
 	const fd2fine::FineGroupTask * __restrict__ d_tasks,
 	const uint16_t * __restrict__ d_task_shifts,
 	unsigned act_n,
-	float sum_init)
+	float sum_init,
+	unsigned swizzle_w = 0u)
 {
 	static_assert(BLOCK_SZ == 128, "tiled kernel requires BLOCK_SZ == 128");
 	static_assert(TWARPS == 2 || TWARPS == 4, "TWARPS must be 2 or 4");
@@ -2204,7 +2220,20 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2_tiled(
 	__shared__ float2 s_ref[PC * REF_STRIDE];   // aliased with s_red after main loop
 
 	const unsigned tid = threadIdx.x;
-	const fd2fine::FineGroupTask &task = d_tasks[blockIdx.x];
+	unsigned task_id = blockIdx.x;
+	unsigned k_slice = blockIdx.y;
+	if (swizzle_w > 0u && gridDim.y > 1u && gridDim.x > swizzle_w)
+	{
+		const unsigned bid = blockIdx.y * gridDim.x + blockIdx.x;
+		const unsigned tile_sz = swizzle_w * gridDim.y;
+		const unsigned tile = bid / tile_sz;
+		const unsigned t_base = tile * swizzle_w;
+		const unsigned w_cur = min(swizzle_w, gridDim.x - t_base);
+		const unsigned rem = bid - tile * tile_sz;
+		k_slice = rem / w_cur;
+		task_id = t_base + (rem - k_slice * w_cur);
+	}
+	const fd2fine::FineGroupTask &task = d_tasks[task_id];
 	const int ng = (int)task.ng;
 	const int nt = (int)task.nt;
 	const uint32_t shift_off = task.shift_off;
@@ -2224,7 +2253,7 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2_tiled(
 	__syncthreads();
 
 	const unsigned pix_per_split = (act_n + gridDim.y - 1u) / gridDim.y;
-	const unsigned p_beg = blockIdx.y * pix_per_split;
+	const unsigned p_beg = k_slice * pix_per_split;
 	const unsigned p_end = min(act_n, p_beg + pix_per_split);
 
 	const int lane = (int)(tid & 31u);
@@ -2420,7 +2449,7 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2_tiled(
 								const size_t out_idx = (size_t)s_out_base[o] + (size_t)(t0 + t);
 								if (gridDim.y == 1u)
 									g_diff2s[out_idx] += v + sum_init;
-								else if (blockIdx.y == 0u)
+								else if (k_slice == 0u)
 									atomicAdd(&g_diff2s[out_idx], v + sum_init);
 								else if (p_beg < p_end)
 									atomicAdd(&g_diff2s[out_idx], v);
@@ -2472,7 +2501,7 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2_tiled(
 			const size_t out_idx = (size_t)s_out_base[o] + (size_t)t;
 			if (gridDim.y == 1u)
 				g_diff2s[out_idx] += sum + sum_init;
-			else if (blockIdx.y == 0u)
+			else if (k_slice == 0u)
 				atomicAdd(&g_diff2s[out_idx], sum + sum_init);
 			else if (p_beg < p_end)
 				atomicAdd(&g_diff2s[out_idx], sum);
@@ -2728,49 +2757,168 @@ inline bool launchDiff2FineV2(
 	const FineGroupTask *d_tasks = reinterpret_cast<const FineGroupTask *>(d_stage);
 	const uint16_t *d_task_shifts = reinterpret_cast<const uint16_t *>(static_cast<const char *>(d_stage) + shifts_off);
 
-	// Step 5: Compute split-K along active pixels when n_tasks < 2 * nSMs to saturate GPU.
+	// Step 5: Compute split-K along active pixels when n_tasks < 2 * nSMs to saturate GPU,
+	// OR on small-L2 GPUs (<= 16 MiB L2: Turing/Ampere 4-6 MiB L2) partition large n_pix into
+	// L2-resident pixel-band waves (blockIdx.x = task varies fastest, blockIdx.y = pixel band slowest)
+	// so all SMs reuse the same shifted-image band and 3D texture shell per wave without L2 thrashing.
 	const int nSMs = getSmCount(dev);
-	int splitK = 1;
+	int splitK_base = 1;
 	if (n_tasks < (size_t)(2 * nSMs) && n_pix >= 1024u)
 	{
 		const int target_blocks = 4 * nSMs;
 		int want = (int)(((size_t)target_blocks + n_tasks - 1u) / n_tasks);
 		int max_by_pix = (int)(n_pix / 512u);
 		if (max_by_pix < 1) max_by_pix = 1;
-		splitK = std::min(want, std::min(max_by_pix, 64));
-		if (splitK < 1) splitK = 1;
+		splitK_base = std::min(want, std::min(max_by_pix, 64));
+		if (splitK_base < 1) splitK_base = 1;
 	}
 
-	const dim3 grid((unsigned)n_tasks, (unsigned)splitK, 1u);
-	if (OG == 4)
+	int splitK = splitK_base;
+	unsigned swizzle_w = 0u;
+	const int l2_opt = getSmallL2OptMode();
+	const relion_cuda::DeviceProfile &dev_prof = relion_cuda::getDeviceProfile(dev);
+	const bool is_small_l2 = (dev_prof.l2Bytes > 0 && dev_prof.l2Bytes <= (16 << 20));
+	bool l2_opt_applied = false;
+	if (l2_opt >= 1 && (is_small_l2 || l2_opt == 2))
 	{
-		if (TB == 4)
-			cuda_kernel_diff2_fine_v2<4, 4, 128><<<grid, 128, 0, stream>>>(
-				d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
-				d_diff2s, d_tasks, d_task_shifts, n_pix, sum_init);
-		else if (TB == 8)
-			cuda_kernel_diff2_fine_v2<4, 8, 128><<<grid, 128, 0, stream>>>(
-				d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
-				d_diff2s, d_tasks, d_task_shifts, n_pix, sum_init);
-		else if (TB == 16)
-			cuda_kernel_diff2_fine_v2_tiled<4, 8, 2, 128><<<grid, 128, 0, stream>>>(
-				d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
-				d_diff2s, d_tasks, d_task_shifts, n_pix, sum_init);
+		// Regime 1: large n_tasks (splitK == 1) on high-res boxes -> pixel-band waves
+		if (splitK == 1 && n_pix >= 4096u && n_tasks >= 32u)
+		{
+			const size_t l2_bytes = (dev_prof.l2Bytes > 0 && is_small_l2) ? (size_t)dev_prof.l2Bytes : (size_t)(6 << 20);
+			const size_t target_ws = std::max<size_t>(256ULL << 10, l2_bytes / 4u);
+			const size_t shifted_ws = (size_t)TB * (size_t)n_pix * sizeof(float2);
+			int want_l2 = (int)((shifted_ws + target_ws - 1u) / target_ws);
+			int max_l2_by_pix = (int)(n_pix / 1024u);
+			if (max_l2_by_pix < 1) max_l2_by_pix = 1;
+			want_l2 = std::min(want_l2, std::min(max_l2_by_pix, 8));
+			if (l2_opt == 2 && want_l2 < 2 && max_l2_by_pix >= 2)
+				want_l2 = 2;
+			if (want_l2 >= 2)
+			{
+				splitK = want_l2;
+				l2_opt_applied = true;
+			}
+		}
+		// Regime 2: splitK_base > 1 (local-search fine stage) -> 2D CTA tile swizzle tuned to small-L2 SM/L2 tier:
+		// Turing (sm_75, 4-5.5 MiB L2, 48-68 SMs) uses tile width 4; Ampere (sm_86, 6 MiB L2, 80+ SMs) uses 8.
+		// Large-L2 Ada/Blackwell (48-72 MiB L2) keep swizzle_w=0 in mode 1 (zero overhead / zero regression).
+		// Note: strictly mutually exclusive with Regime 1 so Regime 1 preserves pure pixel-band waves (swizzle_w=0).
+		else if (splitK_base > 1)
+		{
+			const unsigned want_sw = (dev_prof.major > 0 && dev_prof.major <= 7) ? 4u : 8u;
+			if (n_tasks > (size_t)want_sw)
+			{
+				swizzle_w = want_sw;
+				l2_opt_applied = true;
+			}
+		}
+	}
+
+	auto launchFineKernel = [&](float *dst_diff2s, int use_splitK, unsigned use_swizzle_w) -> cudaError_t {
+		const dim3 grid((unsigned)n_tasks, (unsigned)use_splitK, 1u);
+		if (OG == 4)
+		{
+			if (TB == 4)
+				cuda_kernel_diff2_fine_v2<4, 4, 128><<<grid, 128, 0, stream>>>(
+					d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
+					dst_diff2s, d_tasks, d_task_shifts, n_pix, sum_init, use_swizzle_w);
+			else if (TB == 8)
+				cuda_kernel_diff2_fine_v2<4, 8, 128><<<grid, 128, 0, stream>>>(
+					d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
+					dst_diff2s, d_tasks, d_task_shifts, n_pix, sum_init, use_swizzle_w);
+			else if (TB == 16)
+				cuda_kernel_diff2_fine_v2_tiled<4, 8, 2, 128><<<grid, 128, 0, stream>>>(
+					d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
+					dst_diff2s, d_tasks, d_task_shifts, n_pix, sum_init, use_swizzle_w);
+			else
+				cuda_kernel_diff2_fine_v2_tiled<4, 8, 4, 128><<<grid, 128, 0, stream>>>(
+					d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
+					dst_diff2s, d_tasks, d_task_shifts, n_pix, sum_init, use_swizzle_w);
+		}
 		else
-			cuda_kernel_diff2_fine_v2_tiled<4, 8, 4, 128><<<grid, 128, 0, stream>>>(
+		{
+			// OG == 8 is only selected for TB == 4 (62 regs, 67% occupancy)
+			cuda_kernel_diff2_fine_v2<8, 4, 128><<<grid, 128, 0, stream>>>(
 				d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
-				d_diff2s, d_tasks, d_task_shifts, n_pix, sum_init);
-	}
-	else
+				dst_diff2s, d_tasks, d_task_shifts, n_pix, sum_init, use_swizzle_w);
+		}
+		return cudaGetLastError();
+	};
+
+	// Optional RELION_SMALL_L2_OPT=2 live self-check (first 8 qualifying calls per process):
+	// compares small-L2 CTA swizzle + splitK directly against baseline (splitK_base, swizzle_w=0).
+	bool do_l2_chk = false;
+	size_t chk_n_out = 0;
+	float *d_chk = nullptr;
+	if (l2_opt == 2 && l2_opt_applied)
 	{
-		// OG == 8 is only selected for TB == 4 (62 regs, 67% occupancy)
-		cuda_kernel_diff2_fine_v2<8, 4, 128><<<grid, 128, 0, stream>>>(
-			d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
-			d_diff2s, d_tasks, d_task_shifts, n_pix, sum_init);
+		static std::atomic<int> fine_l2_chk_cnt(0);
+		if (fine_l2_chk_cnt.fetch_add(1, std::memory_order_relaxed) < 8)
+		{
+			for (const auto &sp : spans)
+			{
+				const size_t end_i = (size_t)sp.w_start + (size_t)sp.w_len;
+				if (end_i > chk_n_out) chk_n_out = end_i;
+			}
+			if (chk_n_out > 0 && cudaMalloc(&d_chk, chk_n_out * sizeof(float)) == cudaSuccess)
+			{
+				if (cudaMemcpyAsync(d_chk, d_diff2s, chk_n_out * sizeof(float), cudaMemcpyDeviceToDevice, stream) == cudaSuccess)
+					do_l2_chk = true;
+				else
+				{
+					cudaFree(d_chk);
+					d_chk = nullptr;
+					cudaGetLastError();
+				}
+			}
+			else
+			{
+				if (d_chk) { cudaFree(d_chk); d_chk = nullptr; }
+				cudaGetLastError();
+			}
+		}
 	}
 
-	if (cudaGetLastError() != cudaSuccess)
+	if (launchFineKernel(d_diff2s, splitK, swizzle_w) != cudaSuccess)
+	{
+		if (d_chk) { cudaStreamSynchronize(stream); cudaFree(d_chk); }
 		return false;
+	}
+
+	if (do_l2_chk)
+	{
+		const bool ref_ok = (launchFineKernel(d_chk, splitK_base, 0u) == cudaSuccess);
+		std::vector<float> h_opt(chk_n_out), h_ref(chk_n_out);
+		const bool cp_ok = ref_ok &&
+			(cudaMemcpyAsync(h_opt.data(), d_diff2s, chk_n_out * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
+			(cudaMemcpyAsync(h_ref.data(), d_chk, chk_n_out * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+		const bool sync_ok = (cudaStreamSynchronize(stream) == cudaSuccess);
+		cudaFree(d_chk);
+		d_chk = nullptr;
+		if (!cp_ok || !sync_ok)
+			REPORT_ERROR("RELION_SMALL_L2_OPT=2 self-check FAILED: CUDA launch/copy/sync error in diff2_fine");
+		double max_ad = 0.0, max_ref = 0.0;
+		for (const auto &sp : spans)
+		{
+			for (uint32_t k = 0; k < sp.w_len; k++)
+			{
+				const size_t idx = (size_t)sp.w_start + (size_t)k;
+				const double vr = (double)h_ref[idx];
+				const double vt = (double)h_opt[idx];
+				if (!std::isfinite(vr) || !std::isfinite(vt))
+					REPORT_ERROR("RELION_SMALL_L2_OPT=2 self-check FAILED: non-finite diff2_fine value");
+				const double ad = std::fabs(vt - vr);
+				if (ad > max_ad) max_ad = ad;
+				if (std::fabs(vr) > max_ref) max_ref = std::fabs(vr);
+			}
+		}
+		const double rel = max_ad / std::max(1e-30, max_ref);
+		if (max_ad > 1e-6 + 5e-5 * max_ref)
+			REPORT_ERROR("RELION_SMALL_L2_OPT=2 self-check FAILED in diff2_fine L2 swizzle: max_rel=" + std::to_string(rel));
+		std::printf(" [RELION_SMALL_L2_OPT=2] PASS diff2_fine L2 swizzle (n_tasks=%zu, n_pix=%u, TB=%d, splitK=%d vs %d, sw=%u, max_rel=%.3e)\n",
+		            n_tasks, n_pix, TB, splitK, splitK_base, swizzle_w, rel);
+		std::fflush(stdout);
+	}
 
 	if (stats_out != nullptr)
 	{

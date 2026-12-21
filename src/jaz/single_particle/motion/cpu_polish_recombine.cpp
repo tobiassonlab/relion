@@ -31,8 +31,11 @@
 #include "m11_affinity.h"
 #include "m11_omp_error.h"
 
+#include <functional>
 #include <src/ctf.h>
 #include <src/fftw.h>
+#include <src/async_stack_flusher.h>
+#include <src/jaz/single_particle/movie_loader.h>
 #include <src/fftw_plan_cache.h>
 #include <src/float16.h>
 #include <src/mrcs_writer.h>
@@ -336,12 +339,19 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 	std::atomic<bool> recombSelfChecked(false);
 	std::mutex io_mutex, stat_mutex, stockMutex;
 	const int Kw = K;
+	const bool use_async_flusher = (relion_io::getLocalStageOutMode() >= 1 && my_nr_micrographs > 1);
+	const bool nfs_out = use_async_flusher && relion_cache::isRemotePath(outPath.empty() ? "." : outPath);
+	std::unique_ptr<relion_io::AsyncStackFlusher> stack_flusher;
+	if (use_async_flusher)
+		stack_flusher.reset(new relion_io::AsyncStackFlusher(nfs_out ? 3 : 1));
 	double sDecode = 0, sDefect = 0, sExtract = 0, sSum = 0, sStock = 0, sFinal = 0, sWrite = 0;
 	const auto tLoop0 = std::chrono::steady_clock::now();
 	const double cpu0 = r1CpuSeconds();
 
 	auto processOne = [&](long idx, MicrographHandler& mh, M11FitLoader& loader,
-	                      std::vector<ParFourierTransformer>& fts, FileName& prevdir)
+	                      std::vector<ParFourierTransformer>& fts, FileName& prevdir,
+	                      MovieLoader::AsyncMoviePrefetcher* prefetcher = NULL,
+	                      const std::function<void(long)>* onMovieOpened = NULL)
 	{
 		if (abortRequested.load()) return;
 		if (pipeline_control_check_abort_job())
@@ -560,7 +570,8 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 				// (no-op with --sbs, which keeps nothing cached by design)
 				{
 					MovieLoader::MovieStreamSession session;
-					mh.openMovieStream(mdtOut, mh.firstFrame, fc, session, Tw, NULL, true, NULL);
+					mh.openMovieStream(mdtOut, mh.firstFrame, fc, session, Tw, NULL, true, prefetcher);
+					if (onMovieOpened && *onMovieOpened) (*onMovieOpened)(idx + 1);
 					mh.cacheMovieFromSession(session);
 				}
 				struct CacheGuard { MicrographHandler& m; ~CacheGuard() { m.clearMovieCache(); } } cacheGuard{mh};
@@ -604,9 +615,29 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 
 		fftw_plan plan_c2r = relion_fftw::AlignedPlanCache2D::getC2R(s_out_mg, s_out_mg);
 
+		const size_t total_stack_bytes = static_cast<size_t>(pc) * slice_bytes;
+		const bool do_async_out = (stack_flusher != nullptr && total_stack_bytes <= (256ULL << 20));
 		relion_io::MrcsBufferedStackWriter writer;
-		writer.open(stackFn, out_size, out_size, angpix_out[ogmg],
-		            write_float16, relion_io::MrcsBufferedStackWriter::StatsMode::GLOBAL_STDDEV);
+		relion_io::AsyncStackFlusher::Job async_job;
+		double a_min = std::numeric_limits<double>::max();
+		double a_max = -std::numeric_limits<double>::max();
+		double a_sum = 0.0, a_sum2 = 0.0;
+		bool a_has = false;
+		if (do_async_out)
+		{
+			async_job.fn_mrcs = stackFn;
+			async_job.nx = out_size;
+			async_job.ny = out_size;
+			async_job.nz = pc;
+			async_job.angpix = angpix_out[ogmg];
+			async_job.write_float16 = write_float16;
+			async_job.payload.resize(total_stack_bytes);
+		}
+		else
+		{
+			writer.open(stackFn, out_size, out_size, angpix_out[ogmg],
+			            write_float16, relion_io::MrcsBufferedStackWriter::StatsMode::GLOBAL_STDDEV);
+		}
 
 		const int chunk_p = std::min(pc, 64);
 		std::vector<unsigned char> chunk_bytes(static_cast<size_t>(chunk_p) * slice_bytes);
@@ -752,28 +783,66 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 			dFin += r1Since(tChunkF);
 
 			const auto tChunkW = std::chrono::steady_clock::now();
-			for (int bi = 0; bi < n_p; bi++)
+			if (do_async_out)
 			{
-				writer.appendPreconvertedSlice(
-					chunk_bytes.data() + static_cast<size_t>(bi) * slice_bytes,
-					chunk_stats[bi]);
+				std::memcpy(
+					async_job.payload.data() + static_cast<size_t>(p0) * slice_bytes,
+					chunk_bytes.data(),
+					static_cast<size_t>(n_p) * slice_bytes);
+				for (int bi = 0; bi < n_p; bi++)
+				{
+					const auto& st = chunk_stats[bi];
+					if (!a_has) { a_min = st.min_val; a_max = st.max_val; a_has = true; }
+					else {
+						if (st.min_val < a_min) a_min = st.min_val;
+						if (st.max_val > a_max) a_max = st.max_val;
+					}
+					a_sum += st.sum_val;
+					a_sum2 += st.sum2_val;
+				}
+			}
+			else
+			{
+				for (int bi = 0; bi < n_p; bi++)
+				{
+					writer.appendPreconvertedSlice(
+						chunk_bytes.data() + static_cast<size_t>(bi) * slice_bytes,
+						chunk_stats[bi]);
+				}
 			}
 			dW += r1Since(tChunkW);
 		}
 		(void)tF;
 
 		const auto tWEnd = std::chrono::steady_clock::now();
-		writer.finalize();
-
-		// the STAR file only after the stack is complete
 		for (int p = 0; p < pc; p++)
 		{
 			mdtOut.setValue(EMDL_IMAGE_NAME, ZIO::itoa(p+1) + "@" + stackFn, p);
 		}
+		std::string star_str;
 		{
 			std::ostringstream oss;
 			mdtOut.write(oss);
-			const std::string star_str = oss.str();
+			star_str = oss.str();
+		}
+		if (do_async_out)
+		{
+			const double total_pix = static_cast<double>(out_size) * static_cast<double>(out_size) * static_cast<double>(pc);
+			if (a_has && total_pix > 0.0)
+			{
+				async_job.amin = a_min;
+				async_job.amax = a_max;
+				async_job.amean = a_sum / total_pix;
+				double var = a_sum2 / total_pix - async_job.amean * async_job.amean;
+				async_job.arms = std::sqrt(var > 0.0 ? var : 0.0);
+			}
+			async_job.fn_star = fn_root + "_shiny" + suffix + ".star";
+			async_job.star_bytes = std::move(star_str);
+			stack_flusher->enqueue(std::move(async_job));
+		}
+		else
+		{
+			writer.finalize();
 			relion_io::writeBytesAtomically(fn_root + "_shiny" + suffix + ".star",
 			                                star_str.data(), star_str.size());
 		}
@@ -798,6 +867,27 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 	std::exception_ptr workerError;
 	if (K == 1)
 	{
+		MovieLoader::AsyncMoviePrefetcher prefetcher;
+		const bool use_cpu_prefetch = (!micrographHandler->saveMem && my_nr_micrographs > 1
+		                               && MovieLoader::AsyncMoviePrefetcher::getMoviePrefetchMode() > 0);
+		prefetcher.setRamBudget(std::max(1, local_ranks));
+		long last_enqueued = -1;
+		std::function<void(long)> enqueueNext = [&](long next_i)
+		{
+			if (!use_cpu_prefetch || next_i < 0 || next_i >= my_nr_micrographs || next_i == last_enqueued)
+				return;
+			last_enqueued = next_i;
+			const long g_next = mg_indices[next_i];
+			if (mdts[g_next].numberOfObjects() > 0)
+			{
+				MovieLoader::AsyncMoviePrefetcher::Request req;
+				if (micrographHandler->buildPrefetchRequest(
+						mdts[g_next], micrographHandler->firstFrame, fc, req))
+					prefetcher.enqueue(req);
+			}
+		};
+		if (use_cpu_prefetch)
+			enqueueNext(0);
 		try
 		{
 			M11FitLoader loader;
@@ -805,11 +895,18 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 			FileName prevdir = "";
 			for (long idx = 0; idx < my_nr_micrographs && next_idx.load() < my_nr_micrographs; idx++)
 			{
-				processOne(idx, *micrographHandler, loader, fts, prevdir);
+				processOne(idx, *micrographHandler, loader, fts, prevdir,
+				           use_cpu_prefetch ? &prefetcher : NULL,
+				           use_cpu_prefetch ? &enqueueNext : NULL);
+				// If M11FitLoader handled this movie without calling openMovieStream, advance prefetch now
+				if (use_cpu_prefetch)
+					enqueueNext(idx + 1);
 			}
+			prefetcher.stop();
 		}
 		catch (...)
 		{
+			prefetcher.stop();
 			workerError = std::current_exception();
 		}
 	}
@@ -880,8 +977,18 @@ bool FrameRecombiner::processListCpu(const std::vector<MetaDataTable>& mdts, con
 	}
 
 	FourierTransformer::setFftwPlanThreads(savedPlanThreads);
-	if (workerError) std::rethrow_exception(workerError);
-	if (abortRequested.load()) r1AbortJob();
+	if (workerError)
+	{
+		if (stack_flusher) stack_flusher->shutdownAndJoin();
+		std::rethrow_exception(workerError);
+	}
+	if (abortRequested.load())
+	{
+		if (stack_flusher) stack_flusher->shutdownAndJoin();
+		r1AbortJob();
+	}
+	if (stack_flusher)
+		stack_flusher->finishAndJoin();
 
 	if (verb > 0)
 	{

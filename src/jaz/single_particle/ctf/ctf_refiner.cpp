@@ -20,6 +20,7 @@
 
 #include "ctf_refiner.h"
 #include "tilt_helper.h"
+#include "src/local_cache.h"
 
 #include <src/jaz/single_particle/image_log.h>
 #include <src/jaz/single_particle/img_proc/filter_helper.h>
@@ -260,8 +261,10 @@ void CtfRefiner::read(int argc, char **argv)
 
 void CtfRefiner::init()
 {
-	// Configure OpenMP & multi-threaded FFTW once for this process
+	// Configure OpenMP, multi-threaded FFTW & soft RLIMIT_NOFILE once for this process
 	relionInitCpuThreading(nr_omp_threads);
+	if (!fn_scratch.empty())
+		relion_cache::setLegacyScratchActive(true);
 
 	// Resolve target CUDA device ONLY when --gpu is explicitly passed (ZERO CUDA calls otherwise!)
 	gpu_dev_id = -1;
@@ -580,6 +583,7 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 						oh.active_two_xuyu = act.two_xuyu.empty() ? nullptr : act.two_xuyu.data();
 						oh.active_u4 = act.u4.empty() ? nullptr : act.u4.data();
 						oh.active_gamma_off = (act.has_even_zernike && !act.gamma_off.empty()) ? act.gamma_off.data() : nullptr;
+						oh.active_f_freq = act.f_freq.empty() ? nullptr : act.f_freq.data();
 					}
 					else
 					{
@@ -591,6 +595,7 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 						oh.active_two_xuyu = nullptr;
 						oh.active_u4 = nullptr;
 						oh.active_gamma_off = nullptr;
+						oh.active_f_freq = nullptr;
 					}
 				}
 
@@ -611,6 +616,7 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 				cfg.do_aberr = do_aberr_fit ? 1 : 0;
 				cfg.do_mag = do_mag_fit ? 1 : 0;
 				cfg.keep_accum_in_vram = write_temp_files ? 0 : 1;
+				cfg.nr_omp_threads = std::max(1, nr_omp_threads);
 
 				std::string fail_reason;
 				CudaCtfRefineContext* raw_ctx = cudaCtfRefineCreate(

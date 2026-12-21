@@ -2301,7 +2301,7 @@ void Preprocessing::extractAssignedMicrographs(
 	const int read_q_cap = (nr_todo > 1 && est_mic_bytes > 0 && est_mic_bytes <= per_rank_budget)
 		? ((est_mic_bytes * 3 <= per_rank_budget && mpi_active_ranks < 4) ? 2 : 1)
 		: 0;
-	const int write_q_cap = (nr_todo > 1) ? 1 : 0;
+	int write_q_cap = (nr_todo > 1) ? 1 : 0;
 
 	struct LoadedMicSlot
 	{
@@ -2503,8 +2503,8 @@ void Preprocessing::extractAssignedMicrographs(
 		std::condition_variable wq_cv;
 		std::deque<FinishedMicSlot> wq;
 		bool wq_closed = false;
-		bool wq_busy = false;
-		std::thread writer_thr;
+		int wq_busy = 0;
+		std::vector<std::thread> writer_thrs;
 		std::mutex werr_mtx;
 		std::exception_ptr writer_err = nullptr;
 
@@ -2522,26 +2522,28 @@ void Preprocessing::extractAssignedMicrographs(
 			}
 			wq_cv.notify_all();
 			if (reader_thr.joinable()) reader_thr.join();
-			if (writer_thr.joinable()) writer_thr.join();
+			for (auto &wt : writer_thrs)
+				if (wt.joinable()) wt.join();
 		}
 
 		void drainWriter()
 		{
-			if (!writer_thr.joinable()) return;
+			if (writer_thrs.empty()) return;
 			std::unique_lock<std::mutex> lk(wq_mtx);
-			wq_cv.wait(lk, [&]() { return (wq.empty() && !wq_busy) || cancel.load(std::memory_order_acquire); });
+			wq_cv.wait(lk, [&]() { return (wq.empty() && wq_busy == 0) || cancel.load(std::memory_order_acquire); });
 		}
 
 		void finishWriterAndJoin()
 		{
-			if (writer_thr.joinable())
+			if (!writer_thrs.empty())
 			{
 				{
 					std::lock_guard<std::mutex> lk(wq_mtx);
 					wq_closed = true;
 				}
 				wq_cv.notify_all();
-				writer_thr.join();
+				for (auto &wt : writer_thrs)
+					if (wt.joinable()) wt.join();
 			}
 			if (reader_thr.joinable())
 			{
@@ -2620,52 +2622,63 @@ void Preprocessing::extractAssignedMicrographs(
 
 	if (write_q_cap > 0)
 	{
-		pipe.writer_thr = std::thread([&]() {
-			try
-			{
-				while (true)
+		const bool nfs_out = (relion_io::getLocalStageOutMode() >= 1) && relion_cache::isRemotePath(fn_part_dir.empty() ? "." : std::string(fn_part_dir));
+		const int n_writers = nfs_out ? 3 : 1;
+		if (nfs_out && write_q_cap < 2)
+			write_q_cap = 2;
+		pipe.writer_thrs.reserve(static_cast<size_t>(n_writers));
+		for (int wi = 0; wi < n_writers; wi++)
+		{
+			pipe.writer_thrs.emplace_back([&]() {
+#ifdef _OPENMP
+				omp_set_num_threads(1);
+#endif
+				try
 				{
-					FinishedMicSlot ws;
+					while (true)
 					{
-						std::unique_lock<std::mutex> lk(pipe.wq_mtx);
-						pipe.wq_cv.wait(lk, [&]() {
-							return !pipe.wq.empty() || pipe.wq_closed || pipe.cancel.load(std::memory_order_acquire);
-						});
-						if (pipe.cancel.load(std::memory_order_acquire))
-							break;
-						if (pipe.wq.empty())
+						FinishedMicSlot ws;
 						{
-							if (pipe.wq_closed) break;
-							continue;
+							std::unique_lock<std::mutex> lk(pipe.wq_mtx);
+							pipe.wq_cv.wait(lk, [&]() {
+								return !pipe.wq.empty() || pipe.wq_closed || pipe.cancel.load(std::memory_order_acquire);
+							});
+							if (pipe.cancel.load(std::memory_order_acquire))
+								break;
+							if (pipe.wq.empty())
+							{
+								if (pipe.wq_closed) break;
+								continue;
+							}
+							ws = std::move(pipe.wq.front());
+							pipe.wq.pop_front();
+							pipe.wq_busy++;
 						}
-						ws = std::move(pipe.wq.front());
-						pipe.wq.pop_front();
-						pipe.wq_busy = true;
+						pipe.wq_cv.notify_all();
+						writeFinishedSlot(ws);
+						{
+							std::lock_guard<std::mutex> lk(pipe.wq_mtx);
+							pipe.wq_busy--;
+						}
+						pipe.wq_cv.notify_all();
 					}
-					pipe.wq_cv.notify_all();
-					writeFinishedSlot(ws);
+				}
+				catch (...)
+				{
 					{
 						std::lock_guard<std::mutex> lk(pipe.wq_mtx);
-						pipe.wq_busy = false;
+						if (pipe.wq_busy > 0) pipe.wq_busy--;
 					}
+					{
+						std::lock_guard<std::mutex> lk(pipe.werr_mtx);
+						if (!pipe.writer_err) pipe.writer_err = std::current_exception();
+					}
+					pipe.cancel.store(true, std::memory_order_release);
+					pipe.rq_cv.notify_all();
 					pipe.wq_cv.notify_all();
 				}
-			}
-			catch (...)
-			{
-				{
-					std::lock_guard<std::mutex> lk(pipe.wq_mtx);
-					pipe.wq_busy = false;
-				}
-				{
-					std::lock_guard<std::mutex> lk(pipe.werr_mtx);
-					if (!pipe.writer_err) pipe.writer_err = std::current_exception();
-				}
-				pipe.cancel.store(true, std::memory_order_release);
-				pipe.rq_cv.notify_all();
-				pipe.wq_cv.notify_all();
-			}
-		});
+			});
+		}
 	}
 
 	// Persistent per-thread aligned FFTW scratch buffers reused across ALL micrographs

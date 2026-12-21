@@ -32,8 +32,13 @@
 #endif
 
 #include <sys/time.h>
+#include <sys/statvfs.h>
+#ifdef __linux__
+#include <sys/vfs.h>
+#endif
 #include <stdio.h>
 #include "src/pool_prefetch.h"
+#include "src/local_cache.h"
 #include <time.h>
 #include <math.h>
 #include <cmath>
@@ -138,11 +143,16 @@ struct VdamTimingStats {
     double mstep_s = 0.0;
     double write_s = 0.0;
     double iter_total_s = 0.0;
+    double io_wait_s = 0.0;
+    double meta_s = 0.0;
+    double esp_s = 0.0;
+    double mon_s = 0.0;
     void reset() {
         const char *e = std::getenv("RELION_VDAM_TIMING");
         enabled = (e && *e && std::atoi(e) != 0);
         iters = 0;
         exp_setup_s = gpu_prep_s = bpref_xfer_s = mstep_s = write_s = iter_total_s = 0.0;
+        io_wait_s = meta_s = esp_s = mon_s = 0.0;
     }
     void print() const {
         if (!enabled || iters <= 0) return;
@@ -151,6 +161,8 @@ struct VdamTimingStats {
         std::cout << "[VDAM_TIMING] iters=" << iters
                   << " iter_total=" << iter_total_s << "s"
                   << " estep_core=" << estep_core << "s"
+                  << " [esp=" << esp_s << "s io_wait=" << io_wait_s
+                  << "s meta=" << meta_s << "s mon=" << mon_s << "s]"
                   << " mstep=" << mstep_s << "s (" << (mstep_s / iters) << "s/it)"
                   << " inter_iter=" << inter_iter << "s (" << (inter_iter / iters) << "s/it)"
                   << " [setup=" << exp_setup_s << "s prep=" << gpu_prep_s
@@ -612,6 +624,25 @@ void MlOptimiser::read(int argc, char **argv, int rank)
 
     parser.setCommandLine(argc, argv);
 
+#ifdef _OPENMP
+    // Cap OpenMP thread pool to --j BEFORE any file I/O (e.g., --continue reading MRC
+    // reference volumes) can enter an unbounded #pragma omp parallel region and spawn
+    // a full-host libgomp spin-pool that livelocks libfftw3_omp on prime-factor 3D boxes.
+    {
+        int early_threads = 1;
+        for (int i = 1; i + 1 < argc; i++)
+        {
+            if (strcmp(argv[i], "--j") == 0)
+            {
+                int val = std::atoi(argv[i + 1]);
+                if (val > 0)
+                    early_threads = val;
+            }
+        }
+        omp_set_num_threads(early_threads);
+    }
+#endif
+
     if (checkParameter(argc, argv, "--continue"))
     {
         // Do this before reading in the data.star file below!
@@ -632,6 +663,11 @@ void MlOptimiser::read(int argc, char **argv, int rank)
         // Start a new run from scratch
         parseInitial(argc, argv);
     }
+
+    nr_threads = std::max(1, nr_threads);
+#ifdef _OPENMP
+    omp_set_num_threads(nr_threads);
+#endif
 }
 
 void MlOptimiser::parseContinue(int argc, char **argv)
@@ -1023,6 +1059,7 @@ void MlOptimiser::parseContinue(int argc, char **argv)
     do_shifts_onthefly = parser.checkOption("--onthefly_shifts", "Calculate shifted images on-the-fly, do not store precalculated ones in memory");
     do_preread_images  = parser.checkOption("--preread_images", "Use this to let the leader process read all particles into memory. Be careful you have enough RAM for large data sets!");
     fn_scratch = parser.getOption("--scratch_dir", "If provided, particle stacks will be copied to this local scratch disk prior to refinement.", "");
+    do_auto_scratch = parser.checkOption("--auto_scratch", "Opt-in: automatically stage particle stacks to local NVMe scratch ($RELION_AUTO_SCRATCH_ROOT / $TMPDIR / /tmp) when free space exceeds 2x stack size.");
     keep_free_scratch_Gb = textToFloat(parser.getOption("--keep_free_scratch", "Space available for copying particle stacks (in Gb)", "10"));
     do_reuse_scratch = parser.checkOption("--reuse_scratch", "Re-use data on scratchdir, instead of wiping it and re-copying all data. This works only when ALL particles have already been cached.");
     keep_scratch = parser.checkOption("--keep_scratch", "Don't remove scratch after convergence. Following jobs that use EXACTLY the same particles should use --reuse_scratch.");
@@ -1608,6 +1645,7 @@ void MlOptimiser::parseInitial(int argc, char **argv)
     do_parallel_disc_io = !parser.checkOption("--no_parallel_disc_io", "Do NOT let parallel (MPI) processes access the disc simultaneously (use this option with NFS)");
     do_preread_images  = parser.checkOption("--preread_images", "Use this to let the leader process read all particles into memory. Be careful you have enough RAM for large data sets!");
     fn_scratch = parser.getOption("--scratch_dir", "If provided, particle stacks will be copied to this local scratch disk prior to refinement.", "");
+    do_auto_scratch = parser.checkOption("--auto_scratch", "Opt-in: automatically stage particle stacks to local NVMe scratch ($RELION_AUTO_SCRATCH_ROOT / $TMPDIR / /tmp) when free space exceeds 2x stack size.");
     keep_free_scratch_Gb = textToFloat(parser.getOption("--keep_free_scratch", "Space available for copying particle stacks (in Gb)", "10"));
     do_reuse_scratch = parser.checkOption("--reuse_scratch", "Re-use data on scratchdir, instead of wiping it and re-copying all data.");
     keep_scratch = parser.checkOption("--keep_scratch", "Don't remove scratch after convergence. Following jobs that use EXACTLY the same particles should use --reuse_scratch.");
@@ -2127,7 +2165,17 @@ void MlOptimiser::read(FileName fn_in, int rank, bool do_prevent_preread)
     bool do_preread = do_preread_images && (do_parallel_disc_io ? !is_mpi_leader : (rank == 0));
     if (do_prevent_preread) do_preread = false;
     bool is_helical_segment = (do_helical_refine) || ((mymodel.ref_dim == 2) && (helical_tube_outer_diameter > 0.));
-    int preread_threads = is_mpi_run ? 1 : 4;
+    int preread_threads = is_mpi_run ? ((MrcsFastReader::getIoNfsOptMode() > 0) ? 2 : 1) : 4;
+    if (const char *pe = std::getenv("RELION_PREREAD_THREADS"))
+    {
+        int v = std::atoi(pe);
+        if (v >= 1 && v <= 16) preread_threads = v;
+    }
+
+    // Activate legacy scratch guard BEFORE mydata.read() so --preread_images / --scratch_dir
+    // never double-copy remote stacks into RELION_LOCAL_CACHE_DIR during readStar().
+    if (fn_scratch != "" || do_preread_images)
+        relion_cache::setLegacyScratchActive(true);
 
     remove_offset_priors_again = mydata.read(fn_data, fn_tomo, fn_motion, false, false,
                 do_preread, is_helical_segment, offset_range_x > 0., 0, preread_threads);
@@ -2196,17 +2244,29 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
 
     // First write "main" STAR file with all information from this run
     // Do this for random_subset==0 and random_subset==1
+    const bool async_3d_ckpt = i49w::enabled() && (i49w::async3dMode() > 0) &&
+                               (iter > 0) && (iter < nr_iter) && !has_converged && !do_join_random_halves;
     if (do_write_optimiser && random_subset < 2)
     {
         fn_tmp = fn_root2+"_optimiser.star";
-        fh.open((fn_tmp).c_str(), std::ios::out);
-        if (!fh)
-            REPORT_ERROR( (std::string)"MlOptimiser::write: Cannot write file: " + fn_tmp);
+        std::ostringstream opt_oss;
+        std::ostream *opt_out = nullptr;
+        if (async_3d_ckpt)
+        {
+            opt_out = &opt_oss;
+        }
+        else
+        {
+            fh.open((fn_tmp).c_str(), std::ios::out);
+            if (!fh)
+                REPORT_ERROR( (std::string)"MlOptimiser::write: Cannot write file: " + fn_tmp);
+            opt_out = &fh;
+        }
 
         // Write the command line as a comment in the header
-        fh << "# RELION optimiser; version " << g_RELION_VERSION <<std::endl;
-        fh << "# ";
-        parser.writeCommandLine(fh);
+        (*opt_out) << "# RELION optimiser; version " << g_RELION_VERSION <<std::endl;
+        (*opt_out) << "# ";
+        parser.writeCommandLine(*opt_out);
 
         if (do_split_random_halves && !do_join_random_halves)
         {
@@ -2372,8 +2432,16 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
         }
 
 
-        MD.write(fh);
-        fh.close();
+        if (async_3d_ckpt)
+        {
+            MD.write(opt_oss);
+            i49w::writer().pushBytes(opt_oss.str(), fn_tmp);
+        }
+        else
+        {
+            MD.write(fh);
+            fh.close();
+        }
     }
 
     // Then write the mymodel to file
@@ -2381,16 +2449,34 @@ void MlOptimiser::write(bool do_write_sampling, bool do_write_data, bool do_writ
     {
         if (do_split_random_halves && !do_join_random_halves)
         {
-            i49w::AsyncScopeGuard i49_guard(iter > -1);
+            i49w::AsyncScopeGuard i49_guard(iter > -1 && !has_converged);
             mymodel.write(fn_root2 + "_half" + integerToString(random_subset), sampling, do_write_bild);
         }
         else
+        {
+            const bool async_non_split = (iter > 0 && iter < nr_iter && !has_converged) &&
+                ((mymodel.ref_dim == 3 && i49w::async3dMode() > 0) || (do_grad && getVdamPipeOptMode() > 0));
+            i49w::AsyncScopeGuard i49_guard(async_non_split);
             mymodel.write(fn_root2, sampling, do_write_bild, false);
+        }
     }
 
     // And write the mydata to file
     if (do_write_data)
-        mydata.write(fn_root + "_data.star", remove_offset_priors_again);
+    {
+        if (async_3d_ckpt)
+        {
+            // Serialize synchronously into an owned buffer before next iteration mutates MDimg,
+            // then offload the potentially multi-hundred-MB NFS write to the background writer thread.
+            std::ostringstream data_oss;
+            mydata.writeToStream(data_oss, remove_offset_priors_again);
+            i49w::writer().pushBytes(data_oss.str(), fn_root + "_data.star");
+        }
+        else
+        {
+            mydata.write(fn_root + "_data.star", remove_offset_priors_again);
+        }
+    }
 
     // And write the sampling object
     if (do_write_sampling)
@@ -2641,20 +2727,8 @@ void MlOptimiser::initialise()
 
     grad_pseudo_halfsets = gradient_refine && !do_split_random_halves;
 
-#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
-    // Enable multi-threaded FFTW
-#ifdef RELION_SINGLE_PRECISION
-    int success = fftwf_init_threads();
-#else
-    int success = fftw_init_threads();
-#endif
-    if (0 == success)
-        REPORT_ERROR("Multithreaded FFTW failed to initialize");
-
-    // And allow plans before expectation to run using allowed
-    // number of threads
-    FourierTransformer::setFftwPlanThreads(nr_threads);
-#endif
+    nr_threads = std::max(1, nr_threads);
+    relionInitCpuThreading(nr_threads);
 
     initialiseGeneral();
 
@@ -2992,7 +3066,17 @@ void MlOptimiser::initialiseGeneral(int rank)
         bool do_preread = do_preread_images && (do_parallel_disc_io ? !is_mpi_leader : (rank == 0));
         bool is_helical_segment = (do_helical_refine) || ((mymodel.ref_dim == 2) && (helical_tube_outer_diameter > 0.));
         int myverb = (rank==0) ? 1 : 0;
-        int preread_threads = is_mpi_run ? 1 : 4;
+        int preread_threads = is_mpi_run ? ((MrcsFastReader::getIoNfsOptMode() > 0) ? 2 : 1) : 4;
+        if (const char *pe = std::getenv("RELION_PREREAD_THREADS"))
+        {
+            int v = std::atoi(pe);
+            if (v >= 1 && v <= 16) preread_threads = v;
+        }
+        // Activate legacy scratch guard BEFORE mydata.read() / initialiseFromImages() so --preread_images /
+        // --scratch_dir never double-copy remote stacks into RELION_LOCAL_CACHE_DIR.
+        if (fn_scratch != "" || do_preread_images)
+            relion_cache::setLegacyScratchActive(true);
+
         remove_offset_priors_again = mydata.read(fn_data, fn_tomo, fn_motion, true, false,
                     do_preread, is_helical_segment, offset_range_x > 0., myverb, preread_threads); // true means ignore original particle name
 
@@ -3769,6 +3853,22 @@ void MlOptimiser::initialiseWorkLoad()
 
     divide_equally(mydata.numberOfParticles(), 1, 0, my_first_particle_id, my_last_particle_id);
 
+    resolveAutoScratchDirectory(1);
+
+    // Preserve legacy scratch / preread workflows unchanged; only use persistent
+    // source-mirrored local NVMe cache when no legacy scratch/preread flag is active.
+    if (fn_scratch != "" || do_preread_images)
+    {
+        relion_cache::setLegacyScratchActive(true);
+    }
+    else if (relion_cache::isEnabled())
+    {
+        std::cout << " Local NVMe cache active (RELION_LOCAL_CACHE=" << relion_cache::getMode()
+                  << "): dir=" << relion_cache::getCacheDir()
+                  << " budget=" << relion_cache::getCacheBudgetGb()
+                  << " GiB (lazy copy-on-first-pass for remote mounts)." << std::endl;
+    }
+
     // Now copy particle stacks to scratch if needed
     if (fn_scratch != "" && !do_preread_images)
     {
@@ -3786,6 +3886,137 @@ void MlOptimiser::initialiseWorkLoad()
         }
     }
 
+}
+
+std::string MlOptimiser::formatExternalGpuSpec() const
+{
+    if (!do_gpu || gpuDevices.empty())
+        return "";
+    std::string spec;
+    for (size_t i = 0; i < gpuDevices.size(); i++)
+    {
+        if (gpuDevices[i] < 0)
+            continue;
+        if (!spec.empty())
+            spec += ":";
+        spec += std::to_string(gpuDevices[i]);
+    }
+    return spec;
+}
+
+bool MlOptimiser::shouldCapGpuScorerThreads() const
+{
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+    return do_gpu && !do_skip_align && !gpuDevices.empty() &&
+           ((mymodel.ref_dim == 3 && getRefineThrOptMode() > 0) ||
+            (mymodel.ref_dim == 2 && getVdamMgpuOptMode() > 0));
+#else
+    return false;
+#endif
+}
+
+static bool isSafeScratchPath(const std::string &p)
+{
+    if (p.empty())
+        return false;
+    for (size_t i = 0; i < p.size(); i++)
+    {
+        const unsigned char ch = static_cast<unsigned char>(p[i]);
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '/' || ch == '_' || ch == '-' || ch == '.'))
+            return false;
+    }
+    return true;
+}
+
+void MlOptimiser::resolveAutoScratchDirectory(int verb)
+{
+    if (!do_auto_scratch || fn_scratch != "" || do_preread_images)
+        return;
+    if (do_reuse_scratch)
+    {
+        if (verb > 0)
+            std::cout << " WARNING: --auto_scratch cannot be combined with --reuse_scratch; streaming directly." << std::endl;
+        return;
+    }
+    if (mydata.is_3D || mydata.is_tomo || mymodel.data_dim != 2)
+    {
+        if (verb > 0)
+            std::cout << " WARNING: --auto_scratch is only supported for 2D single-particle stacks; streaming directly." << std::endl;
+        return;
+    }
+
+    const uint64_t est_bytes = mydata.estimateScratchBytes();
+    if (est_bytes == 0)
+        return;
+
+    const uint64_t keep_bytes = static_cast<uint64_t>(std::max<RFLOAT>(0.0, keep_free_scratch_Gb) * 1024.0 * 1024.0 * 1024.0);
+    const uint64_t need_bytes = (est_bytes > (UINT64_MAX - keep_bytes) / 2ULL) ? UINT64_MAX : (2ULL * est_bytes + keep_bytes);
+
+    std::vector<std::pair<std::string, bool> > candidates;
+    if (const char *e = std::getenv("RELION_AUTO_SCRATCH_ROOT"))
+        if (e[0] != '\0') candidates.emplace_back(e, true);
+    if (const char *e = std::getenv("TMPDIR"))
+        if (e[0] != '\0') candidates.emplace_back(e, false);
+    candidates.emplace_back("/tmp", false);
+
+    for (size_t c = 0; c < candidates.size(); c++)
+    {
+        std::string root = candidates[c].first;
+        const bool is_explicit_root = candidates[c].second;
+        while (root.size() > 1 && root.back() == '/')
+            root.pop_back();
+        if (!isSafeScratchPath(root))
+            continue;
+        if (::access(root.c_str(), W_OK | X_OK) != 0)
+            continue;
+#ifdef __linux__
+        if (!is_explicit_root)
+        {
+            // Never silently stage tens of GiB into RAM-backed tmpfs/ramfs /tmp!
+            struct statfs sfs;
+            if (::statfs(root.c_str(), &sfs) == 0)
+            {
+                const unsigned long ft = static_cast<unsigned long>(sfs.f_type);
+                if (ft == 0x01021994UL /* TMPFS_MAGIC */ || ft == 0x858458f6UL /* RAMFS_MAGIC */)
+                    continue;
+            }
+        }
+#endif
+        struct statvfs vfs;
+        if (::statvfs(root.c_str(), &vfs) != 0)
+            continue;
+        const uint64_t blk_sz = (vfs.f_frsize > 0) ? static_cast<uint64_t>(vfs.f_frsize) : static_cast<uint64_t>(vfs.f_bsize);
+        const uint64_t free_bytes = static_cast<uint64_t>(vfs.f_bavail) * blk_sz;
+        if (free_bytes < need_bytes)
+            continue;
+        std::string tmpl = root + "/relion_auto_XXXXXX";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        char *created = ::mkdtemp(buf.data());
+        if (created == nullptr)
+            continue;
+        std::string dir(created);
+        fn_scratch = dir;
+        auto_scratch_parent_dir = dir;
+        keep_scratch = false;
+        if (verb > 0)
+        {
+            std::cout << " Auto-scratch enabled (--auto_scratch): staging ~"
+                      << (static_cast<double>(est_bytes) / (1024.0 * 1024.0 * 1024.0))
+                      << " GiB to " << dir << " ("
+                      << (static_cast<double>(free_bytes) / (1024.0 * 1024.0 * 1024.0))
+                      << " GiB free)." << std::endl;
+        }
+        return;
+    }
+
+    if (verb > 0)
+    {
+        std::cout << " WARNING: --auto_scratch found no writable local scratch root with >= "
+                  << (static_cast<double>(need_bytes) / (1024.0 * 1024.0 * 1024.0))
+                  << " GiB free; streaming particles directly." << std::endl;
+    }
 }
 
 void MlOptimiser::initialiseSigma2Noise()
@@ -4843,7 +5074,18 @@ void MlOptimiser::iterateWrapUp()
 
     // Delete volatile space on scratch
     if (!keep_scratch)
+    {
         mydata.deleteDataOnScratch();
+        if (!auto_scratch_parent_dir.empty())
+            (void)::rmdir(auto_scratch_parent_dir.c_str());
+    }
+    else if (!auto_scratch_parent_dir.empty())
+    {
+        // Safe best-effort cleanup for multi-node leader whose parent dir remained empty
+        (void)::rmdir(auto_scratch_parent_dir.c_str());
+    }
+
+    relion_cache::printStatsSummary();
 
 #if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
 #ifdef RELION_SINGLE_PRECISION
@@ -5349,21 +5591,65 @@ void MlOptimiser::expectation()
             vdam_part_prep_logged = true;
             std::cout << "[GPU_PART_PREP_2D=2] GPU E-step already executes 2D particle FFT/norm/mask on GPU via acc_ml_optimiser_impl.h (CudaFFT transformer1); host MlOptimiser::getFourierTransformsAndCtfs is 0.0% of GPU VDAM runtime. PASS" << std::endl;
         }
+        size_t expected_gpu_opts = gpuOptimiserDeviceMap.size();
+        if (shouldCapGpuScorerThreads())
+        {
+            std::vector<unsigned> cnt(gpuDevices.size(), 0);
+            expected_gpu_opts = 0;
+            for (size_t i = 0; i < gpuOptimiserDeviceMap.size(); i++)
+            {
+                const int bidx = gpuOptimiserDeviceMap[i];
+                if (bidx >= 0 && (size_t)bidx < cnt.size())
+                {
+                    const unsigned max_sc = (mymodel.ref_dim == 2)
+                        ? (unsigned)getMaxGpuScorers2D(gpuDevices[bidx], 1, (int)gpuDevices.size())
+                        : (unsigned)getMaxGpuScorers(gpuDevices[bidx], 1);
+                    if (cnt[bidx] < max_sc)
+                    {
+                        cnt[bidx]++;
+                        expected_gpu_opts++;
+                    }
+                }
+            }
+        }
         if (!accDataBundles.empty() && accDataBundles.size() == gpuDevices.size() &&
-            gpuOptimisers.size() == gpuOptimiserDeviceMap.size())
+            gpuOptimisers.size() == expected_gpu_opts)
         {
             const auto vdam_t_gp0 = std::chrono::steady_clock::now();
-            for (size_t i = 0; i < accDataBundles.size(); i++)
+            if (accDataBundles.size() > 1 && getVdamPipeOptMode() > 0)
             {
-                MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[i];
-                const std::vector<bool> *direct_vec = ((i == 0 || gpu_direct_ppref_all_bundles) && !gpu_direct_ppref_uploaded.empty())
-                                                    ? &gpu_direct_ppref_uploaded : NULL;
-                bundle->prepareForNextIteration(direct_vec);
-                int nthr_dev = 0; // I103: compact overlap projectors for the I72-G1 other-body sum
-                for (size_t t = 0; t < gpuOptimiserDeviceMap.size(); t++)
-                    if (gpuOptimiserDeviceMap[t] == (int)i)
-                        nthr_dev++;
-                bundle->i103UploadOverlap(std::max(1, nthr_dev));
+                std::exception_ptr prep_exc = nullptr;
+                #pragma omp parallel for schedule(static, 1) num_threads((int)accDataBundles.size())
+                for (int i = 0; i < (int)accDataBundles.size(); i++)
+                {
+                    try
+                    {
+                        MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[i];
+                        const std::vector<bool> *direct_vec = ((i == 0 || gpu_direct_ppref_all_bundles) && !gpu_direct_ppref_uploaded.empty())
+                                                            ? &gpu_direct_ppref_uploaded : NULL;
+                        bundle->prepareForNextIteration(direct_vec);
+                    }
+                    catch (...)
+                    {
+                        #pragma omp critical(prep_next_iter_exc)
+                        {
+                            if (!prep_exc)
+                                prep_exc = std::current_exception();
+                        }
+                    }
+                }
+                if (prep_exc)
+                    std::rethrow_exception(prep_exc);
+            }
+            else
+            {
+                for (size_t i = 0; i < accDataBundles.size(); i++)
+                {
+                    MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[i];
+                    const std::vector<bool> *direct_vec = ((i == 0 || gpu_direct_ppref_all_bundles) && !gpu_direct_ppref_uploaded.empty())
+                                                        ? &gpu_direct_ppref_uploaded : NULL;
+                    bundle->prepareForNextIteration(direct_vec);
+                }
             }
             for (size_t i = 0; i < gpuOptimisers.size(); i++)
             {
@@ -5388,15 +5674,35 @@ void MlOptimiser::expectation()
             }
 
             std::vector<unsigned> threadcountOnDevice(accDataBundles.size(),0);
+            const bool cap_gpu_thr = shouldCapGpuScorerThreads();
 
             for (int i = 0; i < gpuOptimiserDeviceMap.size(); i ++)
             {
+                const int bidx = gpuOptimiserDeviceMap[i];
+                const unsigned max_sc = (mymodel.ref_dim == 2)
+                    ? (unsigned)getMaxGpuScorers2D(gpuDevices[bidx], 1, (int)gpuDevices.size())
+                    : (unsigned)getMaxGpuScorers(gpuDevices[bidx], 1);
+                if (cap_gpu_thr && threadcountOnDevice[bidx] >= max_sc)
+                    continue;
                 std::stringstream didSs;
-                didSs << "RRt" << i;
-                MlOptimiserAccGPU *b = new MlOptimiserAccGPU(this, (MlDeviceBundle*) accDataBundles[gpuOptimiserDeviceMap[i]], didSs.str().c_str());
+                didSs << "RRt" << gpuOptimisers.size();
+                MlOptimiserAccGPU *b = new MlOptimiserAccGPU(this, (MlDeviceBundle*) accDataBundles[bidx], didSs.str().c_str());
                 b->resetData();
                 gpuOptimisers.push_back((void*)b);
-                threadcountOnDevice[gpuOptimiserDeviceMap[i]] ++;
+                threadcountOnDevice[bidx] ++;
+            }
+            if (cap_gpu_thr && gpuOptimisers.size() < gpuOptimiserDeviceMap.size())
+            {
+                static std::atomic<bool> logged_cap(false);
+                if (!logged_cap.exchange(true, std::memory_order_acq_rel))
+                {
+                    std::cout << " Note: capping concurrent GPU " << (mymodel.ref_dim == 2 ? "2D" : "3D")
+                              << " E-step workers to " << gpuOptimisers.size()
+                              << " (hardware-adaptive per GPU; full --j " << nr_threads
+                              << " retained for CPU/FFTW/M-step; override with RELION_MAX_GPU_SCORERS or "
+                              << (mymodel.ref_dim == 2 ? "RELION_VDAM_MGPU_OPT=0" : "RELION_REFINE_THR_OPT=0") << ")."
+                              << std::endl;
+                }
             }
 
             int devCount;
@@ -5409,11 +5715,6 @@ void MlOptimiser::expectation()
                 HANDLE_ERROR(accGPUSetDevice(did));
                 HANDLE_ERROR(accGPUDeviceSynchronize());
             }
-#ifdef _CUDA_ENABLED
-            // I103: compact overlap projectors for the I72-G1 other-body sum, before the pool is sized
-            for (int i = 0; i < accDataBundles.size(); i ++)
-                ((MlDeviceBundle*)accDataBundles[i])->i103UploadOverlap(std::max(1u, threadcountOnDevice[i]));
-#endif
             for (int i = 0; i < accDataBundles.size(); i ++)
             {
                 MlDeviceBundle *bundle = (MlDeviceBundle*)accDataBundles[i];
@@ -5611,9 +5912,20 @@ void MlOptimiser::expectation()
 
     auto resolvePoolFnsFromIdx = [&](const std::vector<long int> &idx_vec, long int first_p, long int last_p) -> std::vector<FileName>
     {
-        std::vector<FileName> fns;
-        fns.reserve((size_t)(last_p - first_p + 1));
+        const size_t cnt = (size_t)(last_p - first_p + 1);
         const bool lazy = mydata.isLazyScratchEnabled();
+        if (lazy && MrcsFastReader::getIoNfsOptMode() > 0)
+        {
+            std::vector<long int> pids;
+            pids.reserve(cnt);
+            for (long int ps = first_p; ps <= last_p; ps++)
+                pids.push_back(idx_vec[ps]);
+            std::vector<FileName> fns;
+            mydata.ensureParticlesCachedOnScratchBatch(pids, fns);
+            return fns;
+        }
+        std::vector<FileName> fns;
+        fns.reserve(cnt);
         for (long int ps = first_p; ps <= last_p; ps++)
         {
             const long int pid = idx_vec[ps];
@@ -5717,7 +6029,10 @@ void MlOptimiser::expectation()
         long int my_pool_last_part_id = XMIPP_MIN(my_last_part_id, my_pool_first_part_id + nr_pool - 1);
 
         // Get the metadata for these particles
+        const auto vdt_m0 = g_vdam_timing.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         getMetaAndImageDataSubset(my_pool_first_part_id, my_pool_last_part_id, !do_parallel_disc_io);
+        if (g_vdam_timing.enabled)
+            g_vdam_timing.meta_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdt_m0).count();
 
 #ifdef TIMING
         timer.toc(TIMING_EXP_METADATA);
@@ -5732,6 +6047,7 @@ void MlOptimiser::expectation()
 
         if (use_async_pool)
         {
+            const auto vdt_io0 = g_vdam_timing.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             persistent_async_loader.waitAndTake(exp_imgs);
             if (first_pool_active)
             {
@@ -5772,16 +6088,22 @@ void MlOptimiser::expectation()
                 long int next_last = XMIPP_MIN(my_last_part_id, next_first + nr_pool - 1);
                 persistent_async_loader.submit(resolvePoolFns(next_first, next_last));
             }
+            if (g_vdam_timing.enabled)
+                g_vdam_timing.io_wait_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdt_io0).count();
         }
 
         // perform the actual expectation step on several particles
+        const auto vdt_e0 = g_vdam_timing.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         expectationSomeParticles(my_pool_first_part_id, my_pool_last_part_id);
+        if (g_vdam_timing.enabled)
+            g_vdam_timing.esp_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdt_e0).count();
 
 #ifdef TIMING
         timer.tic(TIMING_EXP_CHANGES);
 #endif
 
         // Also monitor the changes in the optimal orientations and classes
+        const auto vdt_mon0 = g_vdam_timing.enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         monitorHiddenVariableChanges(my_pool_first_part_id, my_pool_last_part_id);
 
 #ifdef TIMING
@@ -5791,6 +6113,8 @@ void MlOptimiser::expectation()
 
         // Set the metadata for these particles
         setMetaDataSubset(my_pool_first_part_id, my_pool_last_part_id);
+        if (g_vdam_timing.enabled)
+            g_vdam_timing.mon_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - vdt_mon0).count();
 
 #ifdef TIMING
         timer.toc(TIMING_EXP_METADATA);
@@ -7128,13 +7452,16 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
 #endif
     if (!do_cpu)
     {
+        const int exp_omp_thr = (do_gpu && !gpuOptimisers.empty())
+            ? std::min<int>(nr_threads, (int)gpuOptimisers.size())
+            : nr_threads;
         // GPU and traditional CPU case - use RELION's built-in task manager to
         // process multiple particles at once
         const size_t n_tasks = (size_t)(my_last_part_id - my_first_part_id + 1);
         size_t chunk_sz = 1;
-        if (do_skip_align && (!do_gpu || do_gpu_skip_align) && nr_threads > 0)
+        if (do_skip_align && (!do_gpu || do_gpu_skip_align) && exp_omp_thr > 0)
         {
-            chunk_sz = std::min<size_t>(8, std::max<size_t>(1, n_tasks / (size_t)(nr_threads * 4)));
+            chunk_sz = std::min<size_t>(8, std::max<size_t>(1, n_tasks / (size_t)(exp_omp_thr * 4)));
         }
 #if defined(_CUDA_ENABLED) && defined(RELION_A2_BATCH_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
         else if (do_gpu && !do_skip_align && !do_skip_rotate && !do_only_sample_tilt &&
@@ -7143,7 +7470,7 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
 #ifdef RELION_PPS_EXP
                  !shouldUseDeepJointPPS() &&
 #endif
-                 nr_threads > 0)
+                 exp_omp_thr > 0)
         {
             const long coarse_pixels_min = getCoarsePixelsMin();
             int target_batch = 1;
@@ -7211,15 +7538,52 @@ void MlOptimiser::expectationSomeParticles(long int my_first_part_id, long int m
             }
             if (target_batch > 1)
             {
-                size_t per_thr = (n_tasks + (size_t)nr_threads - 1) / (size_t)nr_threads;
+                size_t per_thr = (n_tasks + (size_t)exp_omp_thr - 1) / (size_t)exp_omp_thr;
                 chunk_sz = std::min<size_t>((size_t)target_batch, std::max<size_t>(1, per_thr));
+            }
+        }
+        else if (getVdamPipeOptMode() > 0 && do_gpu && !do_skip_align && !do_skip_rotate && !do_only_sample_tilt &&
+                 mymodel.ref_dim == 2 && mymodel.data_dim == 2 && mymodel.nr_bodies == 1 &&
+                 !mydata.is_tomo && !do_helical_refine && exp_omp_thr > 0)
+        {
+            static const int a2_2d_mode_env = [] {
+                const char *e = std::getenv("RELION_A2_2D");
+                return (e && *e) ? std::atoi(e) : 1;
+            }();
+            static const int a2_2d_batch_env = [] {
+                const char *e = std::getenv("RELION_A2_2D_BATCH");
+                int v = (e && *e) ? std::atoi(e) : 16;
+                return (v < 2) ? 2 : ((v > 32) ? 32 : v);
+            }();
+            int target_2d = (a2_2d_mode_env > 0) ? a2_2d_batch_env : 1;
+            if (target_2d > 1 && !accDataBundles.empty())
+            {
+                int max_tier = 0;
+                for (size_t bi = 0; bi < accDataBundles.size(); bi++)
+                {
+                    MlDeviceBundle *b = (MlDeviceBundle*)accDataBundles[bi];
+                    if (b != NULL && b->allocator != NULL)
+                    {
+                        const int t = b->allocator->getVramAdmissionTier();
+                        if (t > max_tier) max_tier = t;
+                    }
+                }
+                if (max_tier >= 2)
+                    target_2d = 1;
+                else if (max_tier == 1)
+                    target_2d = std::min(target_2d, 8);
+            }
+            if (target_2d > 1)
+            {
+                size_t per_thr = (n_tasks + (size_t)exp_omp_thr - 1) / (size_t)exp_omp_thr;
+                chunk_sz = std::min<size_t>((size_t)target_2d, std::max<size_t>(1, per_thr));
             }
         }
 #endif
         exp_ipart_ThreadTaskDistributor->resize(n_tasks, chunk_sz);
         exp_ipart_ThreadTaskDistributor->reset();
-        #pragma omp parallel for num_threads(nr_threads)
-        for (int thread_id = 0; thread_id < nr_threads; thread_id++)
+        #pragma omp parallel for num_threads(exp_omp_thr)
+        for (int thread_id = 0; thread_id < exp_omp_thr; thread_id++)
             globalThreadExpectationSomeParticles(this, thread_id);
     }
 #ifdef ALTCPU
@@ -8357,7 +8721,8 @@ void MlOptimiser::maximization()
                             do_blush,
                             blush_args,
                             mymodel.tau2_fudge_factor,
-                            1
+                            1,
+                            do_blush ? std::string("") : formatExternalGpuSpec()
                             ); // verbose
                 }
                 else

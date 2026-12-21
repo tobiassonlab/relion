@@ -605,7 +605,7 @@ endif()
 # own_fftw_lib/own_fftwf_lib (which install fftw3.h). relion_base_objs/relion_lib are handled above; without
 # this, parallel builds of the GPU/GUI targets can start first and fail with "fftw3.h: No such file".
 if(NOT MKLFFT AND (BUILD_OWN_FFTW OR BUILD_OWN_FFTWF))
-	foreach(_relion_t relion_gpu_base_objs relion_gpu_util relion_jaz_gpu_util relion_gui_lib relion_sycl_util)
+	foreach(_relion_t relion_gpu_base_objs relion_gpu_util relion_jaz_gpu_util relion_gui_lib relion_sycl_util refine_pps_exp refine_pps_exp_mpi)
 		if(TARGET ${_relion_t})
 			if(BUILD_OWN_FFTW)
 				add_dependencies(${_relion_t} own_fftw_lib)

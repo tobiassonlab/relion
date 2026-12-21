@@ -277,7 +277,20 @@ int readMRC(long int img_select, bool isStack=false, const FileName &name="")
 
 	freeMemory(header, sizeof(MRChead));
 
-	return readData(fimg, img_select, datatype, 0);
+	int ret = readData(fimg, img_select, datatype, 0);
+	if (ret < 0)
+	{
+		struct stat st;
+		long long actual_bytes = -1;
+		if (fimg != NULL && ::fstat(::fileno(fimg), &st) == 0)
+			actual_bytes = static_cast<long long>(st.st_size);
+		REPORT_ERROR("rwMRC: truncated or unreadable MRC/MRCS file '" + std::string(name)
+			+ "' (slice " + integerToString(img_select)
+			+ ", file_size=" + std::to_string(actual_bytes)
+			+ " bytes, readData=" + integerToString(ret)
+			+ "). Verify that the stack is not corrupted or truncated.");
+	}
+	return ret;
 }
 
 /** MRC Writer

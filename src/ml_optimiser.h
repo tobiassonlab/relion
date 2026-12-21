@@ -514,6 +514,19 @@ public:
 	// Place on scratch disk to copy particle stacks temporarily
 	FileName fn_scratch;
 
+	// Opt-in automatic local NVMe scratch staging (OFF by default)
+	bool do_auto_scratch = false;
+	std::string auto_scratch_parent_dir;
+
+	// Format active GPU IDs for SIDESPLITTER_GPU auto-inheritance
+	std::string formatExternalGpuSpec() const;
+
+	// Resolve opt-in --auto_scratch directory when local free space > 2x stack size
+	void resolveAutoScratchDirectory(int verb);
+
+	// Whether per-GPU concurrent 3D E-step worker cap (RELION_REFINE_THR_OPT) applies
+	bool shouldCapGpuScorerThreads() const;
+
 	// Amount of scratch space to be left free (in Gb)
 	RFLOAT keep_free_scratch_Gb;
 

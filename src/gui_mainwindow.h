@@ -383,6 +383,7 @@ private:
     static void cb_neon_preset_diag_orient(Fl_Widget*, void*);
     static void cb_neon_preset_diag_class3d(Fl_Widget*, void*);
     static void cb_neon_preset_diag_scale(Fl_Widget*, void*);
+    static void cb_neon_preset_diag_ctf(Fl_Widget*, void*);
     static void cb_neon_preset_posthoc_spisonet(Fl_Widget*, void*);
     static void cb_neon_preset_csparc2star(Fl_Widget*, void*);
     static void cb_neon_toggle_blush_daemon(Fl_Widget*, void*);
@@ -400,6 +401,13 @@ private:
     static void cb_neon_set_refresh_2(Fl_Widget*, void*);
     static void cb_neon_set_refresh_5(Fl_Widget*, void*);
     static void cb_neon_set_refresh_pause(Fl_Widget*, void*);
+    static void cb_neon_set_local_cache_dir(Fl_Widget*, void*);
+    static void cb_neon_set_local_cache_gb(Fl_Widget*, void*);
+    static void cb_neon_set_local_cache_mode(Fl_Widget*, void*);
+    static void cb_neon_toggle_async_3d_write(Fl_Widget*, void*);
+    static void cb_neon_toggle_movie_prefetch(Fl_Widget*, void*);
+    static void cb_neon_toggle_local_stage_out(Fl_Widget*, void*);
+    static void cb_neon_show_storage_status(Fl_Widget*, void*);
     static void cb_neon_show_settings(Fl_Widget*, void*);
 
 public:

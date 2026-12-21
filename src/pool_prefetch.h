@@ -18,15 +18,19 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <exception>
+#include <functional>
+#include <iostream>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 
+#include "src/acc/settings.h"
 #include "src/filename.h"
 #include "src/image.h"
 #include "src/mrcs_reader.h"
@@ -38,7 +42,14 @@ namespace PoolPrefetch
 inline size_t getPoolReaderThreads()
 {
 	static const size_t cached = []() -> size_t {
-		size_t n = 4; // matches parallel NFS (nconnect=4)
+		const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+		// Scale reader concurrency with host cores (avoids 4-core oversubscription while
+		// overlapping warm/cold NFS open+read RPCs across 4-8 threads on multi-core hosts).
+		size_t n = (MrcsFastReader::getIoNfsOptMode() > 0)
+		           ? std::max<size_t>(2, std::min<size_t>(8, hw / 2))
+		           : 4;
+		if (hw <= 4)
+			n = std::min<size_t>(n, std::max<size_t>(1, hw / 2));
 		const char *env = std::getenv("RELION_POOL_READER_THREADS");
 		if (env != NULL && env[0] != '\0')
 		{
@@ -52,6 +63,147 @@ inline size_t getPoolReaderThreads()
 	return cached;
 }
 
+// Persistent lightweight I/O worker pool for loadPoolImagesFast() to eliminate
+// per-pool std::thread spawn/join churn and reuse per-thread raw read buffers.
+class PoolReaderExecutor
+{
+public:
+	static PoolReaderExecutor &instance()
+	{
+		// Immortal heap singleton so std::exit() never destroys worker sync primitives
+		// while an AsyncPoolLoader background thread is still inside execute().
+		static PoolReaderExecutor *inst = new PoolReaderExecutor();
+		return *inst;
+	}
+
+	~PoolReaderExecutor()
+	{
+		{
+			std::lock_guard<std::mutex> lk(mtx_);
+			stop_ = true;
+		}
+		cv_start_.notify_all();
+		for (auto &w : workers_)
+		{
+			if (w.joinable())
+				w.join();
+		}
+		workers_.clear();
+	}
+
+	PoolReaderExecutor(const PoolReaderExecutor &) = delete;
+	PoolReaderExecutor &operator=(const PoolReaderExecutor &) = delete;
+
+	void execute(size_t n_io, const std::function<void(size_t, std::vector<uint8_t> &)> &fn)
+	{
+		if (n_io <= 1)
+		{
+			std::lock_guard<std::mutex> run_lk(run_mtx_);
+			fn(0, main_buf_);
+			return;
+		}
+
+		std::lock_guard<std::mutex> run_lk(run_mtx_);
+		const size_t need_bg = n_io - 1;
+		ensureWorkers(need_bg);
+
+		std::vector<std::exception_ptr> exc(n_io, nullptr);
+		{
+			std::lock_guard<std::mutex> lk(mtx_);
+			cur_fn_ = &fn;
+			cur_exc_ = &exc;
+			active_bg_ = need_bg;
+			remaining_bg_ = need_bg;
+			++generation_;
+		}
+		cv_start_.notify_all();
+
+		// Caller acts as worker 0
+		try
+		{
+			fn(0, main_buf_);
+		}
+		catch (...)
+		{
+			exc[0] = std::current_exception();
+		}
+
+		{
+			std::unique_lock<std::mutex> lk(mtx_);
+			cv_done_.wait(lk, [&]() { return remaining_bg_ == 0; });
+			cur_fn_ = nullptr;
+			cur_exc_ = nullptr;
+			active_bg_ = 0;
+		}
+
+		for (size_t t = 0; t < n_io; t++)
+		{
+			if (exc[t])
+				std::rethrow_exception(exc[t]);
+		}
+	}
+
+private:
+	PoolReaderExecutor() = default;
+
+	void ensureWorkers(size_t need_bg)
+	{
+		while (workers_.size() < need_bg)
+		{
+			const size_t wid = workers_.size() + 1; // 1..need_bg
+			workers_.emplace_back([this, wid]() { workerLoop(wid); });
+		}
+	}
+
+	void workerLoop(size_t wid)
+	{
+		std::vector<uint8_t> raw_buf;
+		uint64_t seen_gen = 0;
+		while (true)
+		{
+			const std::function<void(size_t, std::vector<uint8_t> &)> *fn_ptr = nullptr;
+			std::vector<std::exception_ptr> *exc_ptr = nullptr;
+			{
+				std::unique_lock<std::mutex> lk(mtx_);
+				cv_start_.wait(lk, [&]() { return stop_ || (generation_ != seen_gen && wid <= active_bg_); });
+				if (stop_)
+					return;
+				seen_gen = generation_;
+				fn_ptr = cur_fn_;
+				exc_ptr = cur_exc_;
+			}
+
+			try
+			{
+				(*fn_ptr)(wid, raw_buf);
+			}
+			catch (...)
+			{
+				(*exc_ptr)[wid] = std::current_exception();
+			}
+
+			{
+				std::lock_guard<std::mutex> lk(mtx_);
+				if (--remaining_bg_ == 0)
+					cv_done_.notify_one();
+			}
+		}
+	}
+
+	std::mutex run_mtx_;
+	std::mutex mtx_;
+	std::condition_variable cv_start_;
+	std::condition_variable cv_done_;
+	std::vector<std::thread> workers_;
+	std::vector<uint8_t> main_buf_;
+	const std::function<void(size_t, std::vector<uint8_t> &)> *cur_fn_ = nullptr;
+	std::vector<std::exception_ptr> *cur_exc_ = nullptr;
+	size_t active_bg_ = 0;
+	size_t remaining_bg_ = 0;
+	uint64_t generation_ = 0;
+	bool stop_ = false;
+};
+
 inline void loadPoolImagesFast(
 	const std::vector<FileName> &resolved_fns,
 	std::vector<MultidimArray<RFLOAT> > &out_imgs,
@@ -60,7 +212,8 @@ inline void loadPoolImagesFast(
 	size_t max_io_threads = 0)
 {
 	const size_t n_imgs = resolved_fns.size();
-	out_imgs.clear();
+	if (getVdamMgpuOptMode() == 0)
+		out_imgs.clear();
 	out_imgs.resize(n_imgs);
 	if (n_imgs == 0)
 		return;
@@ -125,7 +278,13 @@ inline void loadPoolImagesFast(
 			[&](size_t dst_idx, const uint8_t *raw_slice, const MrcsFastReader::MrcsStackMeta &meta) -> bool
 			{
 				MultidimArray<RFLOAT> &dst = out_imgs[dst_idx];
-				dst.resize(meta.ny, meta.nx);
+				const long int req_elems = static_cast<long int>(meta.ny) * static_cast<long int>(meta.nx);
+				if (!dst.destroyData || dst.data == NULL || dst.mmapOn || dst.nzyxdimAlloc < req_elems ||
+				    dst.ndim != 1 || dst.zdim != 1 || dst.ydim != meta.ny || dst.xdim != meta.nx)
+				{
+					dst.clear();
+					dst.reshape(meta.ny, meta.nx);
+				}
 				const size_t npix = static_cast<size_t>(meta.nx) * static_cast<size_t>(meta.ny);
 				MrcsFastReader::decodeSlice<RFLOAT>(raw_slice, npix, meta.mode, meta.swap, MULTIDIM_ARRAY(dst));
 				dst.setXmippOrigin();
@@ -142,15 +301,43 @@ inline void loadPoolImagesFast(
 		}
 	};
 
+	const int io_opt_mode = MrcsFastReader::getIoNfsOptMode();
 	if (n_io <= 1)
 	{
 		std::vector<uint8_t> raw_buf;
 		for (size_t g = 0; g < n_groups; g++)
 			processGroup(g, raw_buf, fallback_indices);
 	}
+	else if (io_opt_mode > 0)
+	{
+		// Persistent I/O worker pool (NEVER OpenMP, since this runs inside AsyncPoolLoader::workerLoop!)
+		std::atomic<size_t> next_group(0);
+		std::atomic<bool> failed(false);
+		std::vector<std::vector<size_t> > thread_fb(n_io);
+		PoolReaderExecutor::instance().execute(n_io, [&](size_t tid, std::vector<uint8_t> &raw_buf) {
+			try
+			{
+				auto &local_fb = thread_fb[tid];
+				while (!failed.load(std::memory_order_relaxed))
+				{
+					const size_t g = next_group.fetch_add(1, std::memory_order_relaxed);
+					if (g >= n_groups)
+						break;
+					processGroup(g, raw_buf, local_fb);
+				}
+			}
+			catch (...)
+			{
+				failed.store(true, std::memory_order_relaxed);
+				throw;
+			}
+		});
+		for (size_t t = 0; t < n_io; t++)
+			fallback_indices.insert(fallback_indices.end(), thread_fb[t].begin(), thread_fb[t].end());
+	}
 	else
 	{
-		// Use dedicated std::thread workers (NEVER OpenMP, since this runs inside AsyncPoolLoader::workerLoop!)
+		// Legacy mode (RELION_IO_NFS_OPT=0): spawn/join std::thread workers per pool
 		std::atomic<size_t> next_group(0);
 		std::atomic<bool> failed(false);
 		std::vector<std::vector<size_t> > thread_fb(n_io);
@@ -238,7 +425,62 @@ inline void loadPoolImagesFast(
 			Image<RFLOAT> img;
 			img.readFromOpenFile(fn_img, hFile, -1, false);
 			img().setXmippOrigin();
+			out_imgs[idx].clear();
 			out_imgs[idx] = std::move(img());
+		}
+	}
+
+	// Live self-check (RELION_IO_NFS_OPT=2): compare up to 16 loaded images against stock Image::readFromOpenFile
+	if (io_opt_mode == 2 && n_imgs > 0)
+	{
+		static std::atomic<bool> checked_once(false);
+		if (!checked_once.exchange(true, std::memory_order_acq_rel))
+		{
+			const size_t n_check = std::min<size_t>(n_imgs, 16);
+			fImageHandler hRef;
+			FileName fn_open_ref = "";
+			double max_abs_diff = 0.0;
+			for (size_t k = 0; k < n_check; k++)
+			{
+				const FileName &fn_img = resolved_fns[k];
+				long int dump = 0;
+				FileName fn_stack;
+				fn_img.decompose(dump, fn_stack);
+				if (fn_stack != fn_open_ref)
+				{
+					hRef.openFile(fn_stack, WRITE_READONLY);
+					fn_open_ref = fn_stack;
+				}
+				Image<RFLOAT> ref;
+				ref.readFromOpenFile(fn_img, hRef, -1, false);
+				ref().setXmippOrigin();
+				const MultidimArray<RFLOAT> &got = out_imgs[k];
+				if (XSIZE(got) != XSIZE(ref()) || YSIZE(got) != YSIZE(ref()) || NZYXSIZE(got) != NZYXSIZE(ref()))
+				{
+					REPORT_ERROR("RELION_IO_NFS_OPT=2 self-check FAILED: dimension mismatch on " + std::string(fn_img));
+				}
+				const size_t npix = static_cast<size_t>(NZYXSIZE(got));
+				const RFLOAT *gp = MULTIDIM_ARRAY(got);
+				const RFLOAT *rp = MULTIDIM_ARRAY(ref());
+				for (size_t p = 0; p < npix; p++)
+				{
+					const double gv = static_cast<double>(gp[p]);
+					const double rv = static_cast<double>(rp[p]);
+					if (std::isnan(gv) && std::isnan(rv))
+						continue;
+					const double d = std::fabs(gv - rv);
+					if (d > 0.0 || !std::isfinite(d))
+					{
+						REPORT_ERROR("RELION_IO_NFS_OPT=2 self-check FAILED on " + std::string(fn_img)
+							+ " pixel " + std::to_string(p) + ": diff=" + std::to_string(d));
+					}
+					if (d > max_abs_diff)
+						max_abs_diff = d;
+				}
+			}
+			std::cout << " [RELION_IO_NFS_OPT=2] PASS: verified " << n_check
+			          << " slices bitwise against stock Image::readFromOpenFile (max_abs_diff="
+			          << max_abs_diff << ")" << std::endl;
 		}
 	}
 }
@@ -289,7 +531,11 @@ public:
 			err_out = err_;
 			err_ = nullptr;
 			if (!err_out)
+			{
 				dst.swap(staged_imgs_);
+				if (getVdamMgpuOptMode() > 0 && !staged_imgs_.empty())
+					recycle_imgs_.swap(staged_imgs_);
+			}
 			staged_imgs_.clear();
 		}
 		if (err_out)
@@ -312,6 +558,7 @@ public:
 		busy_ = false;
 		has_work_ = false;
 		staged_imgs_.clear();
+		recycle_imgs_.clear();
 		pending_fns_.clear();
 		err_ = nullptr;
 	}
@@ -336,23 +583,56 @@ private:
 			MrcsFastReader::MrcsFdCache *local_cache = nullptr;
 			bool local_dontneed = false;
 			size_t local_io_threads = 0;
+			std::vector<MultidimArray<RFLOAT> > local_imgs;
+			bool was_recycled = false;
 			{
 				std::unique_lock<std::mutex> lk(mtx_);
 				cv_work_.wait(lk, [&]() { return stop_ || has_work_; });
 				if (stop_ && !has_work_)
 					return;
 				local_fns.swap(pending_fns_);
+				if (getVdamMgpuOptMode() > 0 && !recycle_imgs_.empty())
+				{
+					local_imgs.swap(recycle_imgs_);
+					was_recycled = true;
+				}
 				local_cache = fd_cache_;
 				local_dontneed = advise_dontneed_;
 				local_io_threads = max_io_threads_;
 				has_work_ = false;
 			}
 
-			std::vector<MultidimArray<RFLOAT> > local_imgs;
 			std::exception_ptr local_err = nullptr;
 			try
 			{
 				loadPoolImagesFast(local_fns, local_imgs, local_cache, local_dontneed, local_io_threads);
+				if (was_recycled && getVdamMgpuOptMode() == 2 && !local_imgs.empty())
+				{
+					static std::atomic<int> recycle_checked(0);
+					if (recycle_checked.fetch_add(1, std::memory_order_relaxed) < 2)
+					{
+						const size_t chk_idx[2] = { 0, local_imgs.size() - 1 };
+						for (int ci = 0; ci < 2; ci++)
+						{
+							const size_t idx = chk_idx[ci];
+							Image<RFLOAT> ref_img;
+							ref_img.read(local_fns[idx]);
+							ref_img().setXmippOrigin();
+							if (XSIZE(ref_img()) != XSIZE(local_imgs[idx]) ||
+							    YSIZE(ref_img()) != YSIZE(local_imgs[idx]) ||
+							    STARTINGX(ref_img()) != STARTINGX(local_imgs[idx]) ||
+							    STARTINGY(ref_img()) != STARTINGY(local_imgs[idx]) ||
+							    MULTIDIM_SIZE(ref_img()) != MULTIDIM_SIZE(local_imgs[idx]) ||
+							    std::memcmp(MULTIDIM_ARRAY(ref_img()), MULTIDIM_ARRAY(local_imgs[idx]),
+							                MULTIDIM_SIZE(ref_img()) * sizeof(RFLOAT)) != 0)
+							{
+								REPORT_ERROR("RELION_VDAM_MGPU_OPT=2 self-check FAILED: recycled AsyncPoolLoader buffer mismatch");
+							}
+						}
+						std::cout << " [RELION_VDAM_MGPU_OPT=2] PASS AsyncPoolLoader recycled buffer check ("
+						          << local_imgs.size() << " slices bitwise identical)" << std::endl;
+					}
+				}
 			}
 			catch (...)
 			{
@@ -379,6 +659,7 @@ private:
 	bool has_work_ = false;
 	std::vector<FileName> pending_fns_;
 	std::vector<MultidimArray<RFLOAT> > staged_imgs_;
+	std::vector<MultidimArray<RFLOAT> > recycle_imgs_;
 	std::exception_ptr err_ = nullptr;
 	MrcsFastReader::MrcsFdCache *fd_cache_ = nullptr;
 	bool advise_dontneed_ = false;

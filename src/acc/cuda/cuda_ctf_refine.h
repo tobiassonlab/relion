@@ -16,7 +16,7 @@
  *  - Fused FP64 GPU accumulation for TiltEstimator, AberrationEstimator, and
  *    MagnificationEstimator (with < sm_60 CAS double atomicAdd fallback).
  *  - GPU extraction of compact (P2, OP, O2_sum) for ModularCtfOptimisation,
- *    plus GPU L-BFGS gradAndValue dispatch on high-FP64 GPUs (ratio <= 4).
+ *    plus GPU L-BFGS gradAndValue, Stage-1 diagnostics, and 1D cost evaluation.
  *
  ***************************************************************************/
 #ifndef CUDA_CTF_REFINE_H_
@@ -48,6 +48,7 @@ struct CudaCtfRefineConfig
 	int do_aberr;
 	int do_mag;
 	int keep_accum_in_vram; // 1 = RAM mode (accumulate across micrographs), 0 = Disk mode (per-micrograph)
+	int nr_omp_threads;     // host CPU OpenMP threads (for hardware-adaptive GPU vs CPU FP64 L-BFGS dispatch)
 };
 
 struct CudaCtfOpticsHost
@@ -67,6 +68,7 @@ struct CudaCtfOpticsHost
 	const double *active_two_xuyu; // [n_active]
 	const double *active_u4;       // [n_active]
 	const double *active_gamma_off;// [n_active] or NULL if !hasEvenZernike
+	const double *active_f_freq;   // [n_active] raw freqWgh (for Stage 1 diagnostics V)
 };
 
 struct CudaCtfParticleParams
@@ -108,8 +110,8 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 void cudaCtfRefineDestroy(CudaCtfRefineContext *ctx);
 
 /**
- * Returns true if the GPU has fast native FP64 (ratio <= 4) and supports
- * GPU-resident L-BFGS gradAndValue evaluation for up to max_lbfgs_particles.
+ * Returns true if GPU-resident L-BFGS gradAndValue evaluation is enabled
+ * for up to max_lbfgs_particles.
  */
 bool cudaCtfRefineUseGpuLbfgs(const CudaCtfRefineContext *ctx, int &max_lbfgs_particles);
 
@@ -173,15 +175,41 @@ bool cudaCtfRefinePrepareGpuLbfgs(
 
 /**
  * Evaluate ModularCtfOptimisation value and 7 per-particle gradients on GPU
- * for all total_particles in the current micrograph (called when fp64_ratio <= 4).
+ * for all total_particles in the current micrograph.
  * h_part_params: [total_particles * 7] (ph, dz, a1, a2, cs, bf, kf)
  * h_part_out:    [total_particles * 8] (cost_with_O2, g_ph, g_dz, g_a1, g_a2, g_cs, g_bf, g_kf)
+ * active_param_mask: bitmask of non-Fixed CtfParam indices (0x7Fu = all 7).
  */
 bool cudaCtfRefineEvalDefocusGradAndValue(
 	CudaCtfRefineContext *ctx,
 	int total_particles,
 	const double *h_part_params,
-	double *h_part_out);
+	double *h_part_out,
+	unsigned int active_param_mask = 0x7Fu);
+
+/**
+ * Evaluate Stage-1 empirical-Bayes diagnostics (E[p], H[p], V[p]) on GPU
+ * over resident compact arrays.
+ * h_part_params_k1: [total_particles * 8] (ph, dz, a1, a2, cs, bf, kf, K1)
+ * h_ehv_out:        [total_particles * 3] (E, H, V)
+ */
+bool cudaCtfRefineEvalDefocusDiagnostics(
+	CudaCtfRefineContext *ctx,
+	int total_particles,
+	const double *h_part_params_k1,
+	double *h_ehv_out);
+
+/**
+ * Evaluate exact 1D defocus data cost (without prior term) for all particles
+ * on GPU using sin(gamma) over resident compact arrays.
+ * h_part_params: [total_particles * 7] (ph, dz_candidate, a1, a2, cs, bf, kf)
+ * h_cost_out:    [total_particles] (e_sum + O2_sum)
+ */
+bool cudaCtfRefineEvalDefocus1DCost(
+	CudaCtfRefineContext *ctx,
+	int total_particles,
+	const double *h_part_params,
+	double *h_cost_out);
 
 /**
  * Update only d_params for the current batch (e.g. after defocus/bfactor fit

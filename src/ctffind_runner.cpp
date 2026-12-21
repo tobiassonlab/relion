@@ -1294,6 +1294,7 @@ void CtffindRunner::createOutputDirectoriesAndLegacySymlinks()
 
 void CtffindRunner::initialise(bool is_leader)
 {
+	relionLiftNofileLimit();
 	// Get/resolve CTFFIND executable and probe version once
 	resolveCtffindExecutable();
 

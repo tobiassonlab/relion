@@ -72,7 +72,7 @@ class ModularCtfOptimisation : public FastDifferentiableOptimization
 			const std::vector<ActivePixelsByGroup>* precomputedActive = nullptr);
 
 		// Fast constructor accepting pre-extracted compact (P2, OP, O2_sum) arrays
-		// (e.g. extracted directly on GPU in Tier 2) and optional GPU L-BFGS context (ratio <= 4).
+		// (e.g. extracted directly on GPU in Tier 2) and optional GPU L-BFGS context.
 		ModularCtfOptimisation(
 			MetaDataTable& mdt,
 			ObservationModel* obsModel,
@@ -96,7 +96,7 @@ class ModularCtfOptimisation : public FastDifferentiableOptimization
 		void clearDefocusPrior();
 		bool hasDefocusPriorActive() const { return hasDefocusPrior; }
 
-		// Stage-1 empirical-Bayes diagnostics in one O(N_act) CPU pass over host compact arrays
+		// Stage-1 empirical-Bayes diagnostics in one O(N_act) pass (GPU or host compact arrays)
 		void computeStage1DefocusDiagnostics(
 			const std::vector<double>& x,
 			std::vector<double>& out_E,
@@ -109,6 +109,14 @@ class ModularCtfOptimisation : public FastDifferentiableOptimization
 		// Evaluate particle p's 1D cost (including active defocus prior if set) at dz_candidate
 		double evaluateParticle1DCost(
 			int p, const std::vector<double>& x, double dz_candidate) const;
+
+		// Batch-evaluate 1D cost (including active defocus prior if set) for all particles
+		// with activeAlpha[p] > 0.0 (uses GPU when gpuCtx != nullptr and RELION_CTF_REG_FAST >= 1).
+		void evaluateParticles1DCost(
+			const std::vector<double>& x,
+			const std::vector<double>& dzCandidates,
+			const std::vector<double>& activeAlpha,
+			std::vector<double>& outCost) const;
 
 		int getParticleCount() const { return particle_count; }
 		int getParamCount() const { return param_count; }
@@ -146,6 +154,8 @@ class ModularCtfOptimisation : public FastDifferentiableOptimization
 		int particle_count, param_count, num_treads;
 		bool has_per_micrograph_param;
 		bool use_sparse_tiles;
+		unsigned int active_param_mask;
+		mutable int gv_self_checks;
 		
 		std::vector<Mode> modes;
 		double paramScale[CtfParamCount];

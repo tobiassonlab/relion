@@ -19,14 +19,18 @@
 
 #include "src/acc/cuda/cuda_float16.cuh"
 #include "src/acc/cuda/cuda_reconstruct.h"
+#include "src/acc/settings.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <cufft.h>
+#include <iostream>
+#include <limits>
 #include <sstream>
 #include <vector>
 
@@ -140,12 +144,24 @@ __global__ void k_scaleDouble(
 		data[i] *= factor;
 }
 
+__global__ void k_scaleFloatToDouble(
+	const float * __restrict__ src,
+	double * __restrict__ dst,
+	double factor,
+	size_t n)
+{
+	const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (i < n)
+		dst[i] = factor * static_cast<double>(src[i]);
+}
+
 // Fused scale (s*s) + periodic wrap crop of (crop_dim x crop_dim) CC patch around (ox, oy)
-// right after CUFFT_Z2D, cutting Stage 1b PCIe D2H and host RAM by 15-30x!
-__global__ void k_stage1bScaleAndCropCCFP64(
-	const double * __restrict__ d_cc_full, // [n_p * s2 * s2]
-	const int * __restrict__ d_origins_xy, // [n_p * 2] = (ox, oy)
-	double * __restrict__ d_cc_crop,       // [n_p * crop_dim * crop_dim]
+// right after CUFFT_Z2D / CUFFT_C2R, cutting Stage 1b PCIe D2H and host RAM by 15-30x!
+template <typename CcRealT>
+__global__ void k_stage1bScaleAndCropCC(
+	const CcRealT * __restrict__ d_cc_full, // [n_p * s2 * s2]
+	const int * __restrict__ d_origins_xy,  // [n_p * 2] = (ox, oy)
+	double * __restrict__ d_cc_crop,        // [n_p * crop_dim * crop_dim]
 	int n_p,
 	int s2,
 	int crop_dim,
@@ -168,8 +184,9 @@ __global__ void k_stage1bScaleAndCropCCFP64(
 	int sy = (oy + ly) % s2;
 	if (sy < 0) sy += s2;
 
-	const double v = d_cc_full[(static_cast<size_t>(b) * static_cast<size_t>(s2) + static_cast<size_t>(sy))
-	                           * static_cast<size_t>(s2) + static_cast<size_t>(sx)];
+	const double v = static_cast<double>(
+		d_cc_full[(static_cast<size_t>(b) * static_cast<size_t>(s2) + static_cast<size_t>(sy))
+		          * static_cast<size_t>(s2) + static_cast<size_t>(sx)]);
 	d_cc_crop[static_cast<size_t>(b) * static_cast<size_t>(n_crop) + static_cast<size_t>(idx)] = s_sq * v;
 }
 
@@ -179,8 +196,9 @@ __global__ void k_stage1bScaleAndCropCCFP64(
 
 // Stage 1a: /sqMg^2 + negative-Nyquist cropCorner2D + zero DC + accumulate raw_var[p] & raw_pow[p][r].
 // Static shared memory: 256*8 + 512*8 = 6 KiB (<= 48 KiB sm_75 cap).
-__global__ void k_stage1aCropNormAndStatsFP64(
-	const cufftDoubleComplex * __restrict__ d_fft_sq,
+template <typename FftCpxT>
+__global__ void k_stage1aCropNormAndStats(
+	const FftCpxT * __restrict__ d_fft_sq,
 	cufftDoubleComplex * __restrict__ d_out_dst,
 	double * __restrict__ d_raw_var,
 	double * __restrict__ d_raw_pow,
@@ -204,7 +222,7 @@ __global__ void k_stage1aCropNormAndStatsFP64(
 	const int half_sq = sqMg / 2;
 	const double sq_scale = static_cast<double>(sqMg) * static_cast<double>(sqMg);
 
-	const cufftDoubleComplex *src_base = d_fft_sq + static_cast<size_t>(b) * static_cast<size_t>(sqMg) * static_cast<size_t>(sh_sq);
+	const FftCpxT *src_base = d_fft_sq + static_cast<size_t>(b) * static_cast<size_t>(sqMg) * static_cast<size_t>(sh_sq);
 	cufftDoubleComplex *dst_base = use_vram_cache
 		? (d_out_dst + (static_cast<size_t>(p) * static_cast<size_t>(fc) + static_cast<size_t>(f)) * static_cast<size_t>(n2d))
 		: (d_out_dst + static_cast<size_t>(b) * static_cast<size_t>(n2d));
@@ -238,9 +256,9 @@ __global__ void k_stage1aCropNormAndStatsFP64(
 		if (!(yi == 0 && xi == 0) && y1 < half_sq && y1 >= -half_sq && xi < sh_sq)
 		{
 			const int y_in = (y1 < 0) ? (y1 + sqMg) : y1;
-			const cufftDoubleComplex raw = src_base[static_cast<size_t>(y_in) * static_cast<size_t>(sh_sq) + static_cast<size_t>(xi)];
-			val.x = raw.x / sq_scale;
-			val.y = raw.y / sq_scale;
+			const FftCpxT raw = src_base[static_cast<size_t>(y_in) * static_cast<size_t>(sh_sq) + static_cast<size_t>(xi)];
+			val.x = static_cast<double>(raw.x) / sq_scale;
+			val.y = static_cast<double>(raw.y) / sq_scale;
 		}
 
 		dst_base[idx2d] = val;
@@ -440,14 +458,15 @@ __global__ void k_project3DSliceMotionFP64(
 }
 
 // Stage 1b: Build zero-padded (s2, sh2) CC Fourier input for batch [p0..p0+n_p) at frame f.
-// Explicitly zeros all padded pixels outside (s, sh) before every Z2D!
-__global__ void k_stage1bBuildCCInputFP64(
+// Explicitly zeros all padded pixels outside (s, sh) before every Z2D / C2R!
+template <typename CcCpxT>
+__global__ void k_stage1bBuildCCInput(
 	const cufftDoubleComplex * __restrict__ d_fraw_src,
 	const cufftDoubleComplex * __restrict__ d_pred,
 	const double * __restrict__ d_dmg_frame,
 	const double * __restrict__ d_alpha,
 	const double * __restrict__ d_inv_norm,
-	cufftDoubleComplex * __restrict__ d_cc_in,
+	CcCpxT * __restrict__ d_cc_in,
 	int n_p,
 	int p0,
 	int f,
@@ -469,9 +488,8 @@ __global__ void k_stage1bBuildCCInputFP64(
 	const int yi2 = idx2 / sh2;
 	const int xi2 = idx2 - yi2 * sh2;
 
-	cufftDoubleComplex out;
-	out.x = 0.0;
-	out.y = 0.0;
+	double out_x = 0.0;
+	double out_y = 0.0;
 
 	const int neg_start = s2 - (s - sh);
 	if (xi2 < sh && (yi2 < sh || yi2 >= neg_start))
@@ -514,11 +532,14 @@ __global__ void k_stage1bBuildCCInputFP64(
 		const double mi = obs.y * dmg;
 
 		// (mr + i*mi) * conj(pr.x + i*pr.y)
-		out.x = mr * pr.x + mi * pr.y;
-		out.y = mi * pr.x - mr * pr.y;
+		out_x = mr * pr.x + mi * pr.y;
+		out_y = mi * pr.x - mr * pr.y;
 	}
 
-	d_cc_in[static_cast<size_t>(b) * static_cast<size_t>(n_c2) + static_cast<size_t>(idx2)] = out;
+	CcCpxT res;
+	res.x = static_cast<decltype(res.x)>(out_x);
+	res.y = static_cast<decltype(res.y)>(out_y);
+	d_cc_in[static_cast<size_t>(b) * static_cast<size_t>(n_c2) + static_cast<size_t>(idx2)] = res;
 }
 
 // Stage 1d: Unwhitened Opposite 3D slice + shifted whitened obs -> shared-memory reduced FCC.
@@ -667,8 +688,9 @@ __global__ void k_stage1dAccumFccFP64(
 
 // Fused /sqMg^2 + negative-Nyquist cropCorner2D + zero DC + negative-Nyquist (-s_out/2)
 // Fourier shift + freqWeights accumulation directly into d_sumStack[p0 + b].
-__global__ void k_pass2CropShiftAccumFP64(
-	const cufftDoubleComplex * __restrict__ d_fft_sq,
+template <typename FftCpxT>
+__global__ void k_pass2CropShiftAccum(
+	const FftCpxT * __restrict__ d_fft_sq,
 	const double * __restrict__ d_shifts,      // [n_p * 2] = (dxR, dyR)
 	const double * __restrict__ d_fw_frame,    // [s_out * sh_out]
 	cufftDoubleComplex * __restrict__ d_sumStack,
@@ -700,11 +722,11 @@ __global__ void k_pass2CropShiftAccumFP64(
 
 	const int y_in = (y1 < 0) ? (y1 + sqMg) : y1;
 	const double sq_scale = static_cast<double>(sqMg) * static_cast<double>(sqMg);
-	const cufftDoubleComplex raw = d_fft_sq[static_cast<size_t>(b) * static_cast<size_t>(sqMg) * static_cast<size_t>(sh_sq)
-	                                        + static_cast<size_t>(y_in) * static_cast<size_t>(sh_sq)
-	                                        + static_cast<size_t>(xi)];
-	const double vr = raw.x / sq_scale;
-	const double vi = raw.y / sq_scale;
+	const FftCpxT raw = d_fft_sq[static_cast<size_t>(b) * static_cast<size_t>(sqMg) * static_cast<size_t>(sh_sq)
+	                             + static_cast<size_t>(y_in) * static_cast<size_t>(sh_sq)
+	                             + static_cast<size_t>(xi)];
+	const double vr = static_cast<double>(raw.x) / sq_scale;
+	const double vi = static_cast<double>(raw.y) / sq_scale;
 
 	// Exact match to Translation::shiftInFourierSpace2D(obs, -dxR, -dyR):
 	// xshift = +dxR / s_out, yshift = +dyR / s_out, yy = y1 (negative Nyquist)
@@ -931,6 +953,281 @@ static bool makeBatchedPlan2D(
 	return true;
 }
 
+// Tail-batch sub-plan bundle sharing a single d_work area so partial batches
+// (n_p < batch_p) never execute wasted FFTs on padding slots.
+struct SubBatchedCufftPlan
+{
+	cufftHandle plan_full = 0; bool has_full = false; int batch_full = 0;
+	cufftHandle plan_half = 0; bool has_half = false; int batch_half = 0;
+	cufftHandle plan_8 = 0;    bool has_8 = false;
+	cufftHandle plan_4 = 0;    bool has_4 = false;
+	cufftHandle plan_1 = 0;    bool has_1 = false;
+
+	void destroy()
+	{
+		if (has_full) { cufftDestroy(plan_full); has_full = false; }
+		if (has_half) { cufftDestroy(plan_half); has_half = false; }
+		if (has_8)    { cufftDestroy(plan_8);    has_8 = false; }
+		if (has_4)    { cufftDestroy(plan_4);    has_4 = false; }
+		if (has_1)    { cufftDestroy(plan_1);    has_1 = false; }
+	}
+
+	bool create(int dim_y, int dim_x, int in_x, int out_x, cufftType type, int bp, bool create_subs, size_t &ws_max_io)
+	{
+		destroy();
+		batch_full = bp;
+		size_t ws = 0;
+		if (!makeBatchedPlan2D(plan_full, dim_y, dim_x, in_x, out_x, type, bp, ws))
+			return false;
+		has_full = true;
+		if (ws > ws_max_io) ws_max_io = ws;
+		if (!create_subs) return true;
+
+		if (bp >= 4 && (bp / 2) != 8 && (bp / 2) != 4 && (bp / 2) != 1)
+		{
+			if (!makeBatchedPlan2D(plan_half, dim_y, dim_x, in_x, out_x, type, bp / 2, ws))
+				return false;
+			has_half = true;
+			batch_half = bp / 2;
+			if (ws > ws_max_io) ws_max_io = ws;
+		}
+		if (bp > 8)
+		{
+			if (!makeBatchedPlan2D(plan_8, dim_y, dim_x, in_x, out_x, type, 8, ws))
+				return false;
+			has_8 = true;
+			if (ws > ws_max_io) ws_max_io = ws;
+		}
+		if (bp > 4)
+		{
+			if (!makeBatchedPlan2D(plan_4, dim_y, dim_x, in_x, out_x, type, 4, ws))
+				return false;
+			has_4 = true;
+			if (ws > ws_max_io) ws_max_io = ws;
+		}
+		if (bp > 1)
+		{
+			if (!makeBatchedPlan2D(plan_1, dim_y, dim_x, in_x, out_x, type, 1, ws))
+				return false;
+			has_1 = true;
+			if (ws > ws_max_io) ws_max_io = ws;
+		}
+		return true;
+	}
+
+	bool bind(void *d_work, cudaStream_t stream) const
+	{
+		auto bindOne = [&](cufftHandle p, bool has) -> bool {
+			if (!has) return true;
+			return cufftSetWorkArea(p, d_work) == CUFFT_SUCCESS &&
+			       cufftSetStream(p, stream) == CUFFT_SUCCESS;
+		};
+		return bindOne(plan_full, has_full) &&
+		       bindOne(plan_half, has_half) &&
+		       bindOne(plan_8, has_8) &&
+		       bindOne(plan_4, has_4) &&
+		       bindOne(plan_1, has_1);
+	}
+
+	bool execD2Z(cufftDoubleReal *d_in, cufftDoubleComplex *d_out, size_t in_stride, size_t out_stride, int n_p, bool use_sub) const
+	{
+		if (!use_sub || n_p >= batch_full)
+			return cufftExecD2Z(plan_full, d_in, d_out) == CUFFT_SUCCESS;
+		int off = 0;
+		while (off < n_p)
+		{
+			const int rem = n_p - off;
+			if (has_half && rem >= batch_half)
+			{
+				if (cufftExecD2Z(plan_half, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += batch_half;
+			}
+			else if (has_8 && rem >= 8)
+			{
+				if (cufftExecD2Z(plan_8, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 8;
+			}
+			else if (has_4 && rem >= 4)
+			{
+				if (cufftExecD2Z(plan_4, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 4;
+			}
+			else if (has_1)
+			{
+				if (cufftExecD2Z(plan_1, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 1;
+			}
+			else
+			{
+				return cufftExecD2Z(plan_full, d_in, d_out) == CUFFT_SUCCESS;
+			}
+		}
+		return true;
+	}
+
+	bool execZ2D(cufftDoubleComplex *d_in, cufftDoubleReal *d_out, size_t in_stride, size_t out_stride, int n_p, bool use_sub) const
+	{
+		if (!use_sub || n_p >= batch_full)
+			return cufftExecZ2D(plan_full, d_in, d_out) == CUFFT_SUCCESS;
+		int off = 0;
+		while (off < n_p)
+		{
+			const int rem = n_p - off;
+			if (has_half && rem >= batch_half)
+			{
+				if (cufftExecZ2D(plan_half, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += batch_half;
+			}
+			else if (has_8 && rem >= 8)
+			{
+				if (cufftExecZ2D(plan_8, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 8;
+			}
+			else if (has_4 && rem >= 4)
+			{
+				if (cufftExecZ2D(plan_4, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 4;
+			}
+			else if (has_1)
+			{
+				if (cufftExecZ2D(plan_1, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 1;
+			}
+			else
+			{
+				return cufftExecZ2D(plan_full, d_in, d_out) == CUFFT_SUCCESS;
+			}
+		}
+		return true;
+	}
+
+	bool execR2C(cufftReal *d_in, cufftComplex *d_out, size_t in_stride, size_t out_stride, int n_p, bool use_sub) const
+	{
+		if (!use_sub || n_p >= batch_full)
+			return cufftExecR2C(plan_full, d_in, d_out) == CUFFT_SUCCESS;
+		int off = 0;
+		while (off < n_p)
+		{
+			const int rem = n_p - off;
+			if (has_half && rem >= batch_half)
+			{
+				if (cufftExecR2C(plan_half, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += batch_half;
+			}
+			else if (has_8 && rem >= 8)
+			{
+				if (cufftExecR2C(plan_8, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 8;
+			}
+			else if (has_4 && rem >= 4)
+			{
+				if (cufftExecR2C(plan_4, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 4;
+			}
+			else if (has_1)
+			{
+				if (cufftExecR2C(plan_1, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 1;
+			}
+			else
+			{
+				return cufftExecR2C(plan_full, d_in, d_out) == CUFFT_SUCCESS;
+			}
+		}
+		return true;
+	}
+
+	bool execC2R(cufftComplex *d_in, cufftReal *d_out, size_t in_stride, size_t out_stride, int n_p, bool use_sub) const
+	{
+		if (!use_sub || n_p >= batch_full)
+			return cufftExecC2R(plan_full, d_in, d_out) == CUFFT_SUCCESS;
+		int off = 0;
+		while (off < n_p)
+		{
+			const int rem = n_p - off;
+			if (has_half && rem >= batch_half)
+			{
+				if (cufftExecC2R(plan_half, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += batch_half;
+			}
+			else if (has_8 && rem >= 8)
+			{
+				if (cufftExecC2R(plan_8, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 8;
+			}
+			else if (has_4 && rem >= 4)
+			{
+				if (cufftExecC2R(plan_4, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 4;
+			}
+			else if (has_1)
+			{
+				if (cufftExecC2R(plan_1, d_in + static_cast<size_t>(off) * in_stride,
+				                 d_out + static_cast<size_t>(off) * out_stride) != CUFFT_SUCCESS) return false;
+				off += 1;
+			}
+			else
+			{
+				return cufftExecC2R(plan_full, d_in, d_out) == CUFFT_SUCCESS;
+			}
+		}
+		return true;
+	}
+};
+
+// Compute Pearson correlation and relative RMS between two FP64 vectors (for =2 self-checks)
+static void computeParityStats(const double *ref, const double *test, size_t n, double &out_r, double &out_rms_rel, double &out_max_rel)
+{
+	double mean_r = 0.0, mean_t = 0.0;
+	for (size_t i = 0; i < n; i++)
+	{
+		const double vr = ref[i], vt = test[i];
+		if (!std::isfinite(vr) || !std::isfinite(vt))
+		{
+			out_r = std::numeric_limits<double>::quiet_NaN();
+			out_rms_rel = std::numeric_limits<double>::quiet_NaN();
+			out_max_rel = std::numeric_limits<double>::quiet_NaN();
+			return;
+		}
+		mean_r += vr;
+		mean_t += vt;
+	}
+	if (n > 0) { mean_r /= static_cast<double>(n); mean_t /= static_cast<double>(n); }
+
+	double num = 0.0, dr2 = 0.0, dt2 = 0.0, diff2 = 0.0, ref2 = 0.0, max_ad = 0.0, max_ref = 0.0;
+	for (size_t i = 0; i < n; i++)
+	{
+		const double vr = ref[i], vt = test[i];
+		const double cr = vr - mean_r, ct = vt - mean_t;
+		num += cr * ct;
+		dr2 += cr * cr;
+		dt2 += ct * ct;
+		const double ad = std::fabs(vt - vr);
+		diff2 += ad * ad;
+		ref2 += vr * vr;
+		if (ad > max_ad) max_ad = ad;
+		if (std::fabs(vr) > max_ref) max_ref = std::fabs(vr);
+	}
+	out_r = (dr2 > 0.0 && dt2 > 0.0) ? (num / std::sqrt(dr2 * dt2)) : ((diff2 == 0.0) ? 1.0 : 0.0);
+	out_rms_rel = std::sqrt(diff2 / std::max(1e-30, ref2));
+	out_max_rel = max_ad / std::max(1e-30, max_ref);
+}
+
 } // anonymous namespace
 
 // =========================================================================
@@ -949,10 +1246,14 @@ struct CudaMotionPass1Context
 	int vol_xdim = 0, vol_ydim = 0, vol_zdim = 0;
 	int vol_start_y = 0, vol_start_z = 0, r_max_ref_2 = 0;
 	int num_optics = 0;
+	int async_mode = 1;
+	int fp32_mode = 0;
 
 	cudaStream_t stream = NULL;
-	cufftHandle plan_d2z = 0;
-	cufftHandle plan_z2d = 0;
+	SubBatchedCufftPlan plan_d2z;
+	SubBatchedCufftPlan plan_z2d;
+	SubBatchedCufftPlan plan_r2c;
+	SubBatchedCufftPlan plan_c2r;
 	void *d_work = NULL;
 
 	// Resident 3D half-map projectors
@@ -973,8 +1274,10 @@ struct CudaMotionPass1Context
 	double *d_dmg = NULL;
 	int last_dmg_og = -999999;
 
-	// Bounded batch scratch
-	float *h_patch_pin = NULL;
+	// Bounded batch scratch (2-slot pinned ring for async H2D/D2H overlap)
+	float *h_patch_pin[2] = { NULL, NULL };
+	cudaEvent_t ev_patch_done[2] = { NULL, NULL };
+	int cur_patch_slot = 0;
 	float *d_patch_f32 = NULL;
 	double *d_real_sq = NULL;
 	cufftDoubleComplex *d_fft_sq = NULL;
@@ -983,11 +1286,12 @@ struct CudaMotionPass1Context
 	cufftDoubleComplex *d_pred = NULL;
 	cufftDoubleComplex *d_cc_in = NULL;
 	double *d_cc_out = NULL;
-	double *h_cc_pin = NULL;
+	double *h_cc_pin[2] = { NULL, NULL };
+	cudaEvent_t ev_cc_done[2] = { NULL, NULL };
 	CudaMotionParticleParams *d_params = NULL;
 	CudaMotionParticleParams *h_params_pin = NULL;
 	int *d_origins_xy = NULL;
-	int *h_origins_pin = NULL;
+	int *h_origins_pin[2] = { NULL, NULL };
 
 	// Optional resident VRAM movie cache (1 full slot or 2 ping-pong slots for CPU/GPU overlap)
 	cufftDoubleComplex *d_movie_cache = NULL;
@@ -1027,8 +1331,10 @@ void cudaMotionPass1Destroy(CudaMotionPass1Context *ctx)
 	if (ctx->stream != NULL)
 		cudaStreamSynchronize(ctx->stream);
 
-	if (ctx->plan_d2z != 0) cufftDestroy(ctx->plan_d2z);
-	if (ctx->plan_z2d != 0) cufftDestroy(ctx->plan_z2d);
+	ctx->plan_d2z.destroy();
+	ctx->plan_z2d.destroy();
+	ctx->plan_r2c.destroy();
+	ctx->plan_c2r.destroy();
 	if (ctx->d_work != NULL) cudaFree(ctx->d_work);
 
 	if (ctx->d_proj0 != NULL) cudaFree(ctx->d_proj0);
@@ -1045,7 +1351,14 @@ void cudaMotionPass1Destroy(CudaMotionPass1Context *ctx)
 
 	if (ctx->d_dmg != NULL) cudaFree(ctx->d_dmg);
 
-	if (ctx->h_patch_pin != NULL)  cudaFreeHost(ctx->h_patch_pin);
+	for (int sl = 0; sl < 2; sl++)
+	{
+		if (ctx->ev_patch_done[sl] != NULL) cudaEventDestroy(ctx->ev_patch_done[sl]);
+		if (ctx->h_patch_pin[sl] != NULL)   cudaFreeHost(ctx->h_patch_pin[sl]);
+		if (ctx->ev_cc_done[sl] != NULL)    cudaEventDestroy(ctx->ev_cc_done[sl]);
+		if (ctx->h_cc_pin[sl] != NULL)      cudaFreeHost(ctx->h_cc_pin[sl]);
+		if (ctx->h_origins_pin[sl] != NULL) cudaFreeHost(ctx->h_origins_pin[sl]);
+	}
 	if (ctx->d_patch_f32 != NULL)  cudaFree(ctx->d_patch_f32);
 	if (ctx->d_real_sq != NULL)    cudaFree(ctx->d_real_sq);
 	if (ctx->d_fft_sq != NULL)     cudaFree(ctx->d_fft_sq);
@@ -1054,11 +1367,9 @@ void cudaMotionPass1Destroy(CudaMotionPass1Context *ctx)
 	if (ctx->d_pred != NULL)       cudaFree(ctx->d_pred);
 	if (ctx->d_cc_in != NULL)      cudaFree(ctx->d_cc_in);
 	if (ctx->d_cc_out != NULL)     cudaFree(ctx->d_cc_out);
-	if (ctx->h_cc_pin != NULL)     cudaFreeHost(ctx->h_cc_pin);
 	if (ctx->d_params != NULL)      cudaFree(ctx->d_params);
 	if (ctx->h_params_pin != NULL)  cudaFreeHost(ctx->h_params_pin);
 	if (ctx->d_origins_xy != NULL)  cudaFree(ctx->d_origins_xy);
-	if (ctx->h_origins_pin != NULL) cudaFreeHost(ctx->h_origins_pin);
 
 	if (ctx->d_movie_cache != NULL) cudaFree(ctx->d_movie_cache);
 
@@ -1212,20 +1523,49 @@ CudaMotionPass1Context *cudaMotionPass1Create(
 	if (cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking) != cudaSuccess)
 		return failClean("cudaStreamCreateWithFlags failed");
 
-	// Create cuFFT plans with AutoAllocation(0) & query exact workspace sizes
-	size_t ws_d2z = 0, ws_z2d = 0;
-	if (!makeBatchedPlan2D(ctx->plan_d2z, sqMg, sqMg, sqMg, sh_sq, CUFFT_D2Z, chosen_bp, ws_d2z))
-		return failClean("cufftMakePlanMany64(D2Z) failed");
-	if (!makeBatchedPlan2D(ctx->plan_z2d, s2, s2, sh2, s2, CUFFT_Z2D, chosen_bp, ws_z2d))
-		return failClean("cufftMakePlanMany64(Z2D) failed");
+	ctx->async_mode = getPolishGpuAsyncMode();
+	ctx->fp32_mode = getPolishGpuFp32Mode();
+	const bool create_subs = (ctx->async_mode >= 1);
 
-	const size_t ws_max = std::max<size_t>(std::max(ws_d2z, ws_z2d), 4096ULL);
-	if (cudaMalloc(&ctx->d_work, ws_max) != cudaSuccess)
-		return failClean("cudaMalloc(d_work) failed");
-	if (cufftSetWorkArea(ctx->plan_d2z, ctx->d_work) != CUFFT_SUCCESS ||
-	    cufftSetWorkArea(ctx->plan_z2d, ctx->d_work) != CUFFT_SUCCESS ||
-	    cufftSetStream(ctx->plan_d2z, ctx->stream) != CUFFT_SUCCESS ||
-	    cufftSetStream(ctx->plan_z2d, ctx->stream) != CUFFT_SUCCESS)
+	// Create cuFFT plans with AutoAllocation(0) & step chosen_bp down if actual Bluestein ws_max
+	// + batch scratch exceeds available VRAM (prevents unnecessary CPU fallback on 8 GB GPUs).
+	size_t ws_max = 4096ULL;
+	bool plans_fit = false;
+	for (int bp_try = chosen_bp; bp_try >= 1; bp_try = (bp_try > 1) ? (bp_try / 2) : 0)
+	{
+		ws_max = 4096ULL;
+		ctx->plan_d2z.destroy();
+		ctx->plan_z2d.destroy();
+		ctx->plan_r2c.destroy();
+		ctx->plan_c2r.destroy();
+		bool ok_p = ctx->plan_d2z.create(sqMg, sqMg, sqMg, sh_sq, CUFFT_D2Z, bp_try, create_subs, ws_max) &&
+		            ctx->plan_z2d.create(s2, s2, sh2, s2, CUFFT_Z2D, bp_try, create_subs, ws_max);
+		if (ok_p && ctx->fp32_mode >= 1)
+		{
+			ok_p = ctx->plan_r2c.create(sqMg, sqMg, sqMg, sh_sq, CUFFT_R2C, bp_try, create_subs, ws_max) &&
+			       ctx->plan_c2r.create(s2, s2, sh2, s2, CUFFT_C2R, bp_try, create_subs, ws_max);
+		}
+		if (!ok_p)
+			continue;
+		const size_t total_batch_need = static_cast<size_t>(bp_try) * per_p_scratch + ws_max;
+		if (total_batch_need <= avail_for_scratch || bp_try == 1)
+		{
+			if (cudaMalloc(&ctx->d_work, ws_max) == cudaSuccess)
+			{
+				chosen_bp = bp_try;
+				ctx->batch_p = chosen_bp;
+				plans_fit = true;
+				break;
+			}
+			cudaGetLastError();
+		}
+	}
+	if (!plans_fit)
+		return failClean("cufftMakePlanMany64/cudaMalloc(d_work) failed after batch step-down");
+	if (!ctx->plan_d2z.bind(ctx->d_work, ctx->stream) ||
+	    !ctx->plan_z2d.bind(ctx->d_work, ctx->stream) ||
+	    (ctx->fp32_mode >= 1 && (!ctx->plan_r2c.bind(ctx->d_work, ctx->stream) ||
+	                             !ctx->plan_c2r.bind(ctx->d_work, ctx->stream))))
 		return failClean("cufftSetWorkArea/SetStream failed");
 
 	// Upload resident 3D half-map projectors (exact FP64)
@@ -1337,8 +1677,18 @@ CudaMotionPass1Context *cudaMotionPass1Create(
 	const size_t cc_in_elems = static_cast<size_t>(chosen_bp) * static_cast<size_t>(s2) * static_cast<size_t>(sh2);
 	const size_t cc_out_elems = static_cast<size_t>(chosen_bp) * static_cast<size_t>(s2) * static_cast<size_t>(s2);
 
+	const int num_ring = (ctx->async_mode >= 1) ? 2 : 1;
+	for (int sl = 0; sl < num_ring; sl++)
+	{
+		if (cudaMallocHost(&ctx->h_patch_pin[sl], patch_elems * sizeof(float)) != cudaSuccess ||
+		    cudaEventCreateWithFlags(&ctx->ev_patch_done[sl], cudaEventDisableTiming) != cudaSuccess ||
+		    cudaMallocHost(&ctx->h_cc_pin[sl], cc_out_elems * sizeof(double)) != cudaSuccess ||
+		    cudaEventCreateWithFlags(&ctx->ev_cc_done[sl], cudaEventDisableTiming) != cudaSuccess ||
+		    cudaMallocHost(&ctx->h_origins_pin[sl], static_cast<size_t>(chosen_bp) * 2 * sizeof(int)) != cudaSuccess)
+			return failClean("failed to allocate Pass 1 pinned ring buffers/events");
+	}
+
 	if (cudaMalloc(&ctx->d_dmg, dmg_bytes) != cudaSuccess ||
-	    cudaMallocHost(&ctx->h_patch_pin, patch_elems * sizeof(float)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_patch_f32, patch_elems * sizeof(float)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_real_sq, patch_elems * sizeof(double)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_fft_sq, fft_sq_elems * sizeof(cufftDoubleComplex)) != cudaSuccess ||
@@ -1347,16 +1697,15 @@ CudaMotionPass1Context *cudaMotionPass1Create(
 	    cudaMalloc(&ctx->d_pred, fraw_elems * sizeof(cufftDoubleComplex)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_cc_in, cc_in_elems * sizeof(cufftDoubleComplex)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_cc_out, cc_out_elems * sizeof(double)) != cudaSuccess ||
-	    cudaMallocHost(&ctx->h_cc_pin, cc_out_elems * sizeof(double)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_params, chosen_bp * sizeof(CudaMotionParticleParams)) != cudaSuccess ||
 	    cudaMallocHost(&ctx->h_params_pin, chosen_bp * sizeof(CudaMotionParticleParams)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_origins_xy, static_cast<size_t>(chosen_bp) * 2 * sizeof(int)) != cudaSuccess ||
-	    cudaMallocHost(&ctx->h_origins_pin, static_cast<size_t>(chosen_bp) * 2 * sizeof(int)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_inv_norm_slot[0], sh * sizeof(double)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_inv_norm_slot[1], sh * sizeof(double)) != cudaSuccess)
 		return failClean("failed to allocate Pass 1 scratch buffers");
 
 	// Zero scratch once so unused batch tail slots never hold uninitialized/NaN bits
+	cudaMemset(ctx->d_patch_f32, 0, patch_elems * sizeof(float));
 	cudaMemset(ctx->d_real_sq, 0, patch_elems * sizeof(double));
 	cudaMemset(ctx->d_cc_in, 0, cc_in_elems * sizeof(cufftDoubleComplex));
 
@@ -1367,7 +1716,9 @@ CudaMotionPass1Context *cudaMotionPass1Create(
 		const size_t reserve = cfg.min_free_bytes + (1024ULL << 20);
 		if (free_after > reserve + (512ULL << 20))
 		{
-			const size_t cache_bytes = std::min<size_t>(free_after - reserve, 8ULL << 30);
+			// Scale resident movie cache cap to total GPU VRAM (up to 64 GiB on 80-192 GB HBM GPUs)
+			const size_t vram_cap = std::max<size_t>(8ULL << 30, std::min<size_t>(64ULL << 30, total_b / 2ULL));
+			const size_t cache_bytes = std::min<size_t>(free_after - reserve, vram_cap);
 			if (cudaMalloc(&ctx->d_movie_cache, cache_bytes) == cudaSuccess)
 			{
 				ctx->d_movie_cache_bytes = cache_bytes;
@@ -1462,7 +1813,16 @@ bool cudaMotionPass1BeginMicrograph(
 
 float *cudaMotionPass1AcquirePatchBuf(CudaMotionPass1Context *ctx)
 {
-	return (ctx != NULL) ? ctx->h_patch_pin : NULL;
+	if (ctx == NULL) return NULL;
+	const int pslot = (ctx->async_mode >= 1) ? ctx->cur_patch_slot : 0;
+	if (ctx->async_mode >= 1 && ctx->ev_patch_done[pslot] != NULL)
+	{
+		ScopedCudaDeviceGuard dev_guard(true, ctx->gpu_dev_id);
+		if (!dev_guard.ok()) return NULL;
+		if (cudaEventSynchronize(ctx->ev_patch_done[pslot]) != cudaSuccess)
+			return NULL;
+	}
+	return ctx->h_patch_pin[pslot];
 }
 
 bool cudaMotionPass1Stage1aBatch(
@@ -1481,26 +1841,108 @@ bool cudaMotionPass1Stage1aBatch(
 	if (!dev_guard.ok()) return false;
 
 	const size_t sq_pix = static_cast<size_t>(ctx->sqMg) * static_cast<size_t>(ctx->sqMg);
+	const size_t fft_sq_stride = static_cast<size_t>(ctx->sqMg) * static_cast<size_t>(ctx->sh_sq);
 	const size_t n_pix = static_cast<size_t>(n_p) * sq_pix;
+	const int pslot = (ctx->async_mode >= 1) ? ctx->cur_patch_slot : 0;
+	const bool use_sub = (ctx->async_mode >= 1);
 
-	if (cudaMemcpyAsync(ctx->d_patch_f32, ctx->h_patch_pin, n_pix * sizeof(float),
+	if (cudaMemcpyAsync(ctx->d_patch_f32, ctx->h_patch_pin[pslot], n_pix * sizeof(float),
 	                    cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
 		return false;
 
+	if (ctx->async_mode >= 1 && ctx->ev_patch_done[pslot] != NULL)
+	{
+		if (cudaEventRecord(ctx->ev_patch_done[pslot], ctx->stream) != cudaSuccess)
+			return false;
+	}
+
 	const int blk = 256;
-	const int grd = static_cast<int>((n_pix + blk - 1) / blk);
-	k_floatToDouble<<<grd, blk, 0, ctx->stream>>>(ctx->d_patch_f32, ctx->d_real_sq, n_pix);
-
-	if (cufftExecD2Z(ctx->plan_d2z, ctx->d_real_sq, ctx->d_fft_sq) != CUFFT_SUCCESS)
-		return false;
-
 	cufftDoubleComplex *out_dst = use_vram
 		? (ctx->d_movie_cache + ctx->slot_vram_offset_elems[slot])
 		: ctx->d_fraw_batch;
-	k_stage1aCropNormAndStatsFP64<<<n_p, 256, 0, ctx->stream>>>(
-		ctx->d_fft_sq, out_dst, ctx->d_raw_var, ctx->d_raw_pow,
-		n_p, p0, f, ctx->fc, ctx->sqMg, ctx->sh_sq, ctx->s, ctx->sh,
-		use_vram ? 1 : 0);
+
+	if (ctx->fp32_mode >= 1)
+	{
+		cufftComplex *d_fft_f32 = reinterpret_cast<cufftComplex*>(ctx->d_fft_sq);
+		if (!ctx->plan_r2c.execR2C(ctx->d_patch_f32, d_fft_f32, sq_pix, fft_sq_stride, n_p, use_sub))
+			return false;
+		k_stage1aCropNormAndStats<cufftComplex><<<n_p, 256, 0, ctx->stream>>>(
+			d_fft_f32, out_dst, ctx->d_raw_var, ctx->d_raw_pow,
+			n_p, p0, f, ctx->fc, ctx->sqMg, ctx->sh_sq, ctx->s, ctx->sh,
+			use_vram ? 1 : 0);
+
+		if (ctx->fp32_mode == 2)
+		{
+			static std::atomic<int> fp32_s1a_checks(0);
+			if (fp32_s1a_checks.fetch_add(1, std::memory_order_relaxed) < 2)
+			{
+				const size_t cmp_elems = static_cast<size_t>(n_p) * fft_sq_stride;
+				std::vector<cufftComplex> h_f32(cmp_elems);
+				std::vector<cufftDoubleComplex> h_f64(cmp_elems);
+				const int grd = static_cast<int>((n_pix + blk - 1) / blk);
+				if (cudaMemcpyAsync(h_f32.data(), d_fft_f32, cmp_elems * sizeof(cufftComplex), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+				    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+					return false;
+				k_floatToDouble<<<grd, blk, 0, ctx->stream>>>(ctx->d_patch_f32, ctx->d_real_sq, n_pix);
+				if (!ctx->plan_d2z.execD2Z(ctx->d_real_sq, ctx->d_fft_sq, sq_pix, fft_sq_stride, n_p, false) ||
+				    cudaMemcpyAsync(h_f64.data(), ctx->d_fft_sq, cmp_elems * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+				    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+					return false;
+				std::vector<double> vf32(cmp_elems * 2), vf64(cmp_elems * 2);
+				for (size_t i = 0; i < cmp_elems; i++)
+				{
+					vf32[2 * i] = h_f32[i].x; vf32[2 * i + 1] = h_f32[i].y;
+					vf64[2 * i] = h_f64[i].x; vf64[2 * i + 1] = h_f64[i].y;
+				}
+				double r = 0.0, rms_rel = 0.0, max_rel = 0.0;
+				computeParityStats(vf64.data(), vf32.data(), cmp_elems * 2, r, rms_rel, max_rel);
+				if (!std::isfinite(r) || !std::isfinite(rms_rel) || r < 0.9999 || rms_rel > 1e-2)
+					REPORT_ERROR("RELION_POLISH_GPU_FP32=2 self-check FAILED in Pass1 Stage1a: pearson_r="
+						+ std::to_string(r) + " rms_rel=" + std::to_string(rms_rel));
+				std::cout << " [RELION_POLISH_GPU_FP32=2] PASS Pass1 Stage1a (n_p=" << n_p
+				          << ", pearson_r=" << r << ", rms_rel=" << rms_rel << ")" << std::endl;
+			}
+		}
+	}
+	else
+	{
+		const int grd = static_cast<int>((n_pix + blk - 1) / blk);
+		k_floatToDouble<<<grd, blk, 0, ctx->stream>>>(ctx->d_patch_f32, ctx->d_real_sq, n_pix);
+
+		if (!ctx->plan_d2z.execD2Z(ctx->d_real_sq, ctx->d_fft_sq, sq_pix, fft_sq_stride, n_p, use_sub))
+			return false;
+
+		if (ctx->async_mode == 2)
+		{
+			static std::atomic<int> async_s1a_checks(0);
+			if ((n_p < ctx->batch_p && async_s1a_checks.fetch_add(1, std::memory_order_relaxed) < 2) ||
+			    (f == 0 && p0 == 0 && async_s1a_checks.fetch_add(1, std::memory_order_relaxed) < 2))
+			{
+				const size_t cmp_elems = static_cast<size_t>(n_p) * fft_sq_stride;
+				std::vector<cufftDoubleComplex> h_sub(cmp_elems), h_full(cmp_elems);
+				if (cudaMemcpyAsync(h_sub.data(), ctx->d_fft_sq, cmp_elems * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+				    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+					return false;
+				if (!ctx->plan_d2z.execD2Z(ctx->d_real_sq, ctx->d_fft_sq, sq_pix, fft_sq_stride, n_p, false) ||
+				    cudaMemcpyAsync(h_full.data(), ctx->d_fft_sq, cmp_elems * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+				    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+					return false;
+				double r = 0.0, rms_rel = 0.0, max_rel = 0.0;
+				computeParityStats(reinterpret_cast<const double*>(h_full.data()),
+				                   reinterpret_cast<const double*>(h_sub.data()),
+				                   cmp_elems * 2, r, rms_rel, max_rel);
+				if (!std::isfinite(max_rel) || max_rel > 1e-13)
+					REPORT_ERROR("RELION_POLISH_GPU_ASYNC=2 self-check FAILED in Pass1 Stage1a: max_rel=" + std::to_string(max_rel));
+				std::cout << " [RELION_POLISH_GPU_ASYNC=2] PASS Pass1 Stage1a (n_p=" << n_p
+				          << "/" << ctx->batch_p << ", max_rel=" << max_rel << ")" << std::endl;
+			}
+		}
+
+		k_stage1aCropNormAndStats<cufftDoubleComplex><<<n_p, 256, 0, ctx->stream>>>(
+			ctx->d_fft_sq, out_dst, ctx->d_raw_var, ctx->d_raw_pow,
+			n_p, p0, f, ctx->fc, ctx->sqMg, ctx->sh_sq, ctx->s, ctx->sh,
+			use_vram ? 1 : 0);
+	}
 
 	if (!use_vram)
 	{
@@ -1532,11 +1974,16 @@ bool cudaMotionPass1Stage1aBatch(
 			}
 		}
 	}
-	else
+	else if (ctx->async_mode == 0)
 	{
-		// Sync stream so caller can safely refill h_patch_pin for the next batch
+		// Legacy sync so caller can safely refill h_patch_pin[0] for the next batch
 		if (cudaStreamSynchronize(ctx->stream) != cudaSuccess)
 			return false;
+	}
+	else
+	{
+		// Flip 2-slot pinned ring; AcquirePatchBuf() waits only on ev_patch_done[next_slot]
+		ctx->cur_patch_slot ^= 1;
 	}
 
 	return (cudaGetLastError() == cudaSuccess);
@@ -1692,8 +2139,43 @@ bool cudaMotionPass1RunStage1b(
 			ctx->vol_xdim, ctx->vol_ydim, ctx->vol_zdim,
 			ctx->vol_start_y, ctx->vol_start_z, ctx->r_max_ref_2);
 
+		const bool use_sub = (ctx->async_mode >= 1);
+		const bool use_dbl_cc = (ctx->async_mode >= 1 && use_vram && fc > 1);
+		bool has_prev = false;
+		int prev_slot = 0;
+		int prev_f = 0;
+
+		auto drainFrameCC = [&](int cslot, int f_idx) -> bool
+		{
+			if (cudaEventSynchronize(ctx->ev_cc_done[cslot]) != cudaSuccess)
+				return false;
+			for (int b = 0; b < n_p; b++)
+			{
+				const int p = p0 + b;
+				RFLOAT *dst = h_cc_out_ptrs[static_cast<size_t>(p) * static_cast<size_t>(fc) + static_cast<size_t>(f_idx)];
+				const double *src = ctx->h_cc_pin[cslot] + static_cast<size_t>(b) * n_out;
+				if (sizeof(RFLOAT) == sizeof(double))
+				{
+					std::memcpy(dst, src, n_out * sizeof(double));
+				}
+				else
+				{
+					for (size_t k = 0; k < n_out; k++) dst[k] = static_cast<RFLOAT>(src[k]);
+				}
+			}
+			return true;
+		};
+
 		for (int f = 0; f < fc; f++)
 		{
+			const int cslot = use_dbl_cc ? (f & 1) : 0;
+			if (use_dbl_cc && f >= 2)
+			{
+				// Ensure previous use of h_cc_pin[cslot] & h_origins_pin[cslot] has finished
+				if (cudaEventSynchronize(ctx->ev_cc_done[cslot]) != cudaSuccess)
+					return false;
+			}
+
 			const cufftDoubleComplex *fraw_src = slot_cache;
 			if (!use_vram)
 			{
@@ -1720,65 +2202,203 @@ bool cudaMotionPass1RunStage1b(
 			}
 
 			const double *d_dmg_f = ctx->d_dmg + static_cast<size_t>(f) * n2d;
-			k_stage1bBuildCCInputFP64<<<dim3(grd_cc_x, n_p), blk, 0, ctx->stream>>>(
-				fraw_src, ctx->d_pred, d_dmg_f, slot_alpha, slot_inv_norm, ctx->d_cc_in,
-				n_p, p0, f, fc, s, sh, s2, sh2,
-				no_whitening ? 1 : 0, use_vram ? 1 : 0);
 
-			if (cufftExecZ2D(ctx->plan_z2d, ctx->d_cc_in, ctx->d_cc_out) != CUFFT_SUCCESS)
-				return false;
-
-			if (do_crop)
+			if (ctx->fp32_mode >= 1)
 			{
-				for (int b = 0; b < n_p; b++)
+				cufftComplex *d_cc_in_f32 = reinterpret_cast<cufftComplex*>(ctx->d_cc_in);
+				float *d_cc_out_f32 = reinterpret_cast<float*>(ctx->d_cc_out);
+				k_stage1bBuildCCInput<cufftComplex><<<dim3(grd_cc_x, n_p), blk, 0, ctx->stream>>>(
+					fraw_src, ctx->d_pred, d_dmg_f, slot_alpha, slot_inv_norm, d_cc_in_f32,
+					n_p, p0, f, fc, s, sh, s2, sh2,
+					no_whitening ? 1 : 0, use_vram ? 1 : 0);
+
+				if (!ctx->plan_c2r.execC2R(d_cc_in_f32, d_cc_out_f32, n_c2, n_r2, n_p, use_sub))
+					return false;
+
+				if (do_crop)
 				{
-					const int p = p0 + b;
-					const size_t pf = static_cast<size_t>(p) * static_cast<size_t>(fc) + static_cast<size_t>(f);
-					ctx->h_origins_pin[b * 2]     = h_crop_origins_xy[pf * 2];
-					ctx->h_origins_pin[b * 2 + 1] = h_crop_origins_xy[pf * 2 + 1];
-				}
-				if (cudaMemcpyAsync(ctx->d_origins_xy, ctx->h_origins_pin,
-				                    static_cast<size_t>(n_p) * 2 * sizeof(int),
-				                    cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
-					return false;
+					for (int b = 0; b < n_p; b++)
+					{
+						const int p = p0 + b;
+						const size_t pf = static_cast<size_t>(p) * static_cast<size_t>(fc) + static_cast<size_t>(f);
+						ctx->h_origins_pin[cslot][b * 2]     = h_crop_origins_xy[pf * 2];
+						ctx->h_origins_pin[cslot][b * 2 + 1] = h_crop_origins_xy[pf * 2 + 1];
+					}
+					if (cudaMemcpyAsync(ctx->d_origins_xy, ctx->h_origins_pin[cslot],
+					                    static_cast<size_t>(n_p) * 2 * sizeof(int),
+					                    cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
+						return false;
 
-				// Reuse dead d_cc_in buffer (size n_p * s2 * sh2 * 16 > n_p * crop_dim^2 * 8)
-				double *d_cc_crop = reinterpret_cast<double*>(ctx->d_cc_in);
-				k_stage1bScaleAndCropCCFP64<<<dim3(grd_crop_x, n_p), blk, 0, ctx->stream>>>(
-					ctx->d_cc_out, ctx->d_origins_xy, d_cc_crop, n_p, s2, crop_dim, s_sq);
+					double *d_cc_crop = reinterpret_cast<double*>(ctx->d_cc_in);
+					k_stage1bScaleAndCropCC<float><<<dim3(grd_crop_x, n_p), blk, 0, ctx->stream>>>(
+						d_cc_out_f32, ctx->d_origins_xy, d_cc_crop, n_p, s2, crop_dim, s_sq);
 
-				const size_t total_crop = static_cast<size_t>(n_p) * n_out;
-				if (cudaMemcpyAsync(ctx->h_cc_pin, d_cc_crop, total_crop * sizeof(double),
-				                    cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
-				    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
-					return false;
-			}
-			else
-			{
-				const size_t total_r2 = static_cast<size_t>(n_p) * n_r2;
-				const int grd_sc = static_cast<int>((total_r2 + blk - 1) / blk);
-				k_scaleDouble<<<grd_sc, blk, 0, ctx->stream>>>(ctx->d_cc_out, s_sq, total_r2);
-
-				if (cudaMemcpyAsync(ctx->h_cc_pin, ctx->d_cc_out, total_r2 * sizeof(double),
-				                    cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
-				    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
-					return false;
-			}
-
-			for (int b = 0; b < n_p; b++)
-			{
-				const int p = p0 + b;
-				RFLOAT *dst = h_cc_out_ptrs[static_cast<size_t>(p) * static_cast<size_t>(fc) + static_cast<size_t>(f)];
-				const double *src = ctx->h_cc_pin + static_cast<size_t>(b) * n_out;
-				if (sizeof(RFLOAT) == sizeof(double))
-				{
-					std::memcpy(dst, src, n_out * sizeof(double));
+					const size_t total_crop = static_cast<size_t>(n_p) * n_out;
+					if (cudaMemcpyAsync(ctx->h_cc_pin[cslot], d_cc_crop, total_crop * sizeof(double),
+					                    cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess)
+						return false;
 				}
 				else
 				{
-					for (size_t k = 0; k < n_out; k++) dst[k] = static_cast<RFLOAT>(src[k]);
+					const size_t total_r2 = static_cast<size_t>(n_p) * n_r2;
+					const int grd_sc = static_cast<int>((total_r2 + blk - 1) / blk);
+					// Reuse dead d_cc_in (size batch_p * s2 * sh2 * 16 > batch_p * s2 * s2 * 8)
+					double *d_cc_full_f64 = reinterpret_cast<double*>(ctx->d_cc_in);
+					k_scaleFloatToDouble<<<grd_sc, blk, 0, ctx->stream>>>(d_cc_out_f32, d_cc_full_f64, s_sq, total_r2);
+
+					if (cudaMemcpyAsync(ctx->h_cc_pin[cslot], d_cc_full_f64, total_r2 * sizeof(double),
+					                    cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess)
+						return false;
 				}
 			}
+			else
+			{
+				k_stage1bBuildCCInput<cufftDoubleComplex><<<dim3(grd_cc_x, n_p), blk, 0, ctx->stream>>>(
+					fraw_src, ctx->d_pred, d_dmg_f, slot_alpha, slot_inv_norm, ctx->d_cc_in,
+					n_p, p0, f, fc, s, sh, s2, sh2,
+					no_whitening ? 1 : 0, use_vram ? 1 : 0);
+
+				if (!ctx->plan_z2d.execZ2D(ctx->d_cc_in, ctx->d_cc_out, n_c2, n_r2, n_p, use_sub))
+					return false;
+
+				if (do_crop)
+				{
+					for (int b = 0; b < n_p; b++)
+					{
+						const int p = p0 + b;
+						const size_t pf = static_cast<size_t>(p) * static_cast<size_t>(fc) + static_cast<size_t>(f);
+						ctx->h_origins_pin[cslot][b * 2]     = h_crop_origins_xy[pf * 2];
+						ctx->h_origins_pin[cslot][b * 2 + 1] = h_crop_origins_xy[pf * 2 + 1];
+					}
+					if (cudaMemcpyAsync(ctx->d_origins_xy, ctx->h_origins_pin[cslot],
+					                    static_cast<size_t>(n_p) * 2 * sizeof(int),
+					                    cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
+						return false;
+
+					// Reuse dead d_cc_in buffer (size n_p * s2 * sh2 * 16 > n_p * crop_dim^2 * 8)
+					double *d_cc_crop = reinterpret_cast<double*>(ctx->d_cc_in);
+					k_stage1bScaleAndCropCC<double><<<dim3(grd_crop_x, n_p), blk, 0, ctx->stream>>>(
+						ctx->d_cc_out, ctx->d_origins_xy, d_cc_crop, n_p, s2, crop_dim, s_sq);
+
+					const size_t total_crop = static_cast<size_t>(n_p) * n_out;
+					if (cudaMemcpyAsync(ctx->h_cc_pin[cslot], d_cc_crop, total_crop * sizeof(double),
+					                    cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess)
+						return false;
+				}
+				else
+				{
+					const size_t total_r2 = static_cast<size_t>(n_p) * n_r2;
+					const int grd_sc = static_cast<int>((total_r2 + blk - 1) / blk);
+					k_scaleDouble<<<grd_sc, blk, 0, ctx->stream>>>(ctx->d_cc_out, s_sq, total_r2);
+
+					if (cudaMemcpyAsync(ctx->h_cc_pin[cslot], ctx->d_cc_out, total_r2 * sizeof(double),
+					                    cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess)
+						return false;
+				}
+			}
+
+			if (use_dbl_cc)
+			{
+				if (cudaEventRecord(ctx->ev_cc_done[cslot], ctx->stream) != cudaSuccess)
+					return false;
+
+				if (has_prev)
+				{
+					if (!drainFrameCC(prev_slot, prev_f))
+						return false;
+				}
+				has_prev = true;
+				prev_slot = cslot;
+				prev_f = f;
+			}
+			else
+			{
+				if (cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+					return false;
+				for (int b = 0; b < n_p; b++)
+				{
+					const int p = p0 + b;
+					RFLOAT *dst = h_cc_out_ptrs[static_cast<size_t>(p) * static_cast<size_t>(fc) + static_cast<size_t>(f)];
+					const double *src = ctx->h_cc_pin[0] + static_cast<size_t>(b) * n_out;
+					if (sizeof(RFLOAT) == sizeof(double))
+					{
+						std::memcpy(dst, src, n_out * sizeof(double));
+					}
+					else
+					{
+						for (size_t k = 0; k < n_out; k++) dst[k] = static_cast<RFLOAT>(src[k]);
+					}
+				}
+			}
+
+			// Optional live self-check on frame 0 (RELION_POLISH_GPU_FP32=2 or RELION_POLISH_GPU_ASYNC=2)
+			if (f == 0 && (ctx->fp32_mode == 2 || (ctx->async_mode == 2 && ctx->fp32_mode == 0)))
+			{
+				static std::atomic<int> s1b_full_checks(0);
+				static std::atomic<int> s1b_tail_checks(0);
+				const bool do_check = (n_p < ctx->batch_p)
+					? (s1b_tail_checks.fetch_add(1, std::memory_order_relaxed) < 2)
+					: (s1b_full_checks.fetch_add(1, std::memory_order_relaxed) < 1);
+				if (do_check)
+				{
+					if (use_dbl_cc && has_prev)
+					{
+						if (!drainFrameCC(prev_slot, prev_f)) return false;
+						has_prev = false;
+					}
+					const size_t total_out = static_cast<size_t>(n_p) * n_out;
+					std::vector<double> test_cc(total_out);
+					std::memcpy(test_cc.data(), ctx->h_cc_pin[cslot], total_out * sizeof(double));
+
+					k_stage1bBuildCCInput<cufftDoubleComplex><<<dim3(grd_cc_x, n_p), blk, 0, ctx->stream>>>(
+						fraw_src, ctx->d_pred, d_dmg_f, slot_alpha, slot_inv_norm, ctx->d_cc_in,
+						n_p, p0, f, fc, s, sh, s2, sh2,
+						no_whitening ? 1 : 0, use_vram ? 1 : 0);
+					if (!ctx->plan_z2d.execZ2D(ctx->d_cc_in, ctx->d_cc_out, n_c2, n_r2, n_p, false))
+						return false;
+					std::vector<double> ref_cc(total_out);
+					if (do_crop)
+					{
+						double *d_cc_crop = reinterpret_cast<double*>(ctx->d_cc_in);
+						k_stage1bScaleAndCropCC<double><<<dim3(grd_crop_x, n_p), blk, 0, ctx->stream>>>(
+							ctx->d_cc_out, ctx->d_origins_xy, d_cc_crop, n_p, s2, crop_dim, s_sq);
+						if (cudaMemcpyAsync(ref_cc.data(), d_cc_crop, total_out * sizeof(double), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+						    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+							return false;
+					}
+					else
+					{
+						const int grd_sc = static_cast<int>((total_out + blk - 1) / blk);
+						k_scaleDouble<<<grd_sc, blk, 0, ctx->stream>>>(ctx->d_cc_out, s_sq, total_out);
+						if (cudaMemcpyAsync(ref_cc.data(), ctx->d_cc_out, total_out * sizeof(double), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+						    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+							return false;
+					}
+					double r = 0.0, rms_rel = 0.0, max_rel = 0.0;
+					computeParityStats(ref_cc.data(), test_cc.data(), total_out, r, rms_rel, max_rel);
+					if (ctx->fp32_mode == 2)
+					{
+						if (!std::isfinite(r) || !std::isfinite(rms_rel) || r < 0.9999 || rms_rel > 1e-2)
+							REPORT_ERROR("RELION_POLISH_GPU_FP32=2 self-check FAILED in Pass1 Stage1b: pearson_r="
+								+ std::to_string(r) + " rms_rel=" + std::to_string(rms_rel));
+						std::cout << " [RELION_POLISH_GPU_FP32=2] PASS Pass1 Stage1b (n_p=" << n_p
+						          << ", pearson_r=" << r << ", rms_rel=" << rms_rel << ")" << std::endl;
+					}
+					else
+					{
+						if (!std::isfinite(max_rel) || max_rel > 1e-13)
+							REPORT_ERROR("RELION_POLISH_GPU_ASYNC=2 self-check FAILED in Pass1 Stage1b: max_rel=" + std::to_string(max_rel));
+						std::cout << " [RELION_POLISH_GPU_ASYNC=2] PASS Pass1 Stage1b (n_p=" << n_p
+						          << "/" << ctx->batch_p << ", max_rel=" << max_rel << ")" << std::endl;
+					}
+				}
+			}
+		}
+
+		if (use_dbl_cc && has_prev)
+		{
+			if (!drainFrameCC(prev_slot, prev_f))
+				return false;
 		}
 	}
 
@@ -1943,10 +2563,13 @@ struct CudaMotionPass2Context
 	int max_pc = 0;
 	int cur_pc = 0;
 	int num_optics = 0;
+	int async_mode = 1;
+	int fp32_mode = 0;
 
 	cudaStream_t stream = NULL;
-	cufftHandle plan_d2z = 0;
-	cufftHandle plan_z2d = 0;
+	SubBatchedCufftPlan plan_d2z;
+	SubBatchedCufftPlan plan_z2d;
+	SubBatchedCufftPlan plan_r2c;
 	void *d_work = NULL;
 
 	// Optics tables for optional --ctf_multiply
@@ -1962,12 +2585,14 @@ struct CudaMotionPass2Context
 	// Accumulator d_sumStack [max_pc * s_out * sh_out]
 	cufftDoubleComplex *d_sumStack = NULL;
 
-	// Bounded batch scratch
-	float *h_patch_pin = NULL;
+	// Bounded batch scratch (2-slot pinned ring for async H2D overlap)
+	float *h_patch_pin[2] = { NULL, NULL };
+	double *h_shifts_pin[2] = { NULL, NULL };
+	cudaEvent_t ev_patch_done[2] = { NULL, NULL };
+	int cur_patch_slot = 0;
 	float *d_patch_f32 = NULL;
 	double *d_real_sq = NULL;
 	cufftDoubleComplex *d_fft_sq = NULL;
-	double *h_shifts_pin = NULL;
 	double *d_shifts = NULL;
 
 	cufftDoubleComplex *d_fin_cpx = NULL;
@@ -1989,8 +2614,9 @@ void cudaMotionPass2Destroy(CudaMotionPass2Context *ctx)
 	if (ctx->stream != NULL)
 		cudaStreamSynchronize(ctx->stream);
 
-	if (ctx->plan_d2z != 0) cufftDestroy(ctx->plan_d2z);
-	if (ctx->plan_z2d != 0) cufftDestroy(ctx->plan_z2d);
+	ctx->plan_d2z.destroy();
+	ctx->plan_z2d.destroy();
+	ctx->plan_r2c.destroy();
 	if (ctx->d_work != NULL) cudaFree(ctx->d_work);
 
 	for (auto *p : ctx->d_gamma_alloc) if (p != NULL) cudaFree(p);
@@ -2001,11 +2627,15 @@ void cudaMotionPass2Destroy(CudaMotionPass2Context *ctx)
 	if (ctx->d_fw != NULL)       cudaFree(ctx->d_fw);
 	if (ctx->d_sumStack != NULL) cudaFree(ctx->d_sumStack);
 
-	if (ctx->h_patch_pin != NULL)      cudaFreeHost(ctx->h_patch_pin);
+	for (int sl = 0; sl < 2; sl++)
+	{
+		if (ctx->ev_patch_done[sl] != NULL) cudaEventDestroy(ctx->ev_patch_done[sl]);
+		if (ctx->h_patch_pin[sl] != NULL)   cudaFreeHost(ctx->h_patch_pin[sl]);
+		if (ctx->h_shifts_pin[sl] != NULL)  cudaFreeHost(ctx->h_shifts_pin[sl]);
+	}
 	if (ctx->d_patch_f32 != NULL)      cudaFree(ctx->d_patch_f32);
 	if (ctx->d_real_sq != NULL)        cudaFree(ctx->d_real_sq);
 	if (ctx->d_fft_sq != NULL)         cudaFree(ctx->d_fft_sq);
-	if (ctx->h_shifts_pin != NULL)     cudaFreeHost(ctx->h_shifts_pin);
 	if (ctx->d_shifts != NULL)         cudaFree(ctx->d_shifts);
 	if (ctx->d_fin_cpx != NULL)        cudaFree(ctx->d_fin_cpx);
 	if (ctx->d_fin_real != NULL)       cudaFree(ctx->d_fin_real);
@@ -2121,19 +2751,44 @@ CudaMotionPass2Context *cudaMotionPass2Create(
 	if (cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking) != cudaSuccess)
 		return failClean("cudaStreamCreateWithFlags failed");
 
-	size_t ws_d2z = 0, ws_z2d = 0;
-	if (!makeBatchedPlan2D(ctx->plan_d2z, sqMg, sqMg, sqMg, sh_sq, CUFFT_D2Z, chosen_bp, ws_d2z))
-		return failClean("cufftMakePlanMany64(Pass2 D2Z) failed");
-	if (!makeBatchedPlan2D(ctx->plan_z2d, s_out, s_out, sh_out, s_out, CUFFT_Z2D, chosen_bp, ws_z2d))
-		return failClean("cufftMakePlanMany64(Pass2 Z2D) failed");
+	ctx->async_mode = getPolishGpuAsyncMode();
+	ctx->fp32_mode = getPolishGpuFp32Mode();
+	const bool create_subs = (ctx->async_mode >= 1);
 
-	const size_t ws_max = std::max<size_t>(std::max(ws_d2z, ws_z2d), 4096ULL);
-	if (cudaMalloc(&ctx->d_work, ws_max) != cudaSuccess)
-		return failClean("cudaMalloc(Pass2 d_work) failed");
-	if (cufftSetWorkArea(ctx->plan_d2z, ctx->d_work) != CUFFT_SUCCESS ||
-	    cufftSetWorkArea(ctx->plan_z2d, ctx->d_work) != CUFFT_SUCCESS ||
-	    cufftSetStream(ctx->plan_d2z, ctx->stream) != CUFFT_SUCCESS ||
-	    cufftSetStream(ctx->plan_z2d, ctx->stream) != CUFFT_SUCCESS)
+	size_t ws_max = 4096ULL;
+	bool plans_fit = false;
+	for (int bp_try = chosen_bp; bp_try >= 1; bp_try = (bp_try > 1) ? (bp_try / 2) : 0)
+	{
+		ws_max = 4096ULL;
+		ctx->plan_d2z.destroy();
+		ctx->plan_z2d.destroy();
+		ctx->plan_r2c.destroy();
+		bool ok_p = ctx->plan_d2z.create(sqMg, sqMg, sqMg, sh_sq, CUFFT_D2Z, bp_try, create_subs, ws_max) &&
+		            ctx->plan_z2d.create(s_out, s_out, sh_out, s_out, CUFFT_Z2D, bp_try, create_subs, ws_max);
+		if (ok_p && ctx->fp32_mode >= 1)
+		{
+			ok_p = ctx->plan_r2c.create(sqMg, sqMg, sqMg, sh_sq, CUFFT_R2C, bp_try, create_subs, ws_max);
+		}
+		if (!ok_p)
+			continue;
+		const size_t total_batch_need = static_cast<size_t>(bp_try) * per_p_scratch + ws_max;
+		if (total_batch_need <= scratch_cap || bp_try == 1)
+		{
+			if (cudaMalloc(&ctx->d_work, ws_max) == cudaSuccess)
+			{
+				chosen_bp = bp_try;
+				ctx->batch_p = chosen_bp;
+				plans_fit = true;
+				break;
+			}
+			cudaGetLastError();
+		}
+	}
+	if (!plans_fit)
+		return failClean("cufftMakePlanMany64/cudaMalloc(Pass2 d_work) failed after batch step-down");
+	if (!ctx->plan_d2z.bind(ctx->d_work, ctx->stream) ||
+	    !ctx->plan_z2d.bind(ctx->d_work, ctx->stream) ||
+	    (ctx->fp32_mode >= 1 && !ctx->plan_r2c.bind(ctx->d_work, ctx->stream)))
 		return failClean("cufftSetWorkArea/SetStream(Pass2) failed");
 
 	// Upload optics tables for optional --ctf_multiply
@@ -2181,12 +2836,19 @@ CudaMotionPass2Context *cudaMotionPass2Create(
 	const size_t fin_real_elems = static_cast<size_t>(chosen_bp) * static_cast<size_t>(s_out) * static_cast<size_t>(s_out);
 	const size_t out_max_bytes = static_cast<size_t>(chosen_bp) * static_cast<size_t>(out_size) * static_cast<size_t>(out_size) * 4;
 
+	const int num_ring = (ctx->async_mode >= 1) ? 2 : 1;
+	for (int sl = 0; sl < num_ring; sl++)
+	{
+		if (cudaMallocHost(&ctx->h_patch_pin[sl], patch_elems * sizeof(float)) != cudaSuccess ||
+		    cudaMallocHost(&ctx->h_shifts_pin[sl], static_cast<size_t>(chosen_bp) * 2 * sizeof(double)) != cudaSuccess ||
+		    cudaEventCreateWithFlags(&ctx->ev_patch_done[sl], cudaEventDisableTiming) != cudaSuccess)
+			return failClean("failed to allocate Pass 2 pinned ring buffers/events");
+	}
+
 	if (cudaMalloc(&ctx->d_fw, fw_bytes) != cudaSuccess ||
-	    cudaMallocHost(&ctx->h_patch_pin, patch_elems * sizeof(float)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_patch_f32, patch_elems * sizeof(float)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_real_sq, patch_elems * sizeof(double)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_fft_sq, fft_sq_elems * sizeof(cufftDoubleComplex)) != cudaSuccess ||
-	    cudaMallocHost(&ctx->h_shifts_pin, static_cast<size_t>(chosen_bp) * 2 * sizeof(double)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_shifts, static_cast<size_t>(chosen_bp) * 2 * sizeof(double)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_fin_cpx, fin_cpx_elems * sizeof(cufftDoubleComplex)) != cudaSuccess ||
 	    cudaMalloc(&ctx->d_fin_real, fin_real_elems * sizeof(double)) != cudaSuccess ||
@@ -2199,6 +2861,7 @@ CudaMotionPass2Context *cudaMotionPass2Create(
 	    cudaMallocHost(&ctx->h_stats_pin, chosen_bp * sizeof(CudaMotionSliceStats)) != cudaSuccess)
 		return failClean("failed to allocate Pass 2 scratch buffers");
 
+	cudaMemset(ctx->d_patch_f32, 0, patch_elems * sizeof(float));
 	cudaMemset(ctx->d_real_sq, 0, patch_elems * sizeof(double));
 	cudaMemset(ctx->d_fin_cpx, 0, fin_cpx_elems * sizeof(cufftDoubleComplex));
 
@@ -2262,7 +2925,16 @@ bool cudaMotionPass2BeginMicrograph(
 
 float *cudaMotionPass2AcquirePatchBuf(CudaMotionPass2Context *ctx)
 {
-	return (ctx != NULL) ? ctx->h_patch_pin : NULL;
+	if (ctx == NULL) return NULL;
+	const int pslot = (ctx->async_mode >= 1) ? ctx->cur_patch_slot : 0;
+	if (ctx->async_mode >= 1 && ctx->ev_patch_done[pslot] != NULL)
+	{
+		ScopedCudaDeviceGuard dev_guard(true, ctx->gpu_dev_id);
+		if (!dev_guard.ok()) return NULL;
+		if (cudaEventSynchronize(ctx->ev_patch_done[pslot]) != cudaSuccess)
+			return NULL;
+	}
+	return ctx->h_patch_pin[pslot];
 }
 
 bool cudaMotionPass2AccumFrameBatch(
@@ -2279,32 +2951,120 @@ bool cudaMotionPass2AccumFrameBatch(
 	if (!dev_guard.ok()) return false;
 
 	const size_t sq_pix = static_cast<size_t>(ctx->sqMg) * static_cast<size_t>(ctx->sqMg);
+	const size_t fft_sq_stride = static_cast<size_t>(ctx->sqMg) * static_cast<size_t>(ctx->sh_sq);
 	const size_t n_pix = static_cast<size_t>(n_p) * sq_pix;
-	std::memcpy(ctx->h_shifts_pin, h_shifts_dxR_dyR, static_cast<size_t>(n_p) * 2 * sizeof(double));
+	const int pslot = (ctx->async_mode >= 1) ? ctx->cur_patch_slot : 0;
+	const bool use_sub = (ctx->async_mode >= 1);
 
-	if (cudaMemcpyAsync(ctx->d_patch_f32, ctx->h_patch_pin, n_pix * sizeof(float),
+	std::memcpy(ctx->h_shifts_pin[pslot], h_shifts_dxR_dyR, static_cast<size_t>(n_p) * 2 * sizeof(double));
+
+	if (cudaMemcpyAsync(ctx->d_patch_f32, ctx->h_patch_pin[pslot], n_pix * sizeof(float),
 	                    cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
-	    cudaMemcpyAsync(ctx->d_shifts, ctx->h_shifts_pin, static_cast<size_t>(n_p) * 2 * sizeof(double),
+	    cudaMemcpyAsync(ctx->d_shifts, ctx->h_shifts_pin[pslot], static_cast<size_t>(n_p) * 2 * sizeof(double),
 	                    cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
 		return false;
 
+	if (ctx->async_mode >= 1 && ctx->ev_patch_done[pslot] != NULL)
+	{
+		if (cudaEventRecord(ctx->ev_patch_done[pslot], ctx->stream) != cudaSuccess)
+			return false;
+	}
+
 	const int blk = 256;
-	const int grd_cv = static_cast<int>((n_pix + blk - 1) / blk);
-	k_floatToDouble<<<grd_cv, blk, 0, ctx->stream>>>(ctx->d_patch_f32, ctx->d_real_sq, n_pix);
-
-	if (cufftExecD2Z(ctx->plan_d2z, ctx->d_real_sq, ctx->d_fft_sq) != CUFFT_SUCCESS)
-		return false;
-
 	const size_t n2d = static_cast<size_t>(ctx->s_out) * static_cast<size_t>(ctx->sh_out);
 	const int grd_x = static_cast<int>((n2d + blk - 1) / blk);
 	const double *d_fw_f = ctx->d_fw + static_cast<size_t>(f) * n2d;
 
-	k_pass2CropShiftAccumFP64<<<dim3(grd_x, n_p), blk, 0, ctx->stream>>>(
-		ctx->d_fft_sq, ctx->d_shifts, d_fw_f, ctx->d_sumStack,
-		n_p, p0, ctx->sqMg, ctx->sh_sq, ctx->s_out, ctx->sh_out);
+	if (ctx->fp32_mode >= 1)
+	{
+		cufftComplex *d_fft_f32 = reinterpret_cast<cufftComplex*>(ctx->d_fft_sq);
+		if (!ctx->plan_r2c.execR2C(ctx->d_patch_f32, d_fft_f32, sq_pix, fft_sq_stride, n_p, use_sub))
+			return false;
+		k_pass2CropShiftAccum<cufftComplex><<<dim3(grd_x, n_p), blk, 0, ctx->stream>>>(
+			d_fft_f32, ctx->d_shifts, d_fw_f, ctx->d_sumStack,
+			n_p, p0, ctx->sqMg, ctx->sh_sq, ctx->s_out, ctx->sh_out);
 
-	if (cudaStreamSynchronize(ctx->stream) != cudaSuccess)
-		return false;
+		if (ctx->fp32_mode == 2)
+		{
+			static std::atomic<int> fp32_p2_checks(0);
+			if (fp32_p2_checks.fetch_add(1, std::memory_order_relaxed) < 2)
+			{
+				const size_t cmp_elems = static_cast<size_t>(n_p) * fft_sq_stride;
+				std::vector<cufftComplex> h_f32(cmp_elems);
+				std::vector<cufftDoubleComplex> h_f64(cmp_elems);
+				const int grd_cv = static_cast<int>((n_pix + blk - 1) / blk);
+				if (cudaMemcpyAsync(h_f32.data(), d_fft_f32, cmp_elems * sizeof(cufftComplex), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+				    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+					return false;
+				k_floatToDouble<<<grd_cv, blk, 0, ctx->stream>>>(ctx->d_patch_f32, ctx->d_real_sq, n_pix);
+				if (!ctx->plan_d2z.execD2Z(ctx->d_real_sq, ctx->d_fft_sq, sq_pix, fft_sq_stride, n_p, false) ||
+				    cudaMemcpyAsync(h_f64.data(), ctx->d_fft_sq, cmp_elems * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+				    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+					return false;
+				std::vector<double> vf32(cmp_elems * 2), vf64(cmp_elems * 2);
+				for (size_t i = 0; i < cmp_elems; i++)
+				{
+					vf32[2 * i] = h_f32[i].x; vf32[2 * i + 1] = h_f32[i].y;
+					vf64[2 * i] = h_f64[i].x; vf64[2 * i + 1] = h_f64[i].y;
+				}
+				double r = 0.0, rms_rel = 0.0, max_rel = 0.0;
+				computeParityStats(vf64.data(), vf32.data(), cmp_elems * 2, r, rms_rel, max_rel);
+				if (!std::isfinite(r) || !std::isfinite(rms_rel) || r < 0.9999 || rms_rel > 1e-2)
+					REPORT_ERROR("RELION_POLISH_GPU_FP32=2 self-check FAILED in Pass2 Accum: pearson_r="
+						+ std::to_string(r) + " rms_rel=" + std::to_string(rms_rel));
+				std::cout << " [RELION_POLISH_GPU_FP32=2] PASS Pass2 Accum (n_p=" << n_p
+				          << ", pearson_r=" << r << ", rms_rel=" << rms_rel << ")" << std::endl;
+			}
+		}
+	}
+	else
+	{
+		const int grd_cv = static_cast<int>((n_pix + blk - 1) / blk);
+		k_floatToDouble<<<grd_cv, blk, 0, ctx->stream>>>(ctx->d_patch_f32, ctx->d_real_sq, n_pix);
+
+		if (!ctx->plan_d2z.execD2Z(ctx->d_real_sq, ctx->d_fft_sq, sq_pix, fft_sq_stride, n_p, use_sub))
+			return false;
+
+		if (ctx->async_mode == 2)
+		{
+			static std::atomic<int> async_p2_checks(0);
+			if ((n_p < ctx->batch_p && async_p2_checks.fetch_add(1, std::memory_order_relaxed) < 2) ||
+			    (f == 0 && p0 == 0 && async_p2_checks.fetch_add(1, std::memory_order_relaxed) < 2))
+			{
+				const size_t cmp_elems = static_cast<size_t>(n_p) * fft_sq_stride;
+				std::vector<cufftDoubleComplex> h_sub(cmp_elems), h_full(cmp_elems);
+				if (cudaMemcpyAsync(h_sub.data(), ctx->d_fft_sq, cmp_elems * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+				    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+					return false;
+				if (!ctx->plan_d2z.execD2Z(ctx->d_real_sq, ctx->d_fft_sq, sq_pix, fft_sq_stride, n_p, false) ||
+				    cudaMemcpyAsync(h_full.data(), ctx->d_fft_sq, cmp_elems * sizeof(cufftDoubleComplex), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+				    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+					return false;
+				double r = 0.0, rms_rel = 0.0, max_rel = 0.0;
+				computeParityStats(reinterpret_cast<const double*>(h_full.data()),
+				                   reinterpret_cast<const double*>(h_sub.data()),
+				                   cmp_elems * 2, r, rms_rel, max_rel);
+				if (!std::isfinite(max_rel) || max_rel > 1e-13)
+					REPORT_ERROR("RELION_POLISH_GPU_ASYNC=2 self-check FAILED in Pass2 Accum: max_rel=" + std::to_string(max_rel));
+				std::cout << " [RELION_POLISH_GPU_ASYNC=2] PASS Pass2 Accum (n_p=" << n_p
+				          << "/" << ctx->batch_p << ", max_rel=" << max_rel << ")" << std::endl;
+			}
+		}
+
+		k_pass2CropShiftAccum<cufftDoubleComplex><<<dim3(grd_x, n_p), blk, 0, ctx->stream>>>(
+			ctx->d_fft_sq, ctx->d_shifts, d_fw_f, ctx->d_sumStack,
+			n_p, p0, ctx->sqMg, ctx->sh_sq, ctx->s_out, ctx->sh_out);
+	}
+
+	if (ctx->async_mode == 0)
+	{
+		if (cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+			return false;
+	}
+	else
+	{
+		ctx->cur_patch_slot ^= 1;
+	}
 
 	return (cudaGetLastError() == cudaSuccess);
 }
@@ -2349,7 +3109,9 @@ bool cudaMotionPass2FinalizeBatch(
 	k_pass2ScaleCpxFP64<<<dim3(grd_sc_x, n_p), blk, 0, ctx->stream>>>(
 		ctx->d_fin_cpx, ctx->d_inv_norm_batch, n_p, n2d);
 
-	if (cufftExecZ2D(ctx->plan_z2d, ctx->d_fin_cpx, ctx->d_fin_real) != CUFFT_SUCCESS)
+	const size_t n_fin_cpx = static_cast<size_t>(ctx->s_out) * static_cast<size_t>(ctx->sh_out);
+	const size_t n_fin_real = static_cast<size_t>(ctx->s_out) * static_cast<size_t>(ctx->s_out);
+	if (!ctx->plan_z2d.execZ2D(ctx->d_fin_cpx, ctx->d_fin_real, n_fin_cpx, n_fin_real, n_p, ctx->async_mode >= 1))
 		return false;
 
 	k_pass2CropConvertStatsFP64<<<n_p, blk, 0, ctx->stream>>>(

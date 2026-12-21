@@ -2,11 +2,14 @@
 #include <src/jaz/optics/magnification_helper.h>
 #include <src/ctf.h>
 #include <src/macros.h>
+#include <src/acc/settings.h>
 #ifdef _CUDA_ENABLED
 #include <src/acc/cuda/cuda_ctf_refine.h>
 #endif
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <iostream>
 #include <omp.h>
 
 using namespace gravis;
@@ -260,6 +263,7 @@ void ModularCtfOptimisation::initCommon(std::string modeStr)
 
 	modes = decodeModes(modeStr);
 	has_per_micrograph_param = false;
+	active_param_mask = 0u;
 
 	int currOff = 0;
 	for (int i = 0; i < CtfParamCount; i++)
@@ -270,6 +274,7 @@ void ModularCtfOptimisation::initCommon(std::string modeStr)
 				paramOffset[i] = currOff;
 				paramParticleStep[i] = 1;
 				currOff += particle_count;
+				active_param_mask |= (1u << i);
 				break;
 
 			case PerMicrograph:
@@ -277,6 +282,7 @@ void ModularCtfOptimisation::initCommon(std::string modeStr)
 				paramParticleStep[i] = 0;
 				currOff += 1;
 				has_per_micrograph_param = true;
+				active_param_mask |= (1u << i);
 				break;
 
 			case Fixed:
@@ -302,7 +308,7 @@ void ModularCtfOptimisation::initSchedulesAndScratch()
 
 	if (gpuCtx != nullptr)
 	{
-		scratchGpuParams.resize(static_cast<size_t>(particle_count) * CtfParamCount);
+		scratchGpuParams.resize(static_cast<size_t>(particle_count) * 8);
 		scratchGpuOut.resize(static_cast<size_t>(particle_count) * 8);
 		// Also size CPU fallback buffers so an unexpected GPU eval failure falls back safely
 		scratchCost.resize(particle_count);
@@ -353,6 +359,8 @@ ModularCtfOptimisation::ModularCtfOptimisation(
 	num_treads(num_treads),
 	has_per_micrograph_param(false),
 	use_sparse_tiles(false),
+	active_param_mask(0u),
+	gv_self_checks(0),
 	activeByGroup(precomputedActive),
 	totalO2Sum(0.0),
 	hasDefocusPrior(false),
@@ -432,6 +440,8 @@ ModularCtfOptimisation::ModularCtfOptimisation(
 	num_treads(num_treads),
 	has_per_micrograph_param(false),
 	use_sparse_tiles(false),
+	active_param_mask(0u),
+	gv_self_checks(0),
 	activeByGroup(&precomputedActive),
 	partOg(partOgIn),
 	partOffsets(partOffsetsIn),
@@ -479,7 +489,7 @@ double ModularCtfOptimisation::gradAndValue(
 		}
 
 		if (cudaCtfRefineEvalDefocusGradAndValue(
-				gpuCtx, particle_count, scratchGpuParams.data(), scratchGpuOut.data()))
+				gpuCtx, particle_count, scratchGpuParams.data(), scratchGpuOut.data(), active_param_mask))
 		{
 			for (int cp = 0; cp < CtfParamCount; cp++)
 			{
@@ -502,6 +512,63 @@ double ModularCtfOptimisation::gradAndValue(
 			}
 			total_cost = gpu_cost;
 			evaluated = true;
+
+			if (getCtfRegFastMode() == 2 && !compactP2.empty())
+			{
+				// Check first 2 evals of Stage 1 and first 2 evals of Stage 3 per micrograph
+				if (gv_self_checks < 2 || (hasDefocusPrior && gv_self_checks < 4))
+				{
+					gv_self_checks++;
+					double cpu_cost = 0.0;
+					std::vector<double> cpu_grad(param_count, 0.0);
+					for (int p = 0; p < particle_count; p++)
+					{
+						const int og = partOg[p];
+						const ActivePixelsByGroup &ap = (*activeByGroup)[og];
+						const int n_act = static_cast<int>(ap.pix_idx.size());
+						double e_loc = 0.0;
+						double g_loc[CtfParamCount] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+						dispatchCompactRange(
+							ap.has_even_zernike, (readParam(BFactor, x, p) == 0.0),
+							0, n_act, ap, compactP2.data() + partOffsets[p], compactOP.data() + partOffsets[p],
+							readParam(Phase, x, p), readParam(Defocus, x, p), readParam(Astigmatism1, x, p),
+							readParam(Astigmatism2, x, p), readParam(SphericalAberration, x, p),
+							readParam(BFactor, x, p), readParam(ScaleFactor, x, p), e_loc, g_loc);
+						cpu_cost += e_loc + partO2Sum[p];
+						for (int cp = 0; cp < CtfParamCount; cp++)
+						{
+							if (modes[cp] == PerParticle)
+								cpu_grad[paramOffset[cp] + p] = g_loc[cp];
+							else if (modes[cp] == PerMicrograph)
+								cpu_grad[paramOffset[cp]] += g_loc[cp];
+						}
+					}
+					const double cost_abs = std::fabs(total_cost - cpu_cost);
+					const double cost_scale = std::max(1e-30, std::fabs(cpu_cost));
+					const double cost_rel = cost_abs / cost_scale;
+					double max_gdiff = 0.0, max_gref = 0.0;
+					for (int i = 0; i < param_count; i++)
+					{
+						max_gref = std::max(max_gref, std::fabs(cpu_grad[i]));
+						max_gdiff = std::max(max_gdiff, std::fabs(gradDest[i] - cpu_grad[i]));
+					}
+					const double grad_rel = max_gdiff / std::max(1e-30, max_gref);
+					const bool cost_ok = std::isfinite(cost_abs) && (cost_abs <= 1e-15 + 1e-9 * std::fabs(cpu_cost));
+					const bool grad_ok = std::isfinite(max_gdiff) && (max_gdiff <= 1e-15 + 1e-9 * max_gref);
+					if (!cost_ok || !grad_ok)
+					{
+						REPORT_ERROR("RELION_CTF_REG_FAST=2 self-check FAILED in gradAndValue: cost_rel="
+							+ std::to_string(cost_rel) + " grad_rel=" + std::to_string(grad_rel));
+					}
+					static std::atomic<int> gv_logs(0);
+					if (gv_logs.fetch_add(1, std::memory_order_relaxed) < 4)
+					{
+						std::cout << " [RELION_CTF_REG_FAST=2] PASS gradAndValue (pc=" << particle_count
+						          << ", prior=" << (hasDefocusPrior ? 1 : 0)
+						          << ", cost_rel=" << cost_rel << ", grad_rel=" << grad_rel << ")" << std::endl;
+					}
+				}
+			}
 		}
 		else if (compactP2.empty())
 		{
@@ -694,6 +761,96 @@ void ModularCtfOptimisation::addDefocusPrior(
 	}
 }
 
+namespace
+{
+
+template <bool HasAberr, bool BfZero>
+inline void evalDiagParticleCpu(
+	int n_act,
+	const double * __restrict__ xu2,
+	const double * __restrict__ yu2,
+	const double * __restrict__ xy2,
+	const double * __restrict__ u4,
+	const double * __restrict__ goff,
+	const double * __restrict__ f_freq,
+	const double * __restrict__ p2_arr,
+	const double * __restrict__ op_arr,
+	double ph, double dz_p_a1, double a2, double dz_m_a1, double cs, double bf, double kf, double K1,
+	double &e_sum_out, double &h_sum_out, double &v_sum_out)
+{
+	const double neg_bf_4 = -0.25 * bf;
+	double e_sum = 0.0, h_sum = 0.0, v_sum = 0.0;
+	for (int k = 0; k < n_act; k++)
+	{
+		const double x2  = xu2[k];
+		const double y2  = yu2[k];
+		const double xy2k = xy2[k];
+		const double u4k = u4[k];
+		const double u2  = x2 + y2;
+
+		double gamma = ph + dz_p_a1 * x2 + a2 * xy2k + dz_m_a1 * y2 + cs * u4k;
+		if constexpr (HasAberr)
+			gamma += goff[k];
+
+		double sg, cg;
+		SINCOS(gamma, &sg, &cg);
+
+		const double env = BfZero ? 1.0 : exp(neg_bf_4 * u2);
+		const double kf_env = kf * env;
+		const double ctfVal = kf_env * (-sg);
+
+		const double p2 = p2_arr[k];
+		const double op = op_arr[k];
+
+		e_sum += ctfVal * (ctfVal * p2 - 2.0 * op);
+
+		const double c_prime = K1 * u2 * kf_env * cg;
+		const double cp2_p2 = (c_prime * c_prime) * p2;
+		h_sum += cp2_p2;
+		v_sum += f_freq[k] * cp2_p2;
+	}
+	e_sum_out = e_sum;
+	h_sum_out = h_sum;
+	v_sum_out = v_sum;
+}
+
+template <bool HasAberr, bool BfZero>
+inline double eval1DCostParticleCpu(
+	int n_act,
+	const double * __restrict__ xu2,
+	const double * __restrict__ yu2,
+	const double * __restrict__ xy2,
+	const double * __restrict__ u4,
+	const double * __restrict__ goff,
+	const double * __restrict__ p2_arr,
+	const double * __restrict__ op_arr,
+	double ph, double dz_p_a1, double a2, double dz_m_a1, double cs, double bf, double kf)
+{
+	const double neg_bf_4 = -0.25 * bf;
+	double e_sum = 0.0;
+	for (int k = 0; k < n_act; k++)
+	{
+		const double x2  = xu2[k];
+		const double y2  = yu2[k];
+		const double xy2k = xy2[k];
+		const double u4k = u4[k];
+		const double u2  = x2 + y2;
+
+		double gamma = ph + dz_p_a1 * x2 + a2 * xy2k + dz_m_a1 * y2 + cs * u4k;
+		if constexpr (HasAberr)
+			gamma += goff[k];
+
+		const double sg = std::sin(gamma);
+		const double env = BfZero ? 1.0 : exp(neg_bf_4 * u2);
+		const double ctfVal = kf * env * (-sg);
+
+		e_sum += ctfVal * (ctfVal * p2_arr[k] - 2.0 * op_arr[k]);
+	}
+	return e_sum;
+}
+
+} // anonymous namespace
+
 void ModularCtfOptimisation::computeStage1DefocusDiagnostics(
 	const std::vector<double>& x,
 	std::vector<double>& out_E,
@@ -712,80 +869,285 @@ void ModularCtfOptimisation::computeStage1DefocusDiagnostics(
 
 	if (particle_count == 0) return;
 
-	#pragma omp parallel for schedule(static) num_threads(num_treads)
-	for (int p = 0; p < particle_count; p++)
+	const int fast_mode = getCtfRegFastMode();
+	bool gpu_done = false;
+
+#ifdef _CUDA_ENABLED
+	if (fast_mode >= 1 && gpuCtx != nullptr)
 	{
-		const int og = partOg[p];
-		const ActivePixelsByGroup &ap = (*activeByGroup)[og];
-		const int n_act = static_cast<int>(ap.pix_idx.size());
-
-		const double ph = readParam(Phase, x, p);
-		const double dz = readParam(Defocus, x, p);
-		const double a1 = readParam(Astigmatism1, x, p);
-		const double a2 = readParam(Astigmatism2, x, p);
-		const double cs = readParam(SphericalAberration, x, p);
-		const double bf = readParam(BFactor, x, p);
-		const double kf = readParam(ScaleFactor, x, p);
-		const double K1 = partK1[p];
-
-		const double dz_p_a1 = dz + a1;
-		const double dz_m_a1 = dz - a1;
-		const double neg_bf_4 = -0.25 * bf;
-		const bool bfZero = (bf == 0.0);
-		const bool hasAberr = ap.has_even_zernike;
-
-		const double *xu2 = ap.xu2.data();
-		const double *yu2 = ap.yu2.data();
-		const double *xy2 = ap.two_xuyu.data();
-		const double *u4  = ap.u4.data();
-		const double *goff = hasAberr ? ap.gamma_off.data() : nullptr;
-		const double *f_freq = ap.f_freq.data();
-		const double *p2_arr = (n_act > 0) ? (compactP2.data() + partOffsets[p]) : nullptr;
-		const double *op_arr = (n_act > 0) ? (compactOP.data() + partOffsets[p]) : nullptr;
-
-		double e_sum = 0.0;
-		double h_sum = 0.0;
-		double v_sum = 0.0;
-
-		for (int k = 0; k < n_act; k++)
+		for (int p = 0; p < particle_count; p++)
 		{
-			const double x2  = xu2[k];
-			const double y2  = yu2[k];
-			const double xy2k = xy2[k];
-			const double u4k = u4[k];
-			const double u2  = x2 + y2;
+			double *dst = scratchGpuParams.data() + static_cast<size_t>(p) * 8;
+			dst[0] = readParam(Phase, x, p);
+			dst[1] = readParam(Defocus, x, p);
+			dst[2] = readParam(Astigmatism1, x, p);
+			dst[3] = readParam(Astigmatism2, x, p);
+			dst[4] = readParam(SphericalAberration, x, p);
+			dst[5] = readParam(BFactor, x, p);
+			dst[6] = readParam(ScaleFactor, x, p);
+			dst[7] = partK1[p];
+		}
+		if (cudaCtfRefineEvalDefocusDiagnostics(
+				gpuCtx, particle_count, scratchGpuParams.data(), scratchGpuOut.data()))
+		{
+			for (int p = 0; p < particle_count; p++)
+			{
+				const ActivePixelsByGroup &ap = (*activeByGroup)[partOg[p]];
+				const double *row = scratchGpuOut.data() + static_cast<size_t>(p) * 3;
+				out_E[p]     = row[0];
+				out_H[p]     = row[1];
+				out_V[p]     = row[2];
+				out_K1[p]    = partK1[p];
+				out_Weff[p]  = ap.w_eff;
+				out_Weff2[p] = ap.w_eff2;
+			}
+			gpu_done = true;
+		}
+	}
+#endif
 
-			double gamma = ph + dz_p_a1 * x2 + a2 * xy2k + dz_m_a1 * y2 + cs * u4k;
+	if (!gpu_done && compactP2.empty())
+	{
+		for (int p = 0; p < particle_count; p++)
+		{
+			if (!(*activeByGroup)[partOg[p]].pix_idx.empty())
+				REPORT_ERROR("ModularCtfOptimisation::computeStage1DefocusDiagnostics: GPU evaluation failed and host compact arrays are empty.");
+		}
+	}
+
+	if (!gpu_done || (fast_mode == 2 && !compactP2.empty()))
+	{
+		std::vector<double> ref_E, ref_H, ref_V;
+		double *dst_E = gpu_done ? (ref_E.assign(particle_count, 0.0), ref_E.data()) : out_E.data();
+		double *dst_H = gpu_done ? (ref_H.assign(particle_count, 0.0), ref_H.data()) : out_H.data();
+		double *dst_V = gpu_done ? (ref_V.assign(particle_count, 0.0), ref_V.data()) : out_V.data();
+
+		#pragma omp parallel for schedule(static) num_threads(num_treads)
+		for (int p = 0; p < particle_count; p++)
+		{
+			const int og = partOg[p];
+			const ActivePixelsByGroup &ap = (*activeByGroup)[og];
+			const int n_act = static_cast<int>(ap.pix_idx.size());
+
+			const double ph = readParam(Phase, x, p);
+			const double dz = readParam(Defocus, x, p);
+			const double a1 = readParam(Astigmatism1, x, p);
+			const double a2 = readParam(Astigmatism2, x, p);
+			const double cs = readParam(SphericalAberration, x, p);
+			const double bf = readParam(BFactor, x, p);
+			const double kf = readParam(ScaleFactor, x, p);
+			const double K1 = partK1[p];
+
+			const double dz_p_a1 = dz + a1;
+			const double dz_m_a1 = dz - a1;
+			const bool bfZero = (bf == 0.0);
+			const bool hasAberr = ap.has_even_zernike;
+
+			const double *xu2 = ap.xu2.data();
+			const double *yu2 = ap.yu2.data();
+			const double *xy2 = ap.two_xuyu.data();
+			const double *u4  = ap.u4.data();
+			const double *goff = hasAberr ? ap.gamma_off.data() : nullptr;
+			const double *f_freq = ap.f_freq.data();
+			const double *p2_arr = (n_act > 0) ? (compactP2.data() + partOffsets[p]) : nullptr;
+			const double *op_arr = (n_act > 0) ? (compactOP.data() + partOffsets[p]) : nullptr;
+
+			double e_sum = 0.0, h_sum = 0.0, v_sum = 0.0;
 			if (hasAberr)
 			{
-				gamma += goff[k];
+				if (bfZero)
+					evalDiagParticleCpu<true, true>(n_act, xu2, yu2, xy2, u4, goff, f_freq, p2_arr, op_arr, ph, dz_p_a1, a2, dz_m_a1, cs, bf, kf, K1, e_sum, h_sum, v_sum);
+				else
+					evalDiagParticleCpu<true, false>(n_act, xu2, yu2, xy2, u4, goff, f_freq, p2_arr, op_arr, ph, dz_p_a1, a2, dz_m_a1, cs, bf, kf, K1, e_sum, h_sum, v_sum);
+			}
+			else
+			{
+				if (bfZero)
+					evalDiagParticleCpu<false, true>(n_act, xu2, yu2, xy2, u4, goff, f_freq, p2_arr, op_arr, ph, dz_p_a1, a2, dz_m_a1, cs, bf, kf, K1, e_sum, h_sum, v_sum);
+				else
+					evalDiagParticleCpu<false, false>(n_act, xu2, yu2, xy2, u4, goff, f_freq, p2_arr, op_arr, ph, dz_p_a1, a2, dz_m_a1, cs, bf, kf, K1, e_sum, h_sum, v_sum);
 			}
 
-			double sg, cg;
-			SINCOS(gamma, &sg, &cg);
-
-			const double env = bfZero ? 1.0 : exp(neg_bf_4 * u2);
-			const double kf_env = kf * env;
-			const double ctfVal = kf_env * (-sg);
-
-			const double p2 = p2_arr[k];
-			const double op = op_arr[k];
-
-			e_sum += ctfVal * (ctfVal * p2 - 2.0 * op);
-
-			// Exact C'_{p,k} = dC_{p,k}/dz = +K1_p * u_k^2 * kf_p * exp(-0.25 * bf_p * u_k^2) * cos(gamma_p(k))
-			const double c_prime = K1 * u2 * kf_env * cg;
-			const double cp2_p2 = (c_prime * c_prime) * p2;
-			h_sum += cp2_p2;
-			v_sum += f_freq[k] * cp2_p2;
+			dst_E[p]     = e_sum + partO2Sum[p];
+			dst_H[p]     = 2.0 * h_sum;
+			dst_V[p]     = 2.0 * v_sum;
+			if (!gpu_done)
+			{
+				out_K1[p]    = K1;
+				out_Weff[p]  = ap.w_eff;
+				out_Weff2[p] = ap.w_eff2;
+			}
 		}
 
-		out_E[p]     = e_sum + partO2Sum[p];
-		out_H[p]     = 2.0 * h_sum;
-		out_V[p]     = 2.0 * v_sum;
-		out_K1[p]    = K1;
-		out_Weff[p]  = ap.w_eff;
-		out_Weff2[p] = ap.w_eff2;
+		if (gpu_done && fast_mode == 2)
+		{
+			double max_rel = 0.0;
+			for (int p = 0; p < particle_count; p++)
+			{
+				const double aE = std::fabs(out_E[p] - ref_E[p]);
+				const double aH = std::fabs(out_H[p] - ref_H[p]);
+				const double aV = std::fabs(out_V[p] - ref_V[p]);
+				if (!std::isfinite(aE) || !std::isfinite(aH) || !std::isfinite(aV))
+					REPORT_ERROR("RELION_CTF_REG_FAST=2 self-check FAILED: non-finite diagnostics");
+				const double rE = aE / std::max(1e-30, std::fabs(ref_E[p]));
+				const double rH = aH / std::max(1e-30, std::fabs(ref_H[p]));
+				const double rV = aV / std::max(1e-30, std::fabs(ref_V[p]));
+				const bool okE = (aE <= 1e-18 + 1e-10 * std::fabs(ref_E[p]));
+				const bool okH = (aH <= 1e-18 + 1e-10 * std::fabs(ref_H[p]));
+				const bool okV = (aV <= 1e-18 + 1e-10 * std::fabs(ref_V[p]));
+				if (!okE || !okH || !okV)
+				{
+					REPORT_ERROR("RELION_CTF_REG_FAST=2 self-check FAILED in computeStage1DefocusDiagnostics: rE="
+						+ std::to_string(rE) + " rH=" + std::to_string(rH) + " rV=" + std::to_string(rV));
+				}
+				max_rel = std::max(max_rel, std::max(rE, std::max(rH, rV)));
+			}
+			static std::atomic<int> diag_checks(0);
+			if (diag_checks.fetch_add(1, std::memory_order_relaxed) < 4)
+			{
+				std::cout << " [RELION_CTF_REG_FAST=2] PASS Stage1DefocusDiagnostics (pc=" << particle_count
+				          << ", max_rel=" << max_rel << ")" << std::endl;
+			}
+		}
+	}
+}
+
+void ModularCtfOptimisation::evaluateParticles1DCost(
+	const std::vector<double>& x,
+	const std::vector<double>& dzCandidates,
+	const std::vector<double>& activeAlpha,
+	std::vector<double>& outCost) const
+{
+	outCost.assign(particle_count, 0.0);
+	if (particle_count == 0) return;
+
+	if (static_cast<int>(dzCandidates.size()) != particle_count ||
+	    static_cast<int>(activeAlpha.size()) != particle_count)
+	{
+		REPORT_ERROR("ModularCtfOptimisation::evaluateParticles1DCost: vector size mismatch.");
+	}
+
+	const int fast_mode = getCtfRegFastMode();
+	bool gpu_done = false;
+
+#ifdef _CUDA_ENABLED
+	if (fast_mode >= 1 && gpuCtx != nullptr)
+	{
+		for (int p = 0; p < particle_count; p++)
+		{
+			double *dst = scratchGpuParams.data() + static_cast<size_t>(p) * CtfParamCount;
+			dst[Phase]               = readParam(Phase, x, p);
+			dst[Defocus]             = dzCandidates[p];
+			dst[Astigmatism1]        = readParam(Astigmatism1, x, p);
+			dst[Astigmatism2]        = readParam(Astigmatism2, x, p);
+			dst[SphericalAberration] = readParam(SphericalAberration, x, p);
+			dst[BFactor]             = readParam(BFactor, x, p);
+			dst[ScaleFactor]         = readParam(ScaleFactor, x, p);
+		}
+		if (cudaCtfRefineEvalDefocus1DCost(
+				gpuCtx, particle_count, scratchGpuParams.data(), scratchGpuOut.data()))
+		{
+			for (int p = 0; p < particle_count; p++)
+			{
+				if (activeAlpha[p] <= 0.0) continue;
+				double cost = scratchGpuOut[p];
+				if (hasDefocusPrior && p < static_cast<int>(priorAlpha.size()) && priorAlpha[p] > 0.0)
+				{
+					const double diff = dzCandidates[p] - priorDzPlane[p];
+					cost += 0.5 * priorAlpha[p] * diff * diff;
+				}
+				outCost[p] = cost;
+			}
+			gpu_done = true;
+		}
+	}
+#endif
+
+	if (!gpu_done)
+	{
+		if (compactP2.empty())
+		{
+			for (int p = 0; p < particle_count; p++)
+			{
+				if (activeAlpha[p] > 0.0 && !(*activeByGroup)[partOg[p]].pix_idx.empty())
+					REPORT_ERROR("ModularCtfOptimisation::evaluateParticles1DCost: GPU evaluation failed and host compact arrays are empty.");
+			}
+		}
+		#pragma omp parallel for schedule(static) num_threads(num_treads)
+		for (int p = 0; p < particle_count; p++)
+		{
+			if (activeAlpha[p] <= 0.0) continue;
+			const int og = partOg[p];
+			const ActivePixelsByGroup &ap = (*activeByGroup)[og];
+			const int n_act = static_cast<int>(ap.pix_idx.size());
+
+			const double ph = readParam(Phase, x, p);
+			const double a1 = readParam(Astigmatism1, x, p);
+			const double a2 = readParam(Astigmatism2, x, p);
+			const double cs = readParam(SphericalAberration, x, p);
+			const double bf = readParam(BFactor, x, p);
+			const double kf = readParam(ScaleFactor, x, p);
+
+			const double dz_p_a1 = dzCandidates[p] + a1;
+			const double dz_m_a1 = dzCandidates[p] - a1;
+			const bool bfZero = (bf == 0.0);
+			const bool hasAberr = ap.has_even_zernike;
+
+			const double *xu2 = ap.xu2.data();
+			const double *yu2 = ap.yu2.data();
+			const double *xy2 = ap.two_xuyu.data();
+			const double *u4  = ap.u4.data();
+			const double *goff = hasAberr ? ap.gamma_off.data() : nullptr;
+			const double *p2_arr = (n_act > 0) ? (compactP2.data() + partOffsets[p]) : nullptr;
+			const double *op_arr = (n_act > 0) ? (compactOP.data() + partOffsets[p]) : nullptr;
+
+			double e_sum = 0.0;
+			if (hasAberr)
+			{
+				if (bfZero)
+					e_sum = eval1DCostParticleCpu<true, true>(n_act, xu2, yu2, xy2, u4, goff, p2_arr, op_arr, ph, dz_p_a1, a2, dz_m_a1, cs, bf, kf);
+				else
+					e_sum = eval1DCostParticleCpu<true, false>(n_act, xu2, yu2, xy2, u4, goff, p2_arr, op_arr, ph, dz_p_a1, a2, dz_m_a1, cs, bf, kf);
+			}
+			else
+			{
+				if (bfZero)
+					e_sum = eval1DCostParticleCpu<false, true>(n_act, xu2, yu2, xy2, u4, goff, p2_arr, op_arr, ph, dz_p_a1, a2, dz_m_a1, cs, bf, kf);
+				else
+					e_sum = eval1DCostParticleCpu<false, false>(n_act, xu2, yu2, xy2, u4, goff, p2_arr, op_arr, ph, dz_p_a1, a2, dz_m_a1, cs, bf, kf);
+			}
+
+			double cost = e_sum + partO2Sum[p];
+			if (hasDefocusPrior && p < static_cast<int>(priorAlpha.size()) && priorAlpha[p] > 0.0)
+			{
+				const double diff = dzCandidates[p] - priorDzPlane[p];
+				cost += 0.5 * priorAlpha[p] * diff * diff;
+			}
+			outCost[p] = cost;
+		}
+	}
+
+	if (fast_mode == 2 && !compactP2.empty())
+	{
+		double max_rel = 0.0;
+		for (int p = 0; p < particle_count; p++)
+		{
+			if (activeAlpha[p] <= 0.0) continue;
+			const double ref = evaluateParticle1DCost(p, x, dzCandidates[p]);
+			const double ad = std::fabs(outCost[p] - ref);
+			const double rel = ad / std::max(1e-30, std::fabs(ref));
+			if (!std::isfinite(ad) || ad > 1e-18 + 1e-10 * std::fabs(ref))
+			{
+				REPORT_ERROR("RELION_CTF_REG_FAST=2 self-check FAILED in evaluateParticles1DCost: max_rel=" + std::to_string(rel));
+			}
+			if (rel > max_rel) max_rel = rel;
+		}
+		static std::atomic<int> cost1d_checks(0);
+		if (cost1d_checks.fetch_add(1, std::memory_order_relaxed) < 4)
+		{
+			std::cout << " [RELION_CTF_REG_FAST=2] PASS evaluateParticles1DCost (pc=" << particle_count
+			          << ", gpu=" << (gpu_done ? 1 : 0) << ", max_rel=" << max_rel << ")" << std::endl;
+		}
 	}
 }
 

@@ -2,15 +2,20 @@ cff-version: 1.2.0
 title: "RELION-5 Neon: Performance-Optimized Fork of RELION 5.1.1"
 message: "If you use RELION-5 Neon in your research, please cite upstream RELION, any companion tools used in your workflow, and this repository."
 type: software
-version: "5.0.0"
-date-released: "2026-12-18"
+version: "5.0.4"
+date-released: "2026-12-21"
 license: GPL-2.0-or-later
 repository-code: "https://github.com/LabBMH/relion-5-neon"
+identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25421024"
+    description: "Open public benchmark & Gold-Standard validation archive (Concept DOI; always resolves to the latest version)"
 authors:
   - family-names: "Unseld"
     given-names: "Ole"
     email: "ole.unseld@ki.se"
-    affiliation: "LabBMH"
+    affiliation: "LabBMH, Karolinska Institutet"
+    orcid: "https://orcid.org/0009-0007-5462-0984"
 keywords:
   - cryo-EM
   - single-particle analysis

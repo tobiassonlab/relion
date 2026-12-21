@@ -27,7 +27,11 @@ static inline bool d10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, Optimisati
 		return false;
 	if ((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc)
 		return false;
-	if (sp.nr_images != 1 || baseMLO->do_skip_align || baseMLO->mymodel.nr_bodies != 1 || ibody != 0)
+	if (sp.nr_images != 1 || baseMLO->do_skip_align)
+		return false;
+	if (baseMLO->mymodel.nr_bodies != 1 && getMultibodyGpuOptMode() <= 0)
+		return false;
+	if (baseMLO->mymodel.nr_bodies == 1 && ibody != 0)
 		return false;
 	if (accMLO->dataIs3D || op.is_tomo || sp.itrans_min != 0)
 		return false;
@@ -57,7 +61,8 @@ static inline void d10BuildCoarsePriors(
 		AccPtr<XFLOAT> &pdf_orientation,
 		AccPtr<bool>   &pdf_orientation_zeros,
 		AccPtr<XFLOAT> &pdf_offset,
-		AccPtr<bool>   &pdf_offset_zeros)
+		AccPtr<bool>   &pdf_offset_zeros,
+		int ibody = 0)
 {
 	const size_t n_ori = (size_t)(sp.iclass_max - sp.iclass_min + 1) * (size_t)sp.nr_dir * (size_t)sp.nr_psi;
 	const size_t n_off = (size_t)(sp.iclass_max - sp.iclass_min + 1) * (size_t)sp.nr_trans;
@@ -151,15 +156,20 @@ static inline void d10BuildCoarsePriors(
 	}
 	else
 	{
-		my_sigma2_offset_x = my_sigma2_offset_y = my_sigma2_offset_z = baseMLO->mymodel.sigma2_offset;
+		my_sigma2_offset_x = my_sigma2_offset_y = my_sigma2_offset_z = (baseMLO->mymodel.nr_bodies > 1) ?
+			baseMLO->mymodel.sigma_offset_bodies[ibody] * baseMLO->mymodel.sigma_offset_bodies[ibody] : baseMLO->mymodel.sigma2_offset;
 	}
-	const RFLOAT old_offset_x = XX(op.old_offset);
-	const RFLOAT old_offset_y = YY(op.old_offset);
-	const RFLOAT old_offset_z = accMLO->shiftsIs3D ? ZZ(op.old_offset) : (RFLOAT)0.;
+	const RFLOAT old_offset_x = (baseMLO->mymodel.nr_bodies > 1) ? (RFLOAT)0. : XX(op.old_offset);
+	const RFLOAT old_offset_y = (baseMLO->mymodel.nr_bodies > 1) ? (RFLOAT)0. : YY(op.old_offset);
+	const RFLOAT old_offset_z = (baseMLO->mymodel.nr_bodies > 1) ? (RFLOAT)0. : (accMLO->shiftsIs3D ? ZZ(op.old_offset) : (RFLOAT)0.);
 	for (unsigned long exp_iclass = sp.iclass_min; exp_iclass <= sp.iclass_max; exp_iclass++)
 	{
 		RFLOAT myprior_x(0.), myprior_y(0.), myprior_z(0.);
-		if (baseMLO->mymodel.ref_dim == 2 && !baseMLO->do_helical_refine)
+		if (baseMLO->mymodel.nr_bodies > 1)
+		{
+			myprior_x = myprior_y = myprior_z = 0.;
+		}
+		else if (baseMLO->mymodel.ref_dim == 2 && !baseMLO->do_helical_refine)
 		{
 			myprior_x = XX(baseMLO->mymodel.prior_offset_class[exp_iclass]);
 			myprior_y = YY(baseMLO->mymodel.prior_offset_class[exp_iclass]);
@@ -229,7 +239,8 @@ static inline bool h7s10Eligible(MlOptimiser *baseMLO, MlClass *accMLO, Optimisa
 	if (baseMLO->shouldUseDeepJointPPS())
 		return false;
 #endif
-	return !accMLO->dataIs3D && sp.nr_images == 1 && !op.is_tomo && baseMLO->mymodel.nr_bodies == 1 &&
+	return !accMLO->dataIs3D && sp.nr_images == 1 && !op.is_tomo &&
+		(baseMLO->mymodel.nr_bodies == 1 || getMultibodyGpuOptMode() > 0) &&
 		!baseMLO->do_helical_refine && !((baseMLO->iter == 1 && baseMLO->do_firstiter_cc) || baseMLO->do_always_cc) &&
 		!baseMLO->mydata.obsModel.hasOddZernike && !baseMLO->mydata.obsModel.hasMultipleMtfs &&
 		!(baseMLO->has_converged && baseMLO->do_use_reconstruct_images) && baseMLO->do_map;
@@ -268,6 +279,8 @@ static inline void h7s10EnsureHost(OptimisationParamters &op)
 	MultidimArray<Complex > *dst[2] = { &op.Fimg.at(0), &op.Fimg_nomask.at(0) };
 	for (int k = 0; k < 2; k++)
 	{
+		if (src[k]->getHostPtr() == NULL)
+			src[k]->hostAlloc();
 		src[k]->cpToHost();
 		src[k]->streamSync();
 		MultidimArray<Complex > &o = *dst[k];
@@ -766,6 +779,10 @@ void getFourierTransformsAndCtfs(long int part_id,
 
     for (int img_id = 0; img_id < sp.nr_images; img_id++)
 	{
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+		if (img_id == 0)
+			op.s10.reset();
+#endif
 		CTIC(accMLO->timer,"init");
 		MultidimArray<Complex > Fimg;
 		MultidimArray<Complex > Faux;
@@ -1161,6 +1178,103 @@ void getFourierTransformsAndCtfs(long int part_id,
 #endif
 #endif
 
+#ifdef _CUDA_ENABLED
+                const int pipe_opt_mode = getVdamPipeOptMode();
+                if (pipe_opt_mode > 0)
+                {
+                    if (pipe_opt_mode == 2)
+                    {
+                        static std::atomic<int> bg_checked(0);
+                        const int cidx = bg_checked.fetch_add(1, std::memory_order_relaxed);
+                        if (cidx < 8)
+                        {
+                            // End-to-end live self-check: compare actual masked d_img output of
+                            // cuda_kernel_cosineFilterFromSums against reference cosineFilter(bg_ref)
+                            const XFLOAT s_ref  = AccUtilities::getSumOnDevice<XFLOAT>(softMaskSum);
+                            const XFLOAT sb_ref = AccUtilities::getSumOnDevice<XFLOAT>(softMaskSum_bg);
+                            const RFLOAT bg_ref = (s_ref > (XFLOAT)0.0) ? ((RFLOAT)sb_ref / (RFLOAT)s_ref) : (RFLOAT)0.0;
+
+                            AccDataTypes::Image<XFLOAT> ref_img(d_img.getx(), d_img.gety(), d_img.getz(), ptrFactory);
+                            ref_img.setStream(d_img.getStream());
+                            ref_img.allAlloc();
+                            HANDLE_ERROR(cudaMemcpyAsync(~ref_img, ~d_img, d_img.getxyz() * sizeof(XFLOAT),
+                                                         cudaMemcpyDeviceToDevice, d_img.getStream()));
+
+                            if (baseMLO->do_zero_mask)
+                                RandomImage.setAccPtr(d_img);
+                            AccUtilities::cosineFilter(
+                                ref_img,
+                                baseMLO->do_zero_mask,
+                                RandomImage,
+                                radius,
+                                radius_p,
+                                cosine_width,
+                                bg_ref);
+
+                            AccUtilities::cosineFilterFromSums(
+                                d_img,
+                                baseMLO->do_zero_mask,
+                                RandomImage,
+                                radius,
+                                radius_p,
+                                cosine_width,
+                                softMaskSum,
+                                softMaskSum_bg);
+
+                            LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+                            if (d_img.getHostPtr() == NULL)
+                                d_img.hostAlloc();
+                            d_img.cpToHost();
+                            ref_img.cpToHost();
+                            d_img.streamSync();
+
+                            double max_abs = 0.0, max_ref = 1.0;
+                            const size_t nvox = d_img.getxyz();
+                            for (size_t vi = 0; vi < nvox; vi++)
+                            {
+                                const double gv = (double)d_img[vi];
+                                const double rv = (double)ref_img[vi];
+                                const double ad = std::fabs(gv - rv);
+                                if (std::fabs(rv) > max_ref) max_ref = std::fabs(rv);
+                                if (ad > max_abs) max_abs = ad;
+                                if (!std::isfinite(ad))
+                                {
+                                    REPORT_ERROR("RELION_VDAM_PIPE_OPT=2 self-check FAILED: non-finite diff in cosineFilterFromSums");
+                                }
+                            }
+                            if (max_abs > 1e-4 * max_ref)
+                            {
+                                REPORT_ERROR("RELION_VDAM_PIPE_OPT=2 self-check FAILED in cosineFilterFromSums: max_abs="
+                                    + std::to_string(max_abs) + " max_ref=" + std::to_string(max_ref));
+                            }
+                            if (cidx == 7)
+                                std::cout << " [RELION_VDAM_PIPE_OPT=2] PASS: verified 8 end-to-end cosineFilterFromSums images (max_rel_err="
+                                          << (max_abs / max_ref) << ")" << std::endl;
+
+                            CTOC(accMLO->timer,"applyMask");
+                            goto after_apply_mask;
+                        }
+                    }
+
+                    //avoid kernel-calls warning about null-pointer for RandomImage
+                    if (baseMLO->do_zero_mask)
+                        RandomImage.setAccPtr(d_img);
+
+                    AccUtilities::cosineFilterFromSums(
+                        d_img,
+                        baseMLO->do_zero_mask,
+                        RandomImage,
+                        radius,
+                        radius_p,
+                        cosine_width,
+                        softMaskSum,
+                        softMaskSum_bg);
+
+                    LAUNCH_PRIVATE_ERROR(cudaGetLastError(),accMLO->errorStatus);
+                    CTOC(accMLO->timer,"applyMask");
+                    goto after_apply_mask;
+                }
+#endif
                 // Finalize the background value
                 bg_val = (RFLOAT) AccUtilities::getSumOnDevice<XFLOAT>(softMaskSum_bg) /
                     (RFLOAT) AccUtilities::getSumOnDevice<XFLOAT>(softMaskSum);
@@ -1194,6 +1308,9 @@ void getFourierTransformsAndCtfs(long int part_id,
 #endif
 
             CTOC(accMLO->timer,"applyMask");
+#ifdef _CUDA_ENABLED
+            after_apply_mask:;
+#endif
         }
 
         // ------------------------------------------------------------------------------------------
@@ -1475,6 +1592,13 @@ void getFourierTransformsAndCtfs(long int part_id,
 		// Correct images and CTFs by Multiplicity, if required, and store it
 		if ( NZYXSIZE(FstMulti) > 0 )
 		{
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+			if (h7s10::get(op.s10) != NULL)
+			{
+				h7s10EnsureHost(op);
+				op.s10.reset();
+			}
+#endif
 			baseMLO->applySubtomoCorrection(op.Fimg.at(img_id), op.Fimg_nomask.at(img_id), op.Fctf.at(img_id), FstMulti);
 			op.FstMulti = FstMulti;
 		}
@@ -1483,16 +1607,24 @@ void getFourierTransformsAndCtfs(long int part_id,
 		if (baseMLO->mymodel.nr_bodies > 1)
 		{
 			MultidimArray<Complex> Fsum_obody;
-			Fsum_obody.initZeros(Fimg);
 			if (use_mb_cache && mb_cache->slices.size() < baseMLO->mymodel.PPref.size())
 				mb_cache->slices.resize(baseMLO->mymodel.PPref.size());
 
 			// I72-G1 (adapted from genisvalentin/relion): GPU other-body projection sum using
 			// Neon's zero-VRAM mdlComplexPoint texture when all needed projectors are on GPU.
+			// v5.0.4 RELION_MULTIBODY_GPU_OPT: when eligible, keep the entire obody_sum -> CTF ->
+			// window-up -> cuFFT -> zero-sync cosineFilterFromSums -> cuFFT -> window-down ->
+			// subtract -> FP64 shift pipeline resident in a persistent per-(thread, device) workspace
+			// with a single stream sync at the end.
 			bool i72g_done = false;
+			bool mb_fused_done = false;
+			bool mb_do_self_check = false;
 			int i72g_mode = 0;
 			MultidimArray<Complex> i72g_gpu;
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION) && !defined(PROJECTOR_NO_TEXTURES) && defined(RELION_CUDA_FLOAT2_TEX)
+			const int mb_opt_mode = getMultibodyGpuOptMode();
+			MultidimArray<Complex> mb_chk_orig_Fimg, mb_chk_orig_Fimg_nomask;
+			MultidimArray<Complex> mb_chk_gpu_Fimg, mb_chk_gpu_Fimg_nomask;
 			i72g_mode = i72g::mode();
 			if (i72g_mode != 0 && !op.is_tomo && !accMLO->shiftsIs3D && Fimg.getDim() == 2 && sizeof(RFLOAT) == sizeof(double))
 			{
@@ -1517,43 +1649,23 @@ void getFourierTransformsAndCtfs(long int part_id,
 					Abody = baseMLO->mydata.obsModel.applyScaleDifference(Abody, optics_group, baseMLO->mymodel.ori_size, baseMLO->mymodel.pixel_size);
 					int oobody = DIRECT_A2D_ELEM(baseMLO->mymodel.pointer_body_overlap, ibody, obody);
 					if (B.n >= i72g::MAXB || oobody < 0 ||
-					    oobody >= (int)baseMLO->mymodel.PPref.size())
+					    oobody >= (int)baseMLO->mymodel.PPref.size() ||
+					    oobody >= (int)accMLO->bundle->projectors.size())
 					{
 						ok = false;
 						break;
 					}
 					const Projector &P = baseMLO->mymodel.PPref[oobody];
-					if (P.interpolator != TRILINEAR || P.data_dim != 2 || P.ref_dim != 3)
-					{
-						ok = false;
-						break;
-					}
-					// The projector is on the device either as a texture (body projectors; overlap variants when
-					// RELION_I103_OVERLAP_UPLOAD=2/3) or as an I103 compact copy (overlap variants, default).
-					cudaTextureObject_t tex = 0;
-					if (oobody < (int)accMLO->bundle->projectors.size())
-					{
-						const AccProjector &D = accMLO->bundle->projectors[oobody];
-						if (D.i72CplxTex() != 0 && D.i72X() == (int)XSIZE(P.data) && D.i72Y() == (int)YSIZE(P.data) &&
-						    D.i72Z() == (int)ZSIZE(P.data) && D.i72InitY() == (int)STARTINGY(P.data) &&
-						    D.i72InitZ() == (int)STARTINGZ(P.data))
-							tex = D.i72CplxTex();
-					}
-					const MlDeviceBundle::I103Packed *pk = accMLO->bundle->i103Packed(oobody);
-					if (pk != NULL && (pk->xdim != (int)XSIZE(P.data) || pk->ydim != (int)YSIZE(P.data) ||
-					                   pk->zdim != (int)ZSIZE(P.data) || pk->yinit != (int)STARTINGY(P.data) ||
-					                   pk->zinit != (int)STARTINGZ(P.data)))
-						pk = NULL;
-					if (tex == 0 && pk == NULL)
+					const AccProjector &D = accMLO->bundle->projectors[oobody];
+					if (P.interpolator != TRILINEAR || P.data_dim != 2 || P.ref_dim != 3 ||
+					    D.i72CplxTex() == 0 || D.i72X() != (int)XSIZE(P.data) || D.i72Y() != (int)YSIZE(P.data) ||
+					    D.i72Z() != (int)ZSIZE(P.data) || D.i72InitY() != (int)STARTINGY(P.data) ||
+					    D.i72InitZ() != (int)STARTINGZ(P.data))
 					{
 						ok = false;
 						break;
 					}
 					i72g::Body &b = B.b[B.n++];
-					b.cplx = tex;
-					b.pk = (pk != NULL) ? pk->d : NULL;
-					b.pkOff = (pk != NULL) ? pk->off : NULL;
-					b.pkLen = (pk != NULL) ? pk->len : NULL;
 					if (MAT_XSIZE(Abody) == 3 && MAT_YSIZE(Abody) == 3)
 					{
 						// Match Projector::computeScaledAinv3x2 bit-for-bit
@@ -1585,6 +1697,7 @@ void getFourierTransformsAndCtfs(long int part_id,
 					b.rmax2 = (double)(r_max_ref * r_max_ref);
 					b.re = 0;
 					b.im = 0;
+					b.cplx = D.i72CplxTex();
 					b.xdim = XSIZE(P.data); b.ydim = YSIZE(P.data); b.zdim = ZSIZE(P.data);
 					b.yinit = STARTINGY(P.data); b.zinit = STARTINGZ(P.data);
 					Matrix1D<RFLOAT> other_projected_com(2);
@@ -1604,50 +1717,221 @@ void getFourierTransformsAndCtfs(long int part_id,
 				}
 				if (ok)
 				{
-					const int Y = YSIZE(Fsum_obody), X = XSIZE(Fsum_obody);
-					MultidimArray<Complex> &dst = (i72g_mode >= 2) ? i72g_gpu : Fsum_obody;
-					if (i72g_mode >= 2)
-						i72g_gpu.initZeros(Fimg);
-					AccPtr<double> d = ptrFactory.make<double>((size_t)2 * Y * X);
-					d.setHostPtr((double *)MULTIDIM_ARRAY(dst));
-					d.deviceAlloc();
-					const int nthr = 128;
-					i72g::obody_sum<<<(Y * X + nthr - 1) / nthr, nthr, 0, d.getStream()>>>(~d, Y, X, B);
-					LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
-					d.cpToHost();
-					d.streamSync();
-					// I103 diagnostic (RELION_I103_OVERLAP_UPLOAD=3): the same sum from the texture copies of the
-					// overlap projectors, compared bit for bit with the compact-copy sum used above.
-					if (MlDeviceBundle::i103Mode() == 3)
+					const int Y = (int)YSIZE(Fimg), X = (int)XSIZE(Fimg);
+					const long int full_size_mb_f = (long int)baseMLO->image_full_size[optics_group];
+					const bool no_aberr_mtf = !baseMLO->do_ctf_correction ||
+						(!baseMLO->mydata.obsModel.hasOddZernikeForGroup(optics_group) &&
+						 !baseMLO->mydata.obsModel.hasMultipleMtfs);
+					h7s10::ParticleData *mb_s10 = (img_id == 0) ? h7s10::get(op.s10) : NULL;
+					const bool mb_use_s10 = (mb_s10 != NULL && mb_s10->ready() &&
+					                         mb_s10->cy == Y && mb_s10->cx == X);
+					const bool can_fuse = (mb_opt_mode > 0 && i72g_mode == 1 &&
+					                       !accMLO->dataIs3D &&
+					                       (full_size_mb_f % 2 == 0) && (Y % 2 == 0) &&
+					                       (Y <= full_size_mb_f) && (X == Y / 2 + 1) &&
+					                       (full_size_mb_f == (long int)accMLO->transformer1.xSize) &&
+					                       (full_size_mb_f == (long int)accMLO->transformer1.ySize) &&
+					                       (std::getenv("RELION_CPU_MB_MASK") == NULL) &&
+					                       no_aberr_mtf &&
+					                       (mb_use_s10 ||
+					                        ((size_t)NZYXSIZE(op.Fimg.at(img_id)) == (size_t)Y * (size_t)X &&
+					                         (size_t)NZYXSIZE(op.Fimg_nomask.at(img_id)) == (size_t)Y * (size_t)X &&
+					                         (!baseMLO->do_ctf_correction || (size_t)NZYXSIZE(Fctf_ref) == (size_t)Y * (size_t)X))));
+					i72g::MbSubWorkspace *ws = can_fuse
+						? i72g::mbSubWorkspace(accMLO->device_id, (size_t)Y * (size_t)X, SOFTMASK_BLOCK_SIZE)
+						: NULL;
+					if (ws != NULL)
 					{
-						i72g::Bodies Bt = B;
-						bool both = false;
-						for (int k = 0; k < Bt.n; k++)
-							if (Bt.b[k].pk != NULL && Bt.b[k].cplx != 0)
-							{
-								Bt.b[k].pk = NULL;
-								both = true;
-							}
-						if (both)
+						if (mb_opt_mode == 2)
 						{
-							std::vector<double> ht((size_t)2 * Y * X);
-							AccPtr<double> dt = ptrFactory.make<double>((size_t)2 * Y * X);
-							dt.setHostPtr(ht.data());
-							dt.deviceAlloc();
-							i72g::obody_sum<<<(Y * X + nthr - 1) / nthr, nthr, 0, dt.getStream()>>>(~dt, Y, X, Bt);
-							LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
-							dt.cpToHost();
-							dt.streamSync();
-							MlDeviceBundle::i103CheckCount(std::memcmp(ht.data(), MULTIDIM_ARRAY(dst), ht.size() * sizeof(double)) == 0);
+							static std::atomic<int> mb_chk_cnt(0);
+							if (mb_chk_cnt.fetch_add(1) < 16)
+							{
+								mb_do_self_check = true;
+								if (mb_use_s10)
+									h7s10EnsureHost(op);
+								mb_chk_orig_Fimg = op.Fimg.at(img_id);
+								mb_chk_orig_Fimg_nomask = op.Fimg_nomask.at(img_id);
+							}
 						}
+						const cudaStream_t mb_stream = accMLO->transformer1.fouriers.getStream();
+						const size_t nyx = (size_t)Y * (size_t)X;
+						const int nthr = 128;
+						const int nblk = (int)((nyx + (size_t)nthr - 1) / (size_t)nthr);
+						const int Xf = (int)accMLO->transformer1.xFSize;
+						const int Yf = (int)accMLO->transformer1.yFSize;
+
+						if (mb_use_s10)
+						{
+							if (mb_s10->fctf->getStream() != mb_stream)
+								HANDLE_ERROR(cudaStreamSynchronize(mb_s10->fctf->getStream()));
+							if (mb_s10->fimg->getStream() != mb_stream)
+								HANDLE_ERROR(cudaStreamSynchronize(mb_s10->fimg->getStream()));
+							if (mb_s10->fimgNomask->getStream() != mb_stream)
+								HANDLE_ERROR(cudaStreamSynchronize(mb_s10->fimgNomask->getStream()));
+						}
+
+						i72g::obody_sum<<<nblk, nthr, 0, mb_stream>>>(ws->d_Fsum, Y, X, B);
+						LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+
+						if (!mb_use_s10)
+						{
+							if (baseMLO->do_ctf_correction)
+							{
+								HANDLE_ERROR(cudaMemcpyAsync(ws->d_Fctf, (const double *)MULTIDIM_ARRAY(Fctf_ref),
+								                             nyx * sizeof(double), cudaMemcpyHostToDevice, mb_stream));
+							}
+							HANDLE_ERROR(cudaMemcpyAsync(ws->d_Fimg, (const double *)MULTIDIM_ARRAY(op.Fimg.at(img_id)),
+							                             2 * nyx * sizeof(double), cudaMemcpyHostToDevice, mb_stream));
+							HANDLE_ERROR(cudaMemcpyAsync(ws->d_Fimg_nomask, (const double *)MULTIDIM_ARRAY(op.Fimg_nomask.at(img_id)),
+							                             2 * nyx * sizeof(double), cudaMemcpyHostToDevice, mb_stream));
+						}
+
+						if (Xf > X)
+						{
+							HANDLE_ERROR(cudaMemsetAsync(~accMLO->transformer1.fouriers, 0,
+							                             accMLO->transformer1.fouriers.getSize() * sizeof(ACCCOMPLEX), mb_stream));
+						}
+						const double *d_ctf_ptr = baseMLO->do_ctf_correction
+							? (mb_use_s10 ? (const double *)~(*mb_s10->fctf) : (const double *)ws->d_Fctf)
+							: NULL;
+						i72g::k_mbCtfSignWindowUp<<<nblk, nthr, 0, mb_stream>>>(
+								ws->d_Fsum,
+								d_ctf_ptr,
+								(float2 *)~accMLO->transformer1.fouriers,
+								Y, X, Yf, Xf);
+						LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+
+						accMLO->transformer1.backward();
+
+						AccDataTypes::Image<XFLOAT> d_sub_img((int)full_size_mb_f, (int)full_size_mb_f, ptrFactory);
+						d_sub_img.setDevicePtr(~accMLO->transformer1.reals);
+						d_sub_img.setStream(mb_stream);
+
+						XFLOAT sub_cw = (XFLOAT)baseMLO->width_mask_edge;
+						XFLOAT sub_radius = (XFLOAT)my_mask_radius;
+						if (sub_radius < (XFLOAT)0.)
+							sub_radius = (XFLOAT)full_size_mb_f / (XFLOAT)2.;
+						XFLOAT sub_radius_p = sub_radius + sub_cw;
+
+						AccPtr<XFLOAT> subSum = ptrFactory.make<XFLOAT>((size_t)SOFTMASK_BLOCK_SIZE);
+						AccPtr<XFLOAT> subSumBg = ptrFactory.make<XFLOAT>((size_t)SOFTMASK_BLOCK_SIZE);
+						subSum.setDevicePtr(ws->d_subSum);
+						subSumBg.setDevicePtr(ws->d_subSumBg);
+						subSum.setStream(mb_stream);
+						subSumBg.setStream(mb_stream);
+						HANDLE_ERROR(cudaMemsetAsync(ws->d_subSum, 0, (size_t)SOFTMASK_BLOCK_SIZE * sizeof(float), mb_stream));
+						HANDLE_ERROR(cudaMemsetAsync(ws->d_subSumBg, 0, (size_t)SOFTMASK_BLOCK_SIZE * sizeof(float), mb_stream));
+
+						AccUtilities::softMaskBackgroundValue(d_sub_img, sub_radius, sub_radius_p, sub_cw, subSum, subSumBg);
+						LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+
+						AccUtilities::cosineFilterFromSums(d_sub_img, true, d_sub_img, sub_radius, sub_radius_p, sub_cw, subSum, subSumBg);
+						LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+
+						accMLO->transformer1.forward();
+
+						const double oridim_s = (double)full_size_mb_f;
+						const double xs_ib = (double)XX(my_refined_ibody_offset) / (-oridim_s);
+						const double ys_ib = (double)YY(my_refined_ibody_offset) / (-oridim_s);
+						const int noshift_ib = (ABS(xs_ib) < XMIPP_EQUAL_ACCURACY && ABS(ys_ib) < XMIPP_EQUAL_ACCURACY) ? 1 : 0;
+						const float inv_real_size = (float)(1.0 / (double)accMLO->transformer1.reals.getSize());
+
+						if (mb_use_s10)
+						{
+							i72g::k_mbWindowDownSubShiftF32<<<nblk, nthr, 0, mb_stream>>>(
+									(const float2 *)~accMLO->transformer1.fouriers,
+									Yf, Xf, inv_real_size,
+									ws->d_Fsum,
+									(float2 *)~(*mb_s10->fimg),
+									(float2 *)~(*mb_s10->fimgNomask),
+									Y, X,
+									baseMLO->do_reconstruct_subtracted_bodies ? 1 : 0,
+									xs_ib, ys_ib, noshift_ib);
+							LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+							mb_s10->fimg->setStream(mb_stream);
+							mb_s10->fimgNomask->setStream(mb_stream);
+							mb_s10->fctf->setStream(mb_stream);
+							mb_s10->hostValid = false;
+							// Zero D2H and zero streamSync on normal fast path!
+							if (mb_do_self_check)
+							{
+								h7s10EnsureHost(op);
+								mb_chk_gpu_Fimg = op.Fimg.at(img_id);
+								mb_chk_gpu_Fimg_nomask = op.Fimg_nomask.at(img_id);
+								op.Fimg.at(img_id) = mb_chk_orig_Fimg;
+								op.Fimg_nomask.at(img_id) = mb_chk_orig_Fimg_nomask;
+							}
+						}
+						else
+						{
+							i72g::k_mbWindowDownSubShift<<<nblk, nthr, 0, mb_stream>>>(
+									(const float2 *)~accMLO->transformer1.fouriers,
+									Yf, Xf, inv_real_size,
+									ws->d_Fsum, ws->d_Fimg, ws->d_Fimg_nomask,
+									Y, X,
+									baseMLO->do_reconstruct_subtracted_bodies ? 1 : 0,
+									xs_ib, ys_ib, noshift_ib);
+							LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+
+							HANDLE_ERROR(cudaMemcpyAsync((double *)MULTIDIM_ARRAY(op.Fimg.at(img_id)), ws->d_Fimg,
+							                             2 * nyx * sizeof(double), cudaMemcpyDeviceToHost, mb_stream));
+							HANDLE_ERROR(cudaMemcpyAsync((double *)MULTIDIM_ARRAY(op.Fimg_nomask.at(img_id)), ws->d_Fimg_nomask,
+							                             2 * nyx * sizeof(double), cudaMemcpyDeviceToHost, mb_stream));
+							HANDLE_ERROR(cudaStreamSynchronize(mb_stream));
+							if (mb_do_self_check)
+							{
+								mb_chk_gpu_Fimg = op.Fimg.at(img_id);
+								mb_chk_gpu_Fimg_nomask = op.Fimg_nomask.at(img_id);
+								op.Fimg.at(img_id) = mb_chk_orig_Fimg;
+								op.Fimg_nomask.at(img_id) = mb_chk_orig_Fimg_nomask;
+							}
+						}
+
+						i72g_done = true;
+						mb_fused_done = true;
 					}
-					i72g_done = true;
+					else
+					{
+						Fsum_obody.initZeros(Fimg);
+						MultidimArray<Complex> &dst = (i72g_mode >= 2) ? i72g_gpu : Fsum_obody;
+						if (i72g_mode >= 2)
+							i72g_gpu.initZeros(Fimg);
+						AccPtr<double> d = ptrFactory.make<double>((size_t)2 * Y * X);
+						d.setHostPtr((double *)MULTIDIM_ARRAY(dst));
+						d.deviceAlloc();
+						const int nthr = 128;
+						i72g::obody_sum<<<(Y * X + nthr - 1) / nthr, nthr, 0, d.getStream()>>>(~d, Y, X, B);
+						LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
+						d.cpToHost();
+						d.streamSync();
+						i72g_done = true;
+					}
 				}
 				i72g::count(i72g_done);
 			}
 #endif
 
-			if (!i72g_done || i72g_mode >= 2)
+			if (!mb_fused_done
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION) && !defined(PROJECTOR_NO_TEXTURES) && defined(RELION_CUDA_FLOAT2_TEX)
+			    || mb_do_self_check
+#endif
+			   )
+			{
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+			if (!mb_fused_done && h7s10::get(op.s10) != NULL)
+			{
+				h7s10EnsureHost(op);
+				op.s10.reset();
+			}
+#endif
+			if (NZYXSIZE(Fsum_obody) != NZYXSIZE(Fimg))
+				Fsum_obody.initZeros(Fimg);
+			if (!i72g_done || i72g_mode >= 2
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION) && !defined(PROJECTOR_NO_TEXTURES) && defined(RELION_CUDA_FLOAT2_TEX)
+			    || mb_do_self_check
+#endif
+			   )
 			for (int obody = 0; obody < baseMLO->mymodel.nr_bodies; obody++)
 			{
 				if (obody != ibody) // Only subtract if other body is not this body....
@@ -1853,12 +2137,19 @@ void getFourierTransformsAndCtfs(long int part_id,
 				AccUtilities::softMaskBackgroundValue(d_sub_img, sub_radius, sub_radius_p, sub_cw, subSum, subSumBg);
 				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 
-				const XFLOAT sub_sum_w = AccUtilities::getSumOnDevice<XFLOAT>(subSum);
-				const XFLOAT sub_bg = (sub_sum_w > (XFLOAT)0.)
-						? (AccUtilities::getSumOnDevice<XFLOAT>(subSumBg) / sub_sum_w)
-						: (XFLOAT)0.;
+				if (getMultibodyGpuOptMode() > 0 && !mb_do_self_check)
+				{
+					AccUtilities::cosineFilterFromSums(d_sub_img, true, d_sub_img, sub_radius, sub_radius_p, sub_cw, subSum, subSumBg);
+				}
+				else
+				{
+					const XFLOAT sub_sum_w = AccUtilities::getSumOnDevice<XFLOAT>(subSum);
+					const XFLOAT sub_bg = (sub_sum_w > (XFLOAT)0.)
+							? (AccUtilities::getSumOnDevice<XFLOAT>(subSumBg) / sub_sum_w)
+							: (XFLOAT)0.;
 
-				AccUtilities::cosineFilter(d_sub_img, true, d_sub_img, sub_radius, sub_radius_p, sub_cw, sub_bg);
+					AccUtilities::cosineFilter(d_sub_img, true, d_sub_img, sub_radius, sub_radius_p, sub_cw, sub_bg);
+				}
 				LAUNCH_PRIVATE_ERROR(cudaGetLastError(), accMLO->errorStatus);
 
 				accMLO->transformer1.forward();
@@ -1920,6 +2211,45 @@ void getFourierTransformsAndCtfs(long int part_id,
 			shiftImageInFourierTransform(op.Fimg_nomask.at(img_id), op.Fimg_nomask.at(img_id), (RFLOAT)baseMLO->image_full_size[optics_group],
 					XX(my_refined_ibody_offset), YY(my_refined_ibody_offset),
                     (accMLO->shiftsIs3D) ? ZZ(my_refined_ibody_offset) : 0);
+			} // end if (!mb_fused_done || mb_do_self_check)
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION) && !defined(PROJECTOR_NO_TEXTURES) && defined(RELION_CUDA_FLOAT2_TEX)
+			if (mb_do_self_check)
+			{
+				const size_t n_el = (size_t)NZYXSIZE(op.Fimg.at(img_id));
+				const Complex *ref_m = MULTIDIM_ARRAY(op.Fimg.at(img_id));
+				const Complex *gpu_m = MULTIDIM_ARRAY(mb_chk_gpu_Fimg);
+				const Complex *ref_u = MULTIDIM_ARRAY(op.Fimg_nomask.at(img_id));
+				const Complex *gpu_u = MULTIDIM_ARRAY(mb_chk_gpu_Fimg_nomask);
+				double max_ref_m = 0., max_diff_m = 0., max_ref_u = 0., max_diff_u = 0.;
+				bool all_finite = true;
+				for (size_t k = 0; k < n_el; k++)
+				{
+					if (!std::isfinite((double)gpu_m[k].real) || !std::isfinite((double)gpu_m[k].imag) ||
+					    !std::isfinite((double)gpu_u[k].real) || !std::isfinite((double)gpu_u[k].imag))
+					{
+						all_finite = false;
+						break;
+					}
+					max_ref_m  = std::fmax(max_ref_m,  std::fmax(std::fabs((double)ref_m[k].real), std::fabs((double)ref_m[k].imag)));
+					max_diff_m = std::fmax(max_diff_m, std::fmax(std::fabs((double)gpu_m[k].real - (double)ref_m[k].real),
+					                                             std::fabs((double)gpu_m[k].imag - (double)ref_m[k].imag)));
+					max_ref_u  = std::fmax(max_ref_u,  std::fmax(std::fabs((double)ref_u[k].real), std::fabs((double)ref_u[k].imag)));
+					max_diff_u = std::fmax(max_diff_u, std::fmax(std::fabs((double)gpu_u[k].real - (double)ref_u[k].real),
+					                                             std::fabs((double)gpu_u[k].imag - (double)ref_u[k].imag)));
+				}
+				const double rel_m = (max_ref_m > 0.) ? (max_diff_m / max_ref_m) : max_diff_m;
+				const double rel_u = (max_ref_u > 0.) ? (max_diff_u / max_ref_u) : max_diff_u;
+				const bool ok_chk = all_finite && (rel_m < 5e-4) && (rel_u < 5e-4);
+				std::fprintf(stderr, "[RELION_MULTIBODY_GPU_OPT=2] part=%ld body=%d rel_masked=%.3e rel_unmasked=%.3e %s\n",
+				             (long)part_id, ibody, rel_m, rel_u, ok_chk ? "PASS" : "FAIL");
+				if (!ok_chk)
+					REPORT_ERROR("RELION_MULTIBODY_GPU_OPT=2 self-check failed!");
+				op.Fimg.at(img_id) = mb_chk_gpu_Fimg;
+				op.Fimg_nomask.at(img_id) = mb_chk_gpu_Fimg_nomask;
+				if (h7s10::get(op.s10) != NULL)
+					h7s10::get(op.s10)->hostValid = true;
+			}
+#endif
 		} // end if mymodel.nr_bodies > 1
 
 		// True focused refinement/classification: on-the-fly in-memory subtraction of (1 - focused_mask) * consensus_ref
@@ -2867,12 +3197,14 @@ void getAllSquaredDifferencesCoarse(
 		}
 		AccPtr<XFLOAT> d10_pdf_ori, d10_pdf_off;
 		AccPtr<bool>   d10_pdf_ori_z, d10_pdf_off_z;
-		d10BuildCoarsePriors(op, sp, baseMLO, accMLO, ptrFactory, d10_pdf_ori, d10_pdf_ori_z, d10_pdf_off, d10_pdf_off_z);
+		d10BuildCoarsePriors(op, sp, baseMLO, accMLO, ptrFactory, d10_pdf_ori, d10_pdf_ori_z, d10_pdf_off, d10_pdf_off_z, ibody);
 		*d10_out = d10cand::runCoarseSparse(
 			d10_slices, (size_t)sp.nr_dir, (size_t)sp.nr_psi, (size_t)sp.nr_trans,
 			(uint32_t)sp.iclass_min, d10_pdf_ori, d10_pdf_ori_z, d10_pdf_off, d10_pdf_off_z,
 			(double)baseMLO->adaptive_fraction, baseMLO->maximum_significants, ptrFactory);
-		const bool d10_self_chk = (d10cand::mode() == 2) || (baseMLO->mymodel.ref_dim == 2 && d10_2d::checking());
+		const bool d10_self_chk = (d10cand::mode() == 2) ||
+		                          (baseMLO->mymodel.ref_dim == 2 && d10_2d::checking()) ||
+		                          (baseMLO->mymodel.nr_bodies > 1 && getMultibodyGpuOptMode() == 2);
 		if (d10_out->ok && !d10_self_chk)
 		{
 			op.min_diff2 = (RFLOAT)d10_out->min_diff2;
@@ -3373,7 +3705,8 @@ void getAllSquaredDifferencesFine(
                     const char *e = std::getenv("RELION_I82_FINE_JOBS");
                     return (e && *e) ? std::atoi(e) : 1;
                 }();
-                const bool bitmap = fine_jobs_mode > 0 && baseMLO->mymodel.nr_bodies == 1 &&
+                const bool bitmap = fine_jobs_mode > 0 &&
+                        (baseMLO->mymodel.nr_bodies == 1 || getMultibodyGpuOptMode() > 0) &&
                         !op.is_tomo && !accMLO->dataIs3D && sp.nr_dir > 0 && sp.nr_psi > 0 &&
                         sp.nr_trans > 0 && sp.nr_trans <= 64 &&
                         sp.nr_trans == sp.itrans_max - sp.itrans_min + 1 &&
@@ -7698,7 +8031,9 @@ baseMLO->timer.toc(baseMLO->TIMING_ESP_DIFF2_B);
 
 				CTIC(timer,"convertAllSquaredDifferencesToWeightsCoarse");
 #if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
-				const bool d10_self_chk_1p = (d10cand::mode() == 2) || (baseMLO->mymodel.ref_dim == 2 && d10_2d::checking());
+				const bool d10_self_chk_1p = (d10cand::mode() == 2) ||
+				                             (baseMLO->mymodel.ref_dim == 2 && d10_2d::checking()) ||
+				                             (baseMLO->mymodel.nr_bodies > 1 && getMultibodyGpuOptMode() == 2);
 				if (try_d10 && d10_res.ok && !d10_self_chk_1p)
 				{
 					op.sum_weight = (RFLOAT)d10_res.sum_weight;

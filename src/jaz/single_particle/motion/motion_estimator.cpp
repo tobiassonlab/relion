@@ -25,6 +25,7 @@
 
 #include <src/mpi.h>
 #include <src/ctf.h>
+#include <src/acc/settings.h>
 #include <src/jaz/single_particle/micrograph_handler.h>
 #include <src/jaz/single_particle/movie_loader.h>
 #include <src/jaz/single_particle/spa_extraction.h>
@@ -464,8 +465,25 @@ void MotionEstimator::processList(
 		}
 	}
 
-	const bool use_prefetch = (!micrographHandler->saveMem && my_nr_micrographs > 1);
+	const bool use_prefetch = (!micrographHandler->saveMem && my_nr_micrographs > 1
+	                           && MovieLoader::AsyncMoviePrefetcher::getMoviePrefetchMode() > 0);
 	MovieLoader::AsyncMoviePrefetcher prefetcher;
+	prefetcher.setRamBudget(local_mpi_ranks);
+	auto enqueuePrefetchFor = [&](long next_idx)
+	{
+		if (!use_prefetch || next_idx < 0 || next_idx >= my_nr_micrographs)
+			return;
+		const long g_next = mg_indices[next_idx];
+		if (mdts[g_next].numberOfObjects() > 0)
+		{
+			MovieLoader::AsyncMoviePrefetcher::Request req;
+			if (micrographHandler->buildPrefetchRequest(
+					mdts[g_next], micrographHandler->firstFrame, fc, req))
+				prefetcher.enqueue(req);
+		}
+	};
+	if (use_prefetch)
+		enqueuePrefetchFor(0);
 
 #ifdef _CUDA_ENABLED
 	const int gpuCropMode = parseEnvMode012("RELION_POLISH_GPU_CROP_CC", 1);
@@ -581,6 +599,8 @@ void MotionEstimator::processList(
 				NULL, NULL, -1, -1,
 				(allowPrefetch && use_prefetch) ? &prefetcher : NULL,
 				cache_last_movie_for_recomb);
+			if (allowPrefetch && use_prefetch)
+				enqueuePrefetchFor(oneIdx + 1);
 
 			micrographHandler->loadInitialTracks(
 				mdts[g_one], angpix[ogmg_one], positions, initialTracks, unregGlob, globComp);
@@ -885,6 +905,8 @@ void MotionEstimator::processList(
 		runLegacyCpuOne(failedIdx, false);
 		return false;
 	};
+	// Hoisted decoded-frame ring (eliminates multi-GiB mmap/page-fault churn per movie)
+	std::vector<std::vector<float>> gpu_batch_frames[2];
 #endif
 
 	for (long idx = 0; idx < my_nr_micrographs; idx++)
@@ -902,20 +924,8 @@ void MotionEstimator::processList(
 			abortMotionJobCleanly();
 		}
 
-		// Enqueue 1-movie-ahead async prefetch for the next micrograph
-		if (use_prefetch && idx + 1 < my_nr_micrographs)
-		{
-			const long g_next = mg_indices[idx + 1];
-			if (mdts[g_next].numberOfObjects() > 0)
-			{
-				MovieLoader::AsyncMoviePrefetcher::Request req;
-				if (micrographHandler->buildPrefetchRequest(
-						mdts[g_next], micrographHandler->firstFrame, fc, req))
-				{
-					prefetcher.enqueue(req);
-				}
-			}
-		}
+		// Prefetch for idx+1 is enqueued strictly AFTER openMovieStream(idx) calls take(idx)
+		// so the worker never evicts ready_ before movie idx consumes it.
 
 		const int pc = mdts[g].numberOfObjects();
 		if (pc == 0)
@@ -1026,6 +1036,7 @@ void MotionEstimator::processList(
 					mdts[g], micrographHandler->firstFrame, fc,
 					session, stage1aThreads, NULL, true,
 					use_prefetch ? &prefetcher : NULL);
+				enqueuePrefetchFor(idx + 1);
 
 				micrographHandler->loadInitialTracks(
 					mdts[g], angpix[ogmg], job->positions, job->initialTracks, unregGlob, job->globComp);
@@ -1052,25 +1063,42 @@ void MotionEstimator::processList(
 
 					const int w0 = static_cast<int>(session.getWidth());
 					const int h0 = static_cast<int>(session.getHeight());
-					const int batch_sz = std::max(1, std::min(session.getBatchSize(), fc));
-					std::vector<std::vector<float>> batch_frames;
+					const int raw_batch_sz = std::max(1, std::min(session.getBatchSize(), fc));
+					const bool async_polish = (getPolishGpuAsyncMode() >= 1);
+					const bool overlap_decode = async_polish && !micrographHandler->saveMem
+					                         && fc > 1 && stage1aThreads >= 2;
+					// Account for the 2-slot double-buffered frame ring (gpu_batch_frames[2]):
+					// on 11K super-res movies (~380 MiB/frame), halve raw_batch_sz so 2 rings fit
+					// comfortably within MovieLoader's per-rank RAM budget.
+					const int max_ring_batch = std::max(1, raw_batch_sz / 2);
+					const int batch_sz = overlap_decode
+						? std::max(1, std::min(std::min(raw_batch_sz, 4), max_ring_batch))
+						: raw_batch_sz;
+					const int nt_extract = overlap_decode
+						? std::max(1, std::min(8, stage1aThreads / 4))
+						: stage1aThreads;
+					const int nt_decode = overlap_decode
+						? std::max(1, stage1aThreads - nt_extract)
+						: stage1aThreads;
 					const size_t sq_pix = static_cast<size_t>(sqMg) * static_cast<size_t>(sqMg);
 
-					for (int f0 = 0; f0 < fc && gpu_ok; f0 += batch_sz)
+					auto feedDecodedBatch = [&](int f0, int cnt, const std::vector<std::vector<float>>& frames)
 					{
-						const int cnt = std::min(batch_sz, fc - f0);
-						session.readBatch(f0, cnt, batch_frames);
-
 						for (int bf = 0; bf < cnt && gpu_ok; bf++)
 						{
 							const int f = f0 + bf;
-							const float* frame_ptr = batch_frames[bf].data();
+							const float* frame_ptr = frames[bf].data();
 
 							for (int p0 = 0; p0 < pc && gpu_ok; p0 += gpu_batch_p)
 							{
 								const int n_p = std::min(gpu_batch_p, pc - p0);
 								float* h_pin = cudaMotionPass1AcquirePatchBuf(gpu_ctx);
-								#pragma omp parallel for schedule(static) num_threads(stage1aThreads) if(stage1aThreads > 1 && n_p > 1)
+								if (h_pin == NULL)
+								{
+									gpu_ok = false;
+									break;
+								}
+								#pragma omp parallel for schedule(static) num_threads(nt_extract) if(nt_extract > 1 && n_p > 1)
 								for (int bi = 0; bi < n_p; bi++)
 								{
 									const int p = p0 + bi;
@@ -1088,6 +1116,62 @@ void MotionEstimator::processList(
 								}
 							}
 						}
+					};
+
+					if (overlap_decode && fc > batch_sz)
+					{
+						int cur_buf = 0;
+						std::thread decode_thr;
+						std::exception_ptr decode_exc = nullptr;
+						struct JoinGuard {
+							std::thread& t;
+							~JoinGuard() { if (t.joinable()) t.join(); }
+						} join_guard{decode_thr};
+
+						// Decode first batch synchronously (using full stage1aThreads for minimal cold start)
+						const int first_cnt = std::min(batch_sz, fc);
+						session.readBatch(0, first_cnt, gpu_batch_frames[cur_buf], stage1aThreads);
+
+						for (int f0 = 0; f0 < fc && gpu_ok; f0 += batch_sz)
+						{
+							const int cnt = std::min(batch_sz, fc - f0);
+							const int next_f0 = f0 + batch_sz;
+							const int next_buf = cur_buf ^ 1;
+							const bool has_next = (next_f0 < fc);
+
+							if (has_next)
+							{
+								const int next_cnt = std::min(batch_sz, fc - next_f0);
+								decode_exc = nullptr;
+								decode_thr = std::thread([&, next_f0, next_cnt, next_buf]() {
+									try
+									{
+										session.readBatch(next_f0, next_cnt, gpu_batch_frames[next_buf], nt_decode);
+									}
+									catch (...)
+									{
+										decode_exc = std::current_exception();
+									}
+								});
+							}
+
+							feedDecodedBatch(f0, cnt, gpu_batch_frames[cur_buf]);
+
+							if (decode_thr.joinable())
+								decode_thr.join();
+							if (decode_exc)
+								std::rethrow_exception(decode_exc);
+							cur_buf = next_buf;
+						}
+					}
+					else
+					{
+						for (int f0 = 0; f0 < fc && gpu_ok; f0 += batch_sz)
+						{
+							const int cnt = std::min(batch_sz, fc - f0);
+							session.readBatch(f0, cnt, gpu_batch_frames[0]);
+							feedDecodedBatch(f0, cnt, gpu_batch_frames[0]);
+						}
 					}
 
 					if (cache_last_movie_for_recomb)
@@ -1099,6 +1183,8 @@ void MotionEstimator::processList(
 			}
 			catch (RelionError e)
 			{
+				if (e.msg.find("self-check FAILED") != std::string::npos)
+					throw;
 				std::string mgName;
 				mdts[g].getValue(EMDL_MICROGRAPH_NAME, mgName, 0);
 

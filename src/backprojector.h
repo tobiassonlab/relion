@@ -314,7 +314,8 @@ public:
 	                         bool do_blush = false,
 	                         std::string gpu_id = "",
 	                         RFLOAT tau2_fudge = 1.,
-	                         int verb = 0);
+	                         int verb = 0,
+	                         std::string ext_gpu_spec = "");
 
 	/* Get the 3D reconstruction
 		 * If do_map is true, 1 will be added to all weights

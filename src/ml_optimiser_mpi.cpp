@@ -22,9 +22,13 @@
 #include "src/ml_optimiser.h"
 #include "src/blush_daemon.h"
 #include "src/pool_prefetch.h"
+#include "src/local_cache.h"
 #include "src/acc/acc_ctf_cache_job.h"
 #include "src/i49_writer.h"
 #include <sys/statvfs.h>
+#ifdef __linux__
+#include <sys/vfs.h>
+#endif
 #include <unistd.h>
 #ifdef __linux__
 #include <sched.h>
@@ -53,6 +57,9 @@
 #include <algorithm>
 #include <limits>
 #include <exception>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 // I102: multi-body host-memory helpers.
 //  - RELION_I102_PPREF_RELEASE=0 keeps the stock lifetime of the host projectors (PPref).
@@ -263,24 +270,6 @@ static void bb6WidenAffinity(int nr_threads, int rank, bool is_leader)
 // H11: Sleep between MPI_Test polls on leader job-request wait so rank 0 does not
 // busy-spin a CPU core during the E-step (adapted from genisvalentin/relion, GPLv2).
 // Opt-out: RELION_H11_LEADER_SLEEP=0.
-#ifdef _CUDA_ENABLED
-// I103 (with RELION_I102_MEMLOG=1): device memory at the end of the E-step, per bundle: free/total VRAM, the dynamic
-// pool's largest size this iteration and the bytes of compact overlap projectors. Calibrates the I103 VRAM reserve.
-static void i103VramLog(int rank, int iter, MlDeviceBundle *b)
-{
-	static const bool on = []() { const char *e = std::getenv("RELION_I102_MEMLOG"); return e != NULL && e[0] == '1'; }();
-	if (!on || b == NULL)
-		return;
-	size_t free_b = 0, total_b = 0;
-	if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess)
-		cudaGetLastError();
-	std::cout << "I103_VRAM rank=" << rank << " iter=" << iter << " device=" << b->device_id
-	          << " free_MiB=" << (free_b >> 20) << " total_MiB=" << (total_b >> 20)
-	          << " pool_peak_MiB=" << ((b->allocator != NULL ? b->allocator->i103PeakPoolBytes() : 0) >> 20)
-	          << " overlap_MiB=" << (b->i103OverlapBytes() >> 20) << std::endl;
-}
-#endif
-
 static bool h11LeaderSleep()
 {
 	static const bool on = !(std::getenv("RELION_H11_LEADER_SLEEP") != nullptr && std::getenv("RELION_H11_LEADER_SLEEP")[0] == '0');
@@ -959,20 +948,8 @@ will still yield good performance and possibly a more stable execution. \n" << s
 		fn_ref.getHalf(fn_ref, my_halfset);
 	}
 
-#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
-	// Enable multi-threaded FFTW
-#ifdef RELION_SINGLE_PRECISION
-	int success = fftwf_init_threads();
-#else
-	int success = fftw_init_threads();
-#endif
-	if (0 == success)
-		REPORT_ERROR("Multithreaded FFTW failed to initialize");
-
-	// And allow plans before expectation to run using allowed
-	// number of threads
-	FourierTransformer::setFftwPlanThreads(nr_threads);
-#endif
+	nr_threads = std::max(1, nr_threads);
+	relionInitCpuThreading(nr_threads);
 
 	MlOptimiser::initialiseGeneral(node->rank);
 
@@ -1205,6 +1182,175 @@ void MlOptimiserMpi::initialiseWorkLoad()
 			int nr_followers = (node->size - 1);
 			divide_equally(mydata.numberOfParticles(), nr_followers, node->rank - 1, my_first_particle_id, my_last_particle_id);
 		}
+	}
+
+	// Opt-in --auto_scratch: collectively validate local scratch root & free space on every participating rank
+	if (do_auto_scratch && fn_scratch == "" && !do_preread_images)
+	{
+		if (do_reuse_scratch)
+		{
+			if (node->isLeader())
+				std::cout << " WARNING: --auto_scratch cannot be combined with --reuse_scratch; streaming directly." << std::endl;
+		}
+		else if (mydata.is_3D || mydata.is_tomo || mymodel.data_dim != 2)
+		{
+			if (node->isLeader())
+				std::cout << " WARNING: --auto_scratch is only supported for 2D single-particle stacks; streaming directly." << std::endl;
+		}
+		else
+		{
+			const uint64_t est_bytes = mydata.estimateScratchBytes();
+			const uint64_t keep_bytes = static_cast<uint64_t>(std::max<RFLOAT>(0.0, keep_free_scratch_Gb) * 1024.0 * 1024.0 * 1024.0);
+			const uint64_t need_bytes = (est_bytes > (UINT64_MAX - keep_bytes) / 2ULL) ? UINT64_MAX : (2ULL * est_bytes + keep_bytes);
+
+			std::vector<std::pair<std::string, int> > candidates;
+			if (node->isLeader())
+			{
+				if (const char *e = std::getenv("RELION_AUTO_SCRATCH_ROOT"))
+					if (e[0] != '\0') candidates.emplace_back(e, 1);
+				if (const char *e = std::getenv("TMPDIR"))
+					if (e[0] != '\0') candidates.emplace_back(e, 0);
+				candidates.emplace_back("/tmp", 0);
+			}
+			int n_cand = (int)candidates.size();
+			node->relion_MPI_Bcast(&n_cand, 1, MPI_INT, 0, MPI_COMM_WORLD);
+
+			std::string chosen_dir;
+			for (int c = 0; c < n_cand && est_bytes > 0; c++)
+			{
+				std::string root = node->isLeader() ? candidates[c].first : std::string();
+				int is_explicit_root = node->isLeader() ? candidates[c].second : 0;
+				int rlen = (int)root.size();
+				node->relion_MPI_Bcast(&rlen, 1, MPI_INT, 0, MPI_COMM_WORLD);
+				node->relion_MPI_Bcast(&is_explicit_root, 1, MPI_INT, 0, MPI_COMM_WORLD);
+				if (!node->isLeader())
+					root.resize((size_t)rlen);
+				if (rlen > 0)
+					node->relion_MPI_Bcast(&root[0], rlen, MPI_CHAR, 0, MPI_COMM_WORLD);
+				while (root.size() > 1 && root.back() == '/')
+					root.pop_back();
+
+				// Check path safety, non-tmpfs (unless explicit root), write access, and >= need_bytes
+				const bool rank_stages = do_parallel_disc_io ? !node->isLeader() : node->isLeader();
+				int local_ok = 1;
+				if (rank_stages)
+				{
+					local_ok = 0;
+					bool safe = !root.empty();
+					for (size_t i = 0; safe && i < root.size(); i++)
+					{
+						const unsigned char ch = static_cast<unsigned char>(root[i]);
+						if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+						      (ch >= '0' && ch <= '9') || ch == '/' || ch == '_' || ch == '-' || ch == '.'))
+							safe = false;
+					}
+#ifdef __linux__
+					if (safe && !is_explicit_root)
+					{
+						struct statfs sfs;
+						if (::statfs(root.c_str(), &sfs) == 0)
+						{
+							const unsigned long ft = static_cast<unsigned long>(sfs.f_type);
+							if (ft == 0x01021994UL /* TMPFS_MAGIC */ || ft == 0x858458f6UL /* RAMFS_MAGIC */)
+								safe = false;
+						}
+					}
+#endif
+					if (safe && ::access(root.c_str(), W_OK | X_OK) == 0)
+					{
+						struct statvfs vfs;
+						if (::statvfs(root.c_str(), &vfs) == 0)
+						{
+							const uint64_t blk_sz = (vfs.f_frsize > 0) ? static_cast<uint64_t>(vfs.f_frsize) : static_cast<uint64_t>(vfs.f_bsize);
+							const uint64_t free_bytes = static_cast<uint64_t>(vfs.f_bavail) * blk_sz;
+							if (free_bytes >= need_bytes)
+								local_ok = 1;
+						}
+					}
+				}
+				int all_ok = 0;
+				MPI_Allreduce(&local_ok, &all_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+				if (!all_ok)
+					continue;
+
+				std::string cand_dir;
+				if (node->isLeader())
+				{
+					cand_dir = root + "/relion_auto_" + std::to_string(static_cast<long long>(::getpid()))
+					         + "_" + std::to_string(static_cast<long long>(::getuid()));
+				}
+				int dlen = (int)cand_dir.size();
+				node->relion_MPI_Bcast(&dlen, 1, MPI_INT, 0, MPI_COMM_WORLD);
+				if (!node->isLeader())
+					cand_dir.resize((size_t)dlen);
+				if (dlen > 0)
+					node->relion_MPI_Bcast(&cand_dir[0], dlen, MPI_CHAR, 0, MPI_COMM_WORLD);
+
+				int mk_ok = 1;
+				bool created_here = false;
+				if (rank_stages)
+				{
+					if (::mkdir(cand_dir.c_str(), 0700) == 0)
+					{
+						created_here = true;
+					}
+					else if (errno == EEXIST)
+					{
+						struct stat st;
+						if (::lstat(cand_dir.c_str(), &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != ::getuid())
+							mk_ok = 0;
+					}
+					else
+					{
+						mk_ok = 0;
+					}
+				}
+				int all_mk_ok = 0;
+				MPI_Allreduce(&mk_ok, &all_mk_ok, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+				if (!all_mk_ok)
+				{
+					if (created_here)
+						(void)::rmdir(cand_dir.c_str());
+					continue;
+				}
+				chosen_dir = cand_dir;
+				break;
+			}
+
+			if (!chosen_dir.empty())
+			{
+				fn_scratch = chosen_dir;
+				auto_scratch_parent_dir = chosen_dir;
+				// In !do_parallel_disc_io mode only leader stages & cleans up (prevents concurrent rm -rf race)
+				keep_scratch = (!do_parallel_disc_io && !node->isLeader());
+				if (node->isLeader())
+				{
+					std::cout << " Auto-scratch enabled (--auto_scratch): staging ~"
+					          << (static_cast<double>(est_bytes) / (1024.0 * 1024.0 * 1024.0))
+					          << " GiB to " << chosen_dir << " (verified across all staging ranks)." << std::endl;
+				}
+			}
+			else if (node->isLeader() && est_bytes > 0)
+			{
+				std::cout << " WARNING: --auto_scratch found no writable local scratch root with >= "
+				          << (static_cast<double>(need_bytes) / (1024.0 * 1024.0 * 1024.0))
+				          << " GiB free across all staging ranks; streaming particles directly." << std::endl;
+			}
+		}
+	}
+
+	// Preserve legacy scratch / preread workflows unchanged; only use persistent
+	// source-mirrored local NVMe cache when no legacy scratch/preread flag is active.
+	if (fn_scratch != "" || do_preread_images)
+	{
+		relion_cache::setLegacyScratchActive(true);
+	}
+	else if (relion_cache::isEnabled() && node->isLeader())
+	{
+		std::cout << " Local NVMe cache active (RELION_LOCAL_CACHE=" << relion_cache::getMode()
+		          << "): dir=" << relion_cache::getCacheDir()
+		          << " budget=" << relion_cache::getCacheBudgetGb()
+		          << " GiB (MPI lazy copy-on-first-pass for remote mounts)." << std::endl;
 	}
 
 	// Now copy particle stacks to scratch if needed
@@ -1710,6 +1856,21 @@ void MlOptimiserMpi::expectation()
 	std::vector<unsigned> threadcountOnDevice;
 	MPI_Barrier(MPI_COMM_WORLD);
 
+	// Query co-located rank count once on this node for hardware-adaptive pinned RAM caps
+	if (mpi_local_node_ranks <= 0)
+	{
+		mpi_local_node_ranks = 1;
+		MPI_Comm shm_comm = MPI_COMM_NULL;
+		if (MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, node->rank, MPI_INFO_NULL, &shm_comm) == MPI_SUCCESS &&
+		    shm_comm != MPI_COMM_NULL)
+		{
+			int lsize = 1;
+			MPI_Comm_size(shm_comm, &lsize);
+			mpi_local_node_ranks = std::max(1, lsize);
+			MPI_Comm_free(&shm_comm);
+		}
+	}
+
 	if (do_gpu && ! node->isLeader())
 	{
 		for (int i = 0; i < gpuDevices.size(); i ++)
@@ -1719,8 +1880,6 @@ void MlOptimiserMpi::expectation()
 #endif
 			MlDeviceBundle *b = new MlDeviceBundle(this);
 			b->setDevice(gpuDevices[i]);
-			// I103: followers sharing this GPU (sizes the VRAM check for the multi-body overlap projectors)
-			b->rank_shared_count = (i < (int)gpuDeviceShares.size()) ? std::max(1, gpuDeviceShares[i]) : 1;
 			b->setupFixedSizedObjects();
 			accDataBundles.push_back((void*)b);
 #ifdef TIMING
@@ -1729,15 +1888,37 @@ void MlOptimiserMpi::expectation()
 		}
 
 		threadcountOnDevice.assign(accDataBundles.size(), 0);
+		const bool cap_gpu_thr = shouldCapGpuScorerThreads();
 
 		for (int i = 0; i < gpuOptimiserDeviceMap.size(); i ++)
 		{
+			const int bidx = gpuOptimiserDeviceMap[i];
+			const int dev_id = gpuDevices[bidx];
+			const int sharing = (bidx >= 0 && bidx < (int)gpuDeviceShares.size()) ? std::max(1, gpuDeviceShares[bidx]) : 1;
+			const unsigned max_sc = (mymodel.ref_dim == 2)
+				? (unsigned)getMaxGpuScorers2D(dev_id, sharing, (int)gpuDevices.size())
+				: (unsigned)getMaxGpuScorers(dev_id, sharing);
+			if (cap_gpu_thr && threadcountOnDevice[bidx] >= max_sc)
+				continue;
 			std::stringstream didSs;
-			didSs << "RRr" << node->rank << "t" << i;
-			MlOptimiserAccGPU *b = new MlOptimiserAccGPU(this, (MlDeviceBundle*) accDataBundles[gpuOptimiserDeviceMap[i]],didSs.str().c_str());
+			didSs << "RRr" << node->rank << "t" << gpuOptimisers.size();
+			MlOptimiserAccGPU *b = new MlOptimiserAccGPU(this, (MlDeviceBundle*) accDataBundles[bidx], didSs.str().c_str());
 			b->resetData();
 			gpuOptimisers.push_back((void*)b);
-			threadcountOnDevice[gpuOptimiserDeviceMap[i]] ++;
+			threadcountOnDevice[bidx] ++;
+		}
+		if (cap_gpu_thr && gpuOptimisers.size() < gpuOptimiserDeviceMap.size() && node->rank == 1)
+		{
+			static std::atomic<bool> logged_mpi_cap(false);
+			if (!logged_mpi_cap.exchange(true, std::memory_order_acq_rel))
+			{
+				std::cout << " Note: capping concurrent GPU " << (mymodel.ref_dim == 2 ? "2D" : "3D")
+				          << " E-step workers per rank to " << gpuOptimisers.size()
+				          << " (hardware-adaptive per GPU; full --j " << nr_threads
+				          << " retained for CPU/FFTW/M-step; override with RELION_MAX_GPU_SCORERS or "
+				          << (mymodel.ref_dim == 2 ? "RELION_VDAM_MGPU_OPT=0" : "RELION_REFINE_THR_OPT=0") << ")."
+				          << std::endl;
+			}
 		}
 
 		int devCount;
@@ -1778,23 +1959,17 @@ void MlOptimiserMpi::expectation()
 	}
 	i102MemLog(node->rank, iter, "exp_upload", mymodel, wsum_model);
 
+	// Broadcast actual max follower GPU worker count to leader for accurate guided tail chunking
+	{
+		int local_gpu_thr = (do_gpu && !node->isLeader()) ? (int)gpuOptimisers.size() : 0;
+		int global_max_gpu_thr = 0;
+		MPI_Allreduce(&local_gpu_thr, &global_max_gpu_thr, 1, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+		mpi_max_follower_gpu_thr = global_max_gpu_thr;
+	}
+
 	// Ensure all follower ranks have finished fixed-size projector/backprojector allocation
 	// before sampling free VRAM on shared GPUs (collective across ALL ranks including leader).
 	MPI_Barrier(MPI_COMM_WORLD);
-
-#ifdef _CUDA_ENABLED
-	// I103: compact device copies of the multi-body overlap projectors for the I72-G1 GPU other-body sum. Uploaded
-	// once every follower's fixed-size objects exist, so a shared GPU is judged by its real free memory, and before
-	// the pool is sized below (another barrier, as the pool sizing samples free memory on shared GPUs).
-	if (do_gpu && mymodel.nr_bodies > 1)
-	{
-		if (!node->isLeader())
-			for (int i = 0; i < accDataBundles.size(); i ++)
-				((MlDeviceBundle*)accDataBundles[i])->i103UploadOverlap(
-						(i < (int)threadcountOnDevice.size()) ? (int)threadcountOnDevice[i] : nr_threads);
-		MPI_Barrier(MPI_COMM_WORLD);
-	}
-#endif
 
 	if (do_gpu && ! node->isLeader())
 	{
@@ -1958,11 +2133,12 @@ void MlOptimiserMpi::expectation()
 	{
 		const long int nr_followers = node->size - 1;
 		const size_t est_pool_bytes = (size_t)nr_pool * (size_t)mymodel.ori_size * (size_t)mymodel.ori_size * sizeof(RFLOAT);
+		const long int depth2_factor = (MrcsFastReader::getIoNfsOptMode() > 0) ? 2L : 4L;
 		use_depth2_pipeline = (do_parallel_disc_io && !do_preread_images && mymodel.data_dim != 3 && !mydata.is_tomo
 			&& halt_all_followers_except_this <= 0
 			&& std::getenv("RELION_NO_POOL_PREFETCH") == NULL
 			&& nr_followers > 0
-			&& my_nr_particles > 4L * (long int)nr_pool * nr_followers
+			&& my_nr_particles > depth2_factor * (long int)nr_pool * nr_followers
 			&& est_pool_bytes <= (1ULL << 30)) ? 1 : 0;
 	}
 	node->relion_MPI_Bcast(&use_depth2_pipeline, 1, MPI_INT, 0, MPI_COMM_WORLD);
@@ -2043,7 +2219,18 @@ void MlOptimiserMpi::expectation()
 			auto d1GuidedChunk = [&](long int remaining, long int half_followers) -> long int {
 				if (!d1_pool_even || half_followers <= 1 || remaining <= 0)
 					return nr_pool;
-				const long int min_floor = XMIPP_MIN((long int)nr_pool, XMIPP_MAX((long int)1, (long int)nr_threads));
+#if defined(_CUDA_ENABLED) && !defined(ACC_DOUBLE_PRECISION)
+				const bool leader_cap = do_gpu && !do_skip_align &&
+				                        ((mymodel.ref_dim == 3 && getRefineThrOptMode() > 0) ||
+				                         (mymodel.ref_dim == 2 && getVdamMgpuOptMode() > 0));
+#else
+				const bool leader_cap = false;
+#endif
+				const long int eff_floor_thr = (leader_cap && mpi_max_follower_gpu_thr > 0)
+					? (long int)mpi_max_follower_gpu_thr
+					: (leader_cap ? std::min<long int>((long int)nr_threads, (long int)(mymodel.ref_dim == 2 ? getMaxGpuScorers2D() : getMaxGpuScorers()))
+					              : (long int)nr_threads);
+				const long int min_floor = XMIPP_MIN((long int)nr_pool, XMIPP_MAX((long int)1, eff_floor_thr));
 				const long int denom = d1_pool_div * half_followers;
 				const long int guided = (remaining + denom - 1) / denom;
 				return XMIPP_MAX(min_floor, XMIPP_MIN((long int)nr_pool, guided));
@@ -2543,7 +2730,7 @@ void MlOptimiserMpi::expectation()
 					for (int j = 0; j < b->projectors.size(); j++)
 						b->projectors[j].clear();
 
-					struct PinnedStageGuard
+					struct PersistentBPrefStage
 					{
 						XFLOAT *reals = NULL, *imags = NULL, *weights = NULL;
 						unsigned long cap = 0;
@@ -2573,9 +2760,9 @@ void MlOptimiserMpi::expectation()
 							if (s <= cap) return;
 							release();
 #ifdef _CUDA_ENABLED
-							if (cudaHostAlloc((void **)&reals,   s * sizeof(XFLOAT), cudaHostAllocDefault) == cudaSuccess &&
-								cudaHostAlloc((void **)&imags,   s * sizeof(XFLOAT), cudaHostAllocDefault) == cudaSuccess &&
-								cudaHostAlloc((void **)&weights, s * sizeof(XFLOAT), cudaHostAllocDefault) == cudaSuccess)
+							if (cudaHostAlloc((void **)&reals,   s * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess &&
+								cudaHostAlloc((void **)&imags,   s * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess &&
+								cudaHostAlloc((void **)&weights, s * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess)
 							{
 								pinned = true;
 							}
@@ -2595,13 +2782,42 @@ void MlOptimiserMpi::expectation()
 							}
 							cap = s;
 						}
-						~PinnedStageGuard() { release(); }
-					} stage;
+						~PersistentBPrefStage() { release(); }
+					};
+					// Immortal persistent pinned staging buffer when RELION_REFINE_THR_OPT > 0
+					// (avoids re-pinning/unpinning hundreds of MB of host RAM every MPI iteration)
+					static PersistentBPrefStage *g_persist_stage = new PersistentBPrefStage();
+					PersistentBPrefStage local_stage;
+					const int refine_thr_opt = getRefineThrOptMode();
+					PersistentBPrefStage &stage = (refine_thr_opt > 0) ? *g_persist_stage : local_stage;
 
 					const bool overwrite_bpref = (i == 0 && bpref_needs_overwrite);
 					for (int j = 0; j < b->backprojectors.size(); j++)
 					{
 						unsigned long s = wsum_model.BPref[j].data.nzyxdim;
+						if (refine_thr_opt == 2 && j == 0 && i == 0 && s > 0)
+						{
+							static std::atomic<bool> checked_bpref(false);
+							if (!checked_bpref.exchange(true, std::memory_order_acq_rel))
+							{
+								stage.ensure(s);
+								b->backprojectors[j].getMdlData(stage.reals, stage.imags, stage.weights);
+								std::vector<XFLOAT> ref_r(s), ref_i(s), ref_w(s);
+								b->backprojectors[j].getMdlData(ref_r.data(), ref_i.data(), ref_w.data());
+								double max_d = 0.0;
+								for (unsigned long k = 0; k < s; k++)
+								{
+									max_d = std::max(max_d, std::fabs((double)stage.reals[k] - (double)ref_r[k]));
+									max_d = std::max(max_d, std::fabs((double)stage.imags[k] - (double)ref_i[k]));
+									max_d = std::max(max_d, std::fabs((double)stage.weights[k] - (double)ref_w[k]));
+								}
+								if (max_d > 0.0 || !std::isfinite(max_d))
+									REPORT_ERROR("RELION_REFINE_THR_OPT=2 self-check FAILED in persistent BPref D2H: max_diff=" + std::to_string(max_d));
+								if (node->rank == 1)
+									std::cout << " [RELION_REFINE_THR_OPT=2] PASS: verified persistent pinned BPref D2H (" << s
+									          << " voxels, max_diff=0, eff_gpu_thr=" << gpuOptimisers.size() << "/" << nr_threads << ")" << std::endl;
+							}
+						}
 						stage.ensure(s);
 
 						b->backprojectors[j].getMdlData(stage.reals, stage.imags, stage.weights);
@@ -2634,7 +2850,32 @@ void MlOptimiserMpi::expectation()
 					}
 					if (overwrite_bpref)
 						bpref_needs_overwrite = false;
-					stage.release();
+					// Dynamically bound persistent pinned staging to available host RAM / co-located ranks
+					// (64 MiB..1 GiB/rank) so 8-GPU nodes & 16-32 GiB desktops never lock excessive RAM through M-step.
+					size_t persist_cap = (512ULL << 20);
+					{
+						size_t avail_ram = 0;
+						std::ifstream mi("/proc/meminfo");
+						std::string mline;
+						while (std::getline(mi, mline))
+						{
+							if (mline.compare(0, 13, "MemAvailable:") == 0)
+							{
+								std::istringstream iss(mline.substr(13));
+								size_t mkb = 0;
+								if (iss >> mkb)
+									avail_ram = mkb * 1024ULL;
+								break;
+							}
+						}
+						if (avail_ram > 0)
+						{
+							const size_t per_rank_share = avail_ram / (static_cast<size_t>(std::max(1, mpi_local_node_ranks)) * 16ULL);
+							persist_cap = std::max<size_t>(64ULL << 20, std::min<size_t>(1ULL << 30, per_rank_share));
+						}
+					}
+					if (refine_thr_opt == 0 || (size_t)stage.cap * 3ULL * sizeof(XFLOAT) > persist_cap)
+						stage.release();
 
 					for (int j = 0; j < b->coarseProjectionPlans.size(); j++)
 						b->coarseProjectionPlans[j].clear();
@@ -2678,10 +2919,6 @@ void MlOptimiserMpi::expectation()
 #endif
 					b->allocator->syncReadyEvents();
 					b->allocator->freeReadyAllocs();
-#ifdef _CUDA_ENABLED
-					i103VramLog(node->rank, iter, b);
-					b->i103NotePoolPeak();
-#endif
 
 #if defined DEBUG_CUDA || defined DEBUG_HIP
 					if (b->allocator->getNumberOfAllocs() != 0)
@@ -3813,6 +4050,197 @@ void MlOptimiserMpi::maximization()
 		}
 		RCTOC(timer, RCT_1);
 	}
+	else if (getBlushMpiParallelMode() >= 1 &&
+	         !do_split_random_halves &&
+	         !do_sequential_halves_recons &&
+	         !do_grad && do_blush && !do_external_reconstruct &&
+	         BlushDaemonClient::instance().isActive() &&
+	         mymodel.nr_bodies == 1 && mymodel.nr_classes > 1 &&
+	         !do_helical_refine && fn_local_symmetry_masks.empty() &&
+	         node->size > 1)
+	{
+		// Wave 5B: Parallelize each follower's owned Class3D Blush classes via OpenMP so the
+		// shared multi-GPU Blush daemon stays saturated even under uneven class work or -np 2.
+		// Preserves exact iclass % (node->size - 1) + 1 ownership and MPI broadcast order.
+		RCTIC(timer, RCT_1);
+		std::vector<int> owned_classes;
+		owned_classes.reserve(mymodel.nr_classes);
+		for (int iclass = 0; iclass < mymodel.nr_classes; iclass++)
+		{
+			if (wsum_model.pdf_class[iclass] > 0.)
+			{
+				const int reconstruct_rank1 = iclass % (node->size - 1) + 1;
+				if (node->rank == reconstruct_rank1 &&
+				    (wsum_model.BPref[iclass].weight).sum() > XMIPP_EQUAL_ACCURACY)
+				{
+					owned_classes.push_back(iclass);
+				}
+			}
+			else
+			{
+				mymodel.Iref[iclass].initZeros();
+			}
+		}
+
+		if (!node->isLeader() && !owned_classes.empty())
+		{
+			const int blush_mode = getBlushMpiParallelMode();
+			const int daemon_workers = BlushDaemonClient::instance().isActive()
+					? std::max(1, BlushDaemonClient::instance().numWorkers())
+					: 1;
+			// Scale concurrent Blush submissions to actual daemon GPU workers (honoring --j 1
+			// and scaling up to 8+ GPUs on multi-GPU nodes without oversubscribing 1-GPU hosts).
+			const int n_blush_thr = std::min<int>(
+					(int)owned_classes.size(),
+					std::max<int>(1, std::min<int>(nr_threads, daemon_workers)));
+			std::atomic<bool> has_err(false);
+			std::exception_ptr eptr = nullptr;
+			#pragma omp parallel for schedule(dynamic, 1) num_threads(n_blush_thr) if(n_blush_thr > 1)
+			for (size_t ci = 0; ci < owned_classes.size(); ci++)
+			{
+				if (has_err.load(std::memory_order_acquire))
+					continue;
+				const int iclass = owned_classes[ci];
+				try
+				{
+					(wsum_model.BPref[iclass]).updateSSNRarrays(
+							mymodel.tau2_fudge_factor,
+							mymodel.tau2_class[iclass],
+							mymodel.sigma2_class[iclass],
+							mymodel.data_vs_prior_class[iclass],
+							mymodel.fourier_coverage_class[iclass],
+							mymodel.fsc_halves_class[0],
+							avgctf2,
+							false,
+							(do_join_random_halves || do_always_join_random_halves),
+							do_correct_tau2_by_avgctf2);
+
+					FileName fn_ext_root;
+					if (iter > -1) fn_ext_root.compose(fn_out+"_it", iter, "", 3);
+					else fn_ext_root = fn_out;
+					fn_ext_root.compose(fn_ext_root+"_class", iclass+1, "", 3);
+					(wsum_model.BPref[iclass]).externalReconstruct(
+							mymodel.Iref[iclass],
+							fn_ext_root,
+							mymodel.fsc_halves_class[iclass],
+							mymodel.tau2_class[iclass],
+							mymodel.sigma2_class[iclass],
+							mymodel.data_vs_prior_class[iclass],
+							mymodel.pixel_size,
+							particle_diameter,
+							(do_join_random_halves || do_always_join_random_halves),
+							do_blush,
+							blush_args,
+							mymodel.tau2_fudge_factor,
+							(node->rank == 1 && ci == 0) ? 1 : 0,
+							std::string(""));
+
+					if (do_focused_center_pivot && focusedComIsNonZero())
+					{
+						mymodel.Iref[iclass].setXmippOrigin();
+						selfTranslate(mymodel.Iref[iclass], focused_com, DONT_WRAP);
+					}
+				}
+				catch (...)
+				{
+					#pragma omp critical(MlOptMpi_blush_exc)
+					{
+						if (!eptr)
+							eptr = std::current_exception();
+						has_err.store(true, std::memory_order_release);
+					}
+				}
+			}
+			if (eptr)
+				std::rethrow_exception(eptr);
+
+			if (blush_mode == 2 && node->rank == 1)
+			{
+				static bool blush_mpi_checked = false;
+				if (!blush_mpi_checked)
+				{
+					blush_mpi_checked = true;
+					const int iclass = owned_classes[0];
+					MultidimArray<RFLOAT> ref_vol;
+					MultidimArray<RFLOAT> ref_fsc = mymodel.fsc_halves_class[iclass];
+					MultidimArray<RFLOAT> ref_tau2 = mymodel.tau2_class[iclass];
+					MultidimArray<RFLOAT> ref_sig2 = mymodel.sigma2_class[iclass];
+					MultidimArray<RFLOAT> ref_dvp = mymodel.data_vs_prior_class[iclass];
+					FileName fn_chk_root;
+					if (iter > -1) fn_chk_root.compose(fn_out+"_it", iter, "", 3);
+					else fn_chk_root = fn_out;
+					fn_chk_root.compose(fn_chk_root+"_class", iclass+1, "", 3);
+					fn_chk_root += "_chk";
+					struct BlushChkCleanupGuard {
+						std::string pfx;
+						~BlushChkCleanupGuard() {
+							std::remove((pfx + ".log").c_str());
+							std::remove((pfx + ".star").c_str());
+							std::remove((pfx + "_out.star").c_str());
+							std::remove((pfx + ".mrc").c_str());
+							std::remove((pfx + "_data_real.mrc").c_str());
+							std::remove((pfx + "_data_imag.mrc").c_str());
+							std::remove((pfx + "_weight.mrc").c_str());
+						}
+					} chk_cleanup{std::string(fn_chk_root) + "_external_reconstruct"};
+					(wsum_model.BPref[iclass]).externalReconstruct(
+							ref_vol,
+							fn_chk_root,
+							ref_fsc,
+							ref_tau2,
+							ref_sig2,
+							ref_dvp,
+							mymodel.pixel_size,
+							particle_diameter,
+							(do_join_random_halves || do_always_join_random_halves),
+							do_blush,
+							blush_args,
+							mymodel.tau2_fudge_factor,
+							0,
+							std::string(""));
+					if (do_focused_center_pivot && focusedComIsNonZero())
+					{
+						ref_vol.setXmippOrigin();
+						selfTranslate(ref_vol, focused_com, DONT_WRAP);
+					}
+					const size_t nv = (size_t)MULTIDIM_SIZE(mymodel.Iref[iclass]);
+					if ((size_t)MULTIDIM_SIZE(ref_vol) != nv || nv == 0)
+						REPORT_ERROR("RELION_BLUSH_MPI_PARALLEL=2 self-check FAILED: output volume size mismatch");
+					const RFLOAT *p_par = MULTIDIM_ARRAY(mymodel.Iref[iclass]);
+					const RFLOAT *p_ref = MULTIDIM_ARRAY(ref_vol);
+					double sum_p = 0.0, sum_r = 0.0;
+					for (size_t i = 0; i < nv; i++)
+					{
+						if (!std::isfinite(p_par[i]) || !std::isfinite(p_ref[i]))
+							REPORT_ERROR("RELION_BLUSH_MPI_PARALLEL=2 self-check FAILED: non-finite voxel");
+						sum_p += p_par[i];
+						sum_r += p_ref[i];
+					}
+					const double mp = sum_p / (double)nv, mr = sum_r / (double)nv;
+					double num = 0.0, dp2 = 0.0, dr2 = 0.0, diff2 = 0.0, ref2 = 0.0;
+					for (size_t i = 0; i < nv; i++)
+					{
+						const double vp = p_par[i], vr = p_ref[i];
+						const double cp = vp - mp, cr = vr - mr;
+						num += cp * cr; dp2 += cp * cp; dr2 += cr * cr;
+						const double d = vp - vr;
+						diff2 += d * d; ref2 += vr * vr;
+					}
+					const double pearson = (dp2 > 0.0 && dr2 > 0.0) ? (num / std::sqrt(dp2 * dr2)) : ((diff2 == 0.0) ? 1.0 : 0.0);
+					const double rms_rel = std::sqrt(diff2 / std::max(1e-30, ref2));
+					if (!std::isfinite(pearson) || pearson < 0.99999 || rms_rel > 1e-4)
+					{
+						REPORT_ERROR("RELION_BLUSH_MPI_PARALLEL=2 self-check FAILED: pearson_r="
+								+ std::to_string(pearson) + " rms_rel=" + std::to_string(rms_rel));
+					}
+					std::cout << " [RELION_BLUSH_MPI_PARALLEL=2] PASS (rank=1, class=" << (iclass + 1)
+					          << ", owned=" << owned_classes.size() << ", thr=" << n_blush_thr
+					          << ", pearson_r=" << pearson << ", rms_rel=" << rms_rel << ")" << std::endl;
+				}
+			}
+		}
+		RCTOC(timer, RCT_1);
+	}
 	else
 	for (int ibody = 0; ibody < mymodel.nr_bodies; ibody++)
 	{
@@ -3874,7 +4302,8 @@ void MlOptimiserMpi::maximization()
 									do_blush,
 									blush_args,
 									mymodel.tau2_fudge_factor,
-									node->rank==1); // only first followers is verbose
+									node->rank==1,
+									do_blush ? std::string("") : formatExternalGpuSpec()); // only first followers is verbose
 						}
 						else
 						{
@@ -4030,7 +4459,9 @@ void MlOptimiserMpi::maximization()
 										(do_join_random_halves || do_always_join_random_halves),
 										do_blush,
 										blush_args,
-										mymodel.tau2_fudge_factor);
+										mymodel.tau2_fudge_factor,
+										0,
+										do_blush ? std::string("") : formatExternalGpuSpec());
 							}
 							else
 							{
@@ -4846,28 +5277,92 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 			Iunreg().setXmippOrigin();
 			Iunreg.setStatisticsInHeader();
 			Iunreg.setSamplingRateInHeader(mymodel.pixel_size);
-			// And write the resulting model to disc
-			Iunreg.write(fn_root+"_unfil.mrc");
+
+			// Wave 2 (Item 3): On intermediate iterations without external reconstruct/Blush,
+			// offload _unfil.mrc write to background i49w thread AND transfer exact float32-quantized
+			// half-map directly to rank 0 via MPI (eliminating both NFS write & NFS read-back stalls!).
+			const bool use_async_unfil_mpi = i49w::enabled() && (i49w::async3dMode() > 0) &&
+			                                 (iter > -1) && !has_converged && do_split_random_halves &&
+			                                 !do_external_reconstruct && !do_blush;
+			if (use_async_unfil_mpi)
+			{
+				Image<RFLOAT> *pimg = i49w::writer().acquire();
+				(*pimg)() = Iunreg();
+				pimg->setSamplingRateInHeader(mymodel.pixel_size);
+				i49w::writer().push(pimg, fn_root + "_unfil.mrc");
+
+				const int dims[4] = {
+					mymodel.current_size,
+					static_cast<int>(ZSIZE(Iunreg())),
+					static_cast<int>(YSIZE(Iunreg())),
+					static_cast<int>(XSIZE(Iunreg()))
+				};
+				const size_t nvox = static_cast<size_t>(dims[1]) * static_cast<size_t>(dims[2]) * static_cast<size_t>(dims[3]);
+				std::vector<float> fbuf(nvox);
+				const RFLOAT *src_p = MULTIDIM_ARRAY(Iunreg());
+				for (size_t idx = 0; idx < nvox; idx++)
+					fbuf[idx] = static_cast<float>(src_p[idx]);
+				const int dim_tag = (node->rank == reconstruct_rank1) ? MPITAG_INT : MPITAG_WAIT;
+				const int buf_tag = (node->rank == reconstruct_rank1) ? (MPITAG_INT + 71) : (MPITAG_WAIT + 72);
+				node->relion_MPI_Send((void*)dims, 4, MPI_INT, 0, dim_tag, MPI_COMM_WORLD);
+				node->relion_MPI_Send(fbuf.data(), static_cast<std::ptrdiff_t>(nvox), MPI_FLOAT, 0, buf_tag, MPI_COMM_WORLD);
+			}
+			else
+			{
+				// Synchronous write (final iteration, external reconstruct, Blush, or RELION_ASYNC_3D_WRITE=0)
+				Iunreg.write(fn_root+"_unfil.mrc");
+			}
 		}
 
-		// Point-to-point ready notifications after _unfil.mrc files are closed on disc,
-		// so followers can proceed directly to ibody + 1 while leader computes FSC for ibody.
+		const bool use_async_unfil_mpi = i49w::enabled() && (i49w::async3dMode() > 0) &&
+		                                 (iter > -1) && !has_converged && do_split_random_halves &&
+		                                 !do_external_reconstruct && !do_blush && (mymodel.ref_dim == 3);
+
+		// Point-to-point ready notifications (or direct float32 MPI half-map receive on rank 0)
 		MPI_Status status;
-		if (node->rank == reconstruct_rank1)
-			node->relion_MPI_Send(&mymodel.current_size, 1, MPI_INT, 0, MPITAG_INT, MPI_COMM_WORLD);
-		if (do_split_random_halves && node->rank == reconstruct_rank2)
+		Image<RFLOAT> Iunreg1_mpi, Iunreg2_mpi;
+		if (!use_async_unfil_mpi)
 		{
-			int ready = 1;
-			node->relion_MPI_Send(&ready, 1, MPI_INT, 0, MPITAG_WAIT, MPI_COMM_WORLD);
-		}
-		if (node->rank == 0)
-		{
-			node->relion_MPI_Recv(&mymodel.current_size, 1, MPI_INT, reconstruct_rank1, MPITAG_INT, MPI_COMM_WORLD, status);
-			if (do_split_random_halves)
+			if (node->rank == reconstruct_rank1)
+				node->relion_MPI_Send(&mymodel.current_size, 1, MPI_INT, 0, MPITAG_INT, MPI_COMM_WORLD);
+			if (do_split_random_halves && node->rank == reconstruct_rank2)
 			{
-				int ready = 0;
-				node->relion_MPI_Recv(&ready, 1, MPI_INT, reconstruct_rank2, MPITAG_WAIT, MPI_COMM_WORLD, status);
+				int ready = 1;
+				node->relion_MPI_Send(&ready, 1, MPI_INT, 0, MPITAG_WAIT, MPI_COMM_WORLD);
 			}
+			if (node->rank == 0)
+			{
+				node->relion_MPI_Recv(&mymodel.current_size, 1, MPI_INT, reconstruct_rank1, MPITAG_INT, MPI_COMM_WORLD, status);
+				if (do_split_random_halves)
+				{
+					int ready = 0;
+					node->relion_MPI_Recv(&ready, 1, MPI_INT, reconstruct_rank2, MPITAG_WAIT, MPI_COMM_WORLD, status);
+				}
+			}
+		}
+		else if (node->rank == 0)
+		{
+			int dims1[4] = {0, 0, 0, 0}, dims2[4] = {0, 0, 0, 0};
+			node->relion_MPI_Recv(dims1, 4, MPI_INT, reconstruct_rank1, MPITAG_INT, MPI_COMM_WORLD, status);
+			mymodel.current_size = dims1[0];
+			const size_t nvox1 = static_cast<size_t>(dims1[1]) * static_cast<size_t>(dims1[2]) * static_cast<size_t>(dims1[3]);
+			std::vector<float> fbuf1(nvox1);
+			node->relion_MPI_Recv(fbuf1.data(), static_cast<std::ptrdiff_t>(nvox1), MPI_FLOAT, reconstruct_rank1, MPITAG_INT + 71, MPI_COMM_WORLD, status);
+			Iunreg1_mpi().resize(dims1[1], dims1[2], dims1[3]);
+			RFLOAT *dst1 = MULTIDIM_ARRAY(Iunreg1_mpi());
+			for (size_t idx = 0; idx < nvox1; idx++)
+				dst1[idx] = static_cast<RFLOAT>(fbuf1[idx]);
+			fbuf1.clear();
+			fbuf1.shrink_to_fit();
+
+			node->relion_MPI_Recv(dims2, 4, MPI_INT, reconstruct_rank2, MPITAG_WAIT, MPI_COMM_WORLD, status);
+			const size_t nvox2 = static_cast<size_t>(dims2[1]) * static_cast<size_t>(dims2[2]) * static_cast<size_t>(dims2[3]);
+			std::vector<float> fbuf2(nvox2);
+			node->relion_MPI_Recv(fbuf2.data(), static_cast<std::ptrdiff_t>(nvox2), MPI_FLOAT, reconstruct_rank2, MPITAG_WAIT + 72, MPI_COMM_WORLD, status);
+			Iunreg2_mpi().resize(dims2[1], dims2[2], dims2[3]);
+			RFLOAT *dst2 = MULTIDIM_ARRAY(Iunreg2_mpi());
+			for (size_t idx = 0; idx < nvox2; idx++)
+				dst2[idx] = static_cast<RFLOAT>(fbuf2[idx]);
 		}
 
 		if (node->rank == 0) // Let's do this on the leader (hopefully it has more memory)
@@ -4879,25 +5374,33 @@ void MlOptimiserMpi::reconstructUnregularisedMapAndCalculateSolventCorrectedFSC(
 
 			// Read in the half-reconstruction from rank2 and perform the postprocessing-like FSC correction
 			Image<RFLOAT> Iunreg1, Iunreg2;
-			FileName fn_root1, fn_root2;
-			if (iter > -1)
-				fn_root1.compose(fn_out+"_it", iter, "", 3);
-			else
-				fn_root1 = fn_out;
-			if (mymodel.nr_bodies > 1)
+			if (use_async_unfil_mpi)
 			{
-				fn_root2.compose(fn_root1+"_half2_body", ibody+1, "", 3);
-				fn_root1.compose(fn_root1+"_half1_body", ibody+1, "", 3);
+				Iunreg1() = std::move(Iunreg1_mpi());
+				Iunreg2() = std::move(Iunreg2_mpi());
 			}
 			else
 			{
-				fn_root2.compose(fn_root1+"_half2_class", 1, "", 3);
-				fn_root1.compose(fn_root1+"_half1_class", 1, "", 3);
+				FileName fn_root1, fn_root2;
+				if (iter > -1)
+					fn_root1.compose(fn_out+"_it", iter, "", 3);
+				else
+					fn_root1 = fn_out;
+				if (mymodel.nr_bodies > 1)
+				{
+					fn_root2.compose(fn_root1+"_half2_body", ibody+1, "", 3);
+					fn_root1.compose(fn_root1+"_half1_body", ibody+1, "", 3);
+				}
+				else
+				{
+					fn_root2.compose(fn_root1+"_half2_class", 1, "", 3);
+					fn_root1.compose(fn_root1+"_half1_class", 1, "", 3);
+				}
+				fn_root1 += "_unfil.mrc";
+				fn_root2 += "_unfil.mrc";
+				Iunreg1.read(fn_root1);
+				Iunreg2.read(fn_root2);
 			}
-			fn_root1 += "_unfil.mrc";
-			fn_root2 += "_unfil.mrc";
-			Iunreg1.read(fn_root1);
-			Iunreg2.read(fn_root2);
 			Iunreg1().setXmippOrigin();
 			Iunreg2().setXmippOrigin();
 

@@ -24,6 +24,8 @@
 
 #include <src/ctf.h>
 #include <src/time.h>
+#include <src/acc/settings.h>
+#include <atomic>
 
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/jaz/single_particle/reference_map.h>
@@ -777,18 +779,63 @@ void DefocusEstimator::runDefocusOptimisation(
 		// achieves lower regularized 1D cost
 		std::vector<double> x_init = x1;
 		const int dzOff = mco.getParamOffset(ModularCtfOptimisation::Defocus);
-		#pragma omp parallel for schedule(static) num_threads(nr_omp_threads)
-		for (int p = 0; p < pc; p++)
+		const int fast_mode = getCtfRegFastMode();
+		if (fast_mode >= 1)
 		{
-			if (priorAlpha[p] > 0.0)
+			std::vector<double> cost_pl;
+			mco.evaluateParticles1DCost(x1, priorDzPlane, priorAlpha, cost_pl);
+
+			double max_s1_rel = 0.0;
+			for (int p = 0; p < pc; p++)
 			{
-				const double dz_stage1 = x1[dzOff + p];
-				const double dz_plane  = priorDzPlane[p];
-				const double cost_s1   = mco.evaluateParticle1DCost(p, x1, dz_stage1);
-				const double cost_pl   = mco.evaluateParticle1DCost(p, x1, dz_plane);
-				if (cost_pl < cost_s1)
+				if (priorAlpha[p] > 0.0)
 				{
-					x_init[dzOff + p] = dz_plane;
+					const double dz_stage1 = x1[dzOff + p];
+					const double dz_plane  = priorDzPlane[p];
+					const double diff      = dz_stage1 - dz_plane;
+					const double cost_s1   = E[p] + 0.5 * priorAlpha[p] * diff * diff;
+					if (fast_mode == 2)
+					{
+						const double ref_s1 = mco.evaluateParticle1DCost(p, x1, dz_stage1);
+						const double ad = std::fabs(cost_s1 - ref_s1);
+						const double rel = ad / std::max(1e-30, std::fabs(ref_s1));
+						if (!std::isfinite(ad) || ad > 1e-18 + 1e-10 * std::fabs(ref_s1))
+						{
+							REPORT_ERROR("RELION_CTF_REG_FAST=2 self-check FAILED in cost_s1 reuse: rel=" + std::to_string(rel));
+						}
+						if (rel > max_s1_rel) max_s1_rel = rel;
+					}
+					if (cost_pl[p] < cost_s1)
+					{
+						x_init[dzOff + p] = dz_plane;
+					}
+				}
+			}
+			if (fast_mode == 2)
+			{
+				static std::atomic<int> s1_checks(0);
+				if (s1_checks.fetch_add(1, std::memory_order_relaxed) < 4)
+				{
+					std::cout << " [RELION_CTF_REG_FAST=2] PASS Stage3A cost_s1 reuse (pc=" << pc
+					          << ", max_rel=" << max_s1_rel << ")" << std::endl;
+				}
+			}
+		}
+		else
+		{
+			#pragma omp parallel for schedule(static) num_threads(nr_omp_threads)
+			for (int p = 0; p < pc; p++)
+			{
+				if (priorAlpha[p] > 0.0)
+				{
+					const double dz_stage1 = x1[dzOff + p];
+					const double dz_plane  = priorDzPlane[p];
+					const double cost_s1   = mco.evaluateParticle1DCost(p, x1, dz_stage1);
+					const double cost_pl   = mco.evaluateParticle1DCost(p, x1, dz_plane);
+					if (cost_pl < cost_s1)
+					{
+						x_init[dzOff + p] = dz_plane;
+					}
 				}
 			}
 		}
@@ -799,9 +846,10 @@ void DefocusEstimator::runDefocusOptimisation(
 		// LBFGS_ALREADY_MINIMIZED. Scaling eps relative to ||g(x_init)|| / ||x_init||
 		// guarantees >= 1e4x gradient reduction independent of box size and sigma_z.
 		double stage3_eps = 1e-9;
+		double f_init = 0.0;
+		std::vector<double> g_init(x_init.size(), 0.0);
 		{
-			std::vector<double> g_init(x_init.size(), 0.0);
-			mco.gradAndValue(x_init, g_init);
+			f_init = mco.gradAndValue(x_init, g_init);
 			double g2 = 0.0, x2 = 0.0;
 			for (size_t i = 0; i < x_init.size(); i++)
 			{
@@ -816,7 +864,45 @@ void DefocusEstimator::runDefocusOptimisation(
 			}
 		}
 
-		std::vector<double> x3 = LBFGS::optimize(x_init, mco, debug, max_iters, stage3_eps, 1e-12);
+		std::vector<double> x3;
+		if (fast_mode >= 1)
+		{
+			struct CachedInitOptimisation : public FastDifferentiableOptimization
+			{
+				const ModularCtfOptimisation& base;
+				const std::vector<double>& x0_ref;
+				double f0_val;
+				const std::vector<double>& g0_ref;
+				mutable bool consumed;
+
+				CachedInitOptimisation(
+					const ModularCtfOptimisation& b,
+					const std::vector<double>& x0,
+					double f0,
+					const std::vector<double>& g0)
+					: base(b), x0_ref(x0), f0_val(f0), g0_ref(g0), consumed(false) {}
+
+				double gradAndValue(const std::vector<double>& x, std::vector<double>& gradDest) const override
+				{
+					if (!consumed && x.size() == x0_ref.size() &&
+					    std::equal(x.begin(), x.end(), x0_ref.begin()))
+					{
+						consumed = true;
+						gradDest = g0_ref;
+						return f0_val;
+					}
+					consumed = true;
+					return base.gradAndValue(x, gradDest);
+				}
+			};
+
+			CachedInitOptimisation cachedOpt(mco, x_init, f_init, g_init);
+			x3 = LBFGS::optimize(x_init, cachedOpt, debug, max_iters, stage3_eps, 1e-12);
+		}
+		else
+		{
+			x3 = LBFGS::optimize(x_init, mco, debug, max_iters, stage3_eps, 1e-12);
+		}
 		mco.clearDefocusPrior();
 		mco.writeToTable(x3);
 		return;

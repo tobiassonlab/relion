@@ -640,85 +640,133 @@ void MlModel::write(FileName fn_out, HealpixSampling &sampling, bool do_write_bi
 	// A. Write images
 	if (ref_dim == 2)
 	{
-		Image<RFLOAT> img(XSIZE(Iref[0]), YSIZE(Iref[0]), 1, nr_classes_bodies);
-		for (int iclass = 0; iclass < nr_classes_bodies; iclass++)
+		const bool i49_async_2d = i49w::asyncScope() && i49w::enabled() && nr_bodies == 1;
+		if (i49_async_2d)
 		{
-			FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(Iref[iclass])
+			Image<RFLOAT> *pimg = new Image<RFLOAT>(XSIZE(Iref[0]), YSIZE(Iref[0]), 1, nr_classes_bodies);
+			#pragma omp parallel for schedule(static) if(nr_classes_bodies > 1)
+			for (int iclass = 0; iclass < nr_classes_bodies; iclass++)
 			{
-				DIRECT_NZYX_ELEM(img(), iclass, 0, i, j) = DIRECT_A2D_ELEM(Iref[iclass], i, j);
-			}
-		}
-		img.setSamplingRateInHeader(pixel_size);
-		if (nr_bodies > 1)
-			img.write(fn_out + "_bodies.mrcs");
-		else
-			img.write(fn_out + "_classes.mrcs");
-
-		if (do_grad)
-		{
-			int nr_grads = pseudo_halfsets ? nr_classes_bodies * 2 : nr_classes_bodies;
-			Image<RFLOAT> img1(XSIZE(Igrad1[0])*2, YSIZE(Igrad1[0]), 1, nr_grads);
-			for (int iclass = 0; iclass < nr_classes; iclass++)
-			{
-				FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(Igrad1[iclass])
+				FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(Iref[iclass])
 				{
-					DIRECT_NZYX_ELEM(img1(), iclass, 0, i, j*2+0) = DIRECT_A2D_ELEM(Igrad1[iclass], i, j).real;
-					DIRECT_NZYX_ELEM(img1(), iclass, 0, i, j*2+1) = DIRECT_A2D_ELEM(Igrad1[iclass], i, j).imag;
-
+					DIRECT_NZYX_ELEM((*pimg)(), iclass, 0, i, j) = DIRECT_A2D_ELEM(Iref[iclass], i, j);
 				}
-				if (pseudo_halfsets)
+			}
+			pimg->setSamplingRateInHeader(pixel_size);
+			i49w::writer().push(pimg, fn_out + "_classes.mrcs");
+
+			if (do_grad)
+			{
+				int nr_grads = pseudo_halfsets ? nr_classes_bodies * 2 : nr_classes_bodies;
+				Image<RFLOAT> *pimg1 = new Image<RFLOAT>(XSIZE(Igrad1[0])*2, YSIZE(Igrad1[0]), 1, nr_grads);
+				#pragma omp parallel for schedule(static) if(nr_classes > 1)
+				for (int iclass = 0; iclass < nr_classes; iclass++)
 				{
 					FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(Igrad1[iclass])
 					{
-						DIRECT_NZYX_ELEM(img1(), iclass + nr_classes, 0, i, j*2+0) = DIRECT_A2D_ELEM(Igrad1[iclass + nr_classes], i, j).real;
-						DIRECT_NZYX_ELEM(img1(), iclass + nr_classes, 0, i, j*2+1) = DIRECT_A2D_ELEM(Igrad1[iclass + nr_classes], i, j).imag;
+						DIRECT_NZYX_ELEM((*pimg1)(), iclass, 0, i, j*2+0) = DIRECT_A2D_ELEM(Igrad1[iclass], i, j).real;
+						DIRECT_NZYX_ELEM((*pimg1)(), iclass, 0, i, j*2+1) = DIRECT_A2D_ELEM(Igrad1[iclass], i, j).imag;
+					}
+					if (pseudo_halfsets)
+					{
+						FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(Igrad1[iclass])
+						{
+							DIRECT_NZYX_ELEM((*pimg1)(), iclass + nr_classes, 0, i, j*2+0) = DIRECT_A2D_ELEM(Igrad1[iclass + nr_classes], i, j).real;
+							DIRECT_NZYX_ELEM((*pimg1)(), iclass + nr_classes, 0, i, j*2+1) = DIRECT_A2D_ELEM(Igrad1[iclass + nr_classes], i, j).imag;
+						}
 					}
 				}
-			}
-			img1.write(fn_out + "_1moment.mrcs");
+				i49w::writer().push(pimg1, fn_out + "_1moment.mrcs");
 
-			Image<RFLOAT> img2(XSIZE(Igrad1[0])*2, YSIZE(Igrad1[0]), 1, nr_classes_bodies);
-			for (int iclass = 0; iclass < nr_classes; iclass++)
-			{
-				FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(Igrad2[iclass])
+				Image<RFLOAT> *pimg2 = new Image<RFLOAT>(XSIZE(Igrad1[0])*2, YSIZE(Igrad1[0]), 1, nr_classes_bodies);
+				#pragma omp parallel for schedule(static) if(nr_classes > 1)
+				for (int iclass = 0; iclass < nr_classes; iclass++)
+				{
+					FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(Igrad2[iclass])
 					{
-						DIRECT_NZYX_ELEM(img2(), iclass, 0, i, j*2+0) = DIRECT_A2D_ELEM(Igrad2[iclass], i, j).real;
-						DIRECT_NZYX_ELEM(img2(), iclass, 0, i, j*2+1) = DIRECT_A2D_ELEM(Igrad2[iclass], i, j).imag;
+						DIRECT_NZYX_ELEM((*pimg2)(), iclass, 0, i, j*2+0) = DIRECT_A2D_ELEM(Igrad2[iclass], i, j).real;
+						DIRECT_NZYX_ELEM((*pimg2)(), iclass, 0, i, j*2+1) = DIRECT_A2D_ELEM(Igrad2[iclass], i, j).imag;
 					}
-
+				}
+				i49w::writer().push(pimg2, fn_out + "_2moment.mrcs");
 			}
-			img2.write(fn_out + "_2moment.mrcs");
+		}
+		else
+		{
+			Image<RFLOAT> img(XSIZE(Iref[0]), YSIZE(Iref[0]), 1, nr_classes_bodies);
+			for (int iclass = 0; iclass < nr_classes_bodies; iclass++)
+			{
+				FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(Iref[iclass])
+				{
+					DIRECT_NZYX_ELEM(img(), iclass, 0, i, j) = DIRECT_A2D_ELEM(Iref[iclass], i, j);
+				}
+			}
+			img.setSamplingRateInHeader(pixel_size);
+			if (nr_bodies > 1)
+				img.write(fn_out + "_bodies.mrcs");
+			else
+				img.write(fn_out + "_classes.mrcs");
+
+			if (do_grad)
+			{
+				int nr_grads = pseudo_halfsets ? nr_classes_bodies * 2 : nr_classes_bodies;
+				Image<RFLOAT> img1(XSIZE(Igrad1[0])*2, YSIZE(Igrad1[0]), 1, nr_grads);
+				for (int iclass = 0; iclass < nr_classes; iclass++)
+				{
+					FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(Igrad1[iclass])
+					{
+						DIRECT_NZYX_ELEM(img1(), iclass, 0, i, j*2+0) = DIRECT_A2D_ELEM(Igrad1[iclass], i, j).real;
+						DIRECT_NZYX_ELEM(img1(), iclass, 0, i, j*2+1) = DIRECT_A2D_ELEM(Igrad1[iclass], i, j).imag;
+
+					}
+					if (pseudo_halfsets)
+					{
+						FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(Igrad1[iclass])
+						{
+							DIRECT_NZYX_ELEM(img1(), iclass + nr_classes, 0, i, j*2+0) = DIRECT_A2D_ELEM(Igrad1[iclass + nr_classes], i, j).real;
+							DIRECT_NZYX_ELEM(img1(), iclass + nr_classes, 0, i, j*2+1) = DIRECT_A2D_ELEM(Igrad1[iclass + nr_classes], i, j).imag;
+						}
+					}
+				}
+				img1.write(fn_out + "_1moment.mrcs");
+
+				Image<RFLOAT> img2(XSIZE(Igrad1[0])*2, YSIZE(Igrad1[0]), 1, nr_classes_bodies);
+				for (int iclass = 0; iclass < nr_classes; iclass++)
+				{
+					FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY2D(Igrad2[iclass])
+						{
+							DIRECT_NZYX_ELEM(img2(), iclass, 0, i, j*2+0) = DIRECT_A2D_ELEM(Igrad2[iclass], i, j).real;
+							DIRECT_NZYX_ELEM(img2(), iclass, 0, i, j*2+1) = DIRECT_A2D_ELEM(Igrad2[iclass], i, j).imag;
+						}
+
+				}
+				img2.write(fn_out + "_2moment.mrcs");
+			}
 		}
 	}
 	else
 	{
 		Image<RFLOAT> img;
-		const bool i49_async = i49w::asyncScope() && i49w::enabled() && nr_bodies == 1;
+		const bool i49_async = i49w::asyncScope() && i49w::enabled() && (nr_bodies == 1 || i49w::async3dMode() > 0);
 		// Set correct voxel size in the header
 		for (int iclass = 0; iclass < nr_classes_bodies; iclass++)
 		{
+			if (nr_bodies > 1)
+				fn_tmp.compose(fn_out+"_body", iclass+1, "mrc", 3);
+			else
+				fn_tmp.compose(fn_out+"_class", iclass+1, "mrc", 3);
+
 			if (i49_async)
 			{
-				// I49-S3: per-iteration single-body map written asynchronously (byte-identical to img.write)
+				// Per-iteration 3D class/body map written asynchronously (byte-identical to img.write)
 				Image<RFLOAT> *pimg = i49w::writer().acquire();
 				(*pimg)() = Iref[iclass];
 				pimg->setSamplingRateInHeader(pixel_size);
-				fn_tmp.compose(fn_out+"_class", iclass+1, "mrc", 3);
 				i49w::writer().push(pimg, fn_tmp);
 				continue;
 			}
 			img() = Iref[iclass];
 			img.setSamplingRateInHeader(pixel_size);
-			if (nr_bodies > 1)
-			{
-				fn_tmp.compose(fn_out+"_body", iclass+1, "mrc", 3);
-				// apply the body mask for output to the user
-				// No! That interferes with a clean continuation of multibody refinement, as ref will be masked 2x then!
-				// img() *= masks_bodies[iclass];
-			}
-			else
-				fn_tmp.compose(fn_out+"_class", iclass+1, "mrc", 3);
-
 			img.write(fn_tmp);
 		}
 

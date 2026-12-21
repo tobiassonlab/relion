@@ -212,6 +212,23 @@ __global__ void cuda_kernel_cosineFilter(	XFLOAT *vol,
 											XFLOAT cosine_width,
 											XFLOAT sum_bg_total);
 
+__global__ void cuda_kernel_cosineFilterFromSums(	XFLOAT *vol,
+													long int vol_size,
+													long int xdim,
+													long int ydim,
+													long int zdim,
+													long int xinit,
+													long int yinit,
+													long int zinit,
+													bool do_noise,
+													XFLOAT *noise,
+													XFLOAT radius,
+													XFLOAT radius_p,
+													XFLOAT cosine_width,
+													const XFLOAT *g_sum,
+													const XFLOAT *g_sum_bg,
+													int n_sums);
+
 __global__ void cuda_kernel_initOrientations(RFLOAT *pdfs, XFLOAT *pdf_orientation, bool *pdf_orientation_zeros, size_t sz);
 
 //----------------------------------------------------------------------------

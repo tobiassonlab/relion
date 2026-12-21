@@ -986,16 +986,66 @@ void stageAPrepare2D(MlClass *accMLO, Member2D &m, int thread_id, AccPtrFactory 
 	m.trans_xyz.setSize((size_t)m.translation_num * 3);
 	m.corr_img.setSize((size_t)m.image_size);
 
-	std::vector<XFLOAT> h_trans_xyz((size_t)m.translation_num * 3);
-	std::vector<RFLOAT> txv, tyv, tzv;
-	for (long int it = 0; it < (long int)m.translation_num; it++)
+	if (getVdamPipeOptMode() > 0)
 	{
-		baseMLO->sampling.getTranslationsInPixel(it, 0, my_pixel_size, txv, tyv, tzv, false);
-		h_trans_xyz[it]                         = (XFLOAT)(-2.0 * PI * txv[0] / (double)baseMLO->image_full_size[optics_group]);
-		h_trans_xyz[m.translation_num + it]     = (XFLOAT)(-2.0 * PI * tyv[0] / (double)baseMLO->image_full_size[optics_group]);
-		h_trans_xyz[2 * m.translation_num + it] = (XFLOAT)0.0;
+		struct TransXyzCache
+		{
+			const MlOptimiser *owner = nullptr;
+			int iter = -1;
+			int optics_group = -1;
+			unsigned long translation_num = 0;
+			int full_size = 0;
+			RFLOAT pixel_size = 0.0;
+			RFLOAT offset_range = 0.0;
+			RFLOAT offset_step = 0.0;
+			RFLOAT random_perturbation = 0.0;
+			std::vector<XFLOAT> data;
+		};
+		static thread_local TransXyzCache tcache;
+		const int full_sz = baseMLO->image_full_size[optics_group];
+		const RFLOAT cur_off_range = baseMLO->sampling.offset_range;
+		const RFLOAT cur_off_step  = baseMLO->sampling.offset_step;
+		const RFLOAT cur_pert      = baseMLO->sampling.random_perturbation;
+		if (tcache.owner != baseMLO || tcache.iter != baseMLO->iter ||
+		    tcache.optics_group != optics_group || tcache.translation_num != m.translation_num ||
+		    tcache.full_size != full_sz || tcache.pixel_size != my_pixel_size ||
+		    tcache.offset_range != cur_off_range || tcache.offset_step != cur_off_step ||
+		    tcache.random_perturbation != cur_pert)
+		{
+			tcache.data.resize((size_t)m.translation_num * 3);
+			std::vector<RFLOAT> txv, tyv, tzv;
+			for (long int it = 0; it < (long int)m.translation_num; it++)
+			{
+				baseMLO->sampling.getTranslationsInPixel(it, 0, my_pixel_size, txv, tyv, tzv, false);
+				tcache.data[it]                         = (XFLOAT)(-2.0 * PI * txv[0] / (double)full_sz);
+				tcache.data[m.translation_num + it]     = (XFLOAT)(-2.0 * PI * tyv[0] / (double)full_sz);
+				tcache.data[2 * m.translation_num + it] = (XFLOAT)0.0;
+			}
+			tcache.owner = baseMLO;
+			tcache.iter = baseMLO->iter;
+			tcache.optics_group = optics_group;
+			tcache.translation_num = m.translation_num;
+			tcache.full_size = full_sz;
+			tcache.pixel_size = my_pixel_size;
+			tcache.offset_range = cur_off_range;
+			tcache.offset_step = cur_off_step;
+			tcache.random_perturbation = cur_pert;
+		}
+		fine2d::uploadViaPinnedStage(m.trans_xyz, tcache.data.data(), tcache.data.size(), cudaStreamPerThread);
 	}
-	fine2d::uploadViaPinnedStage(m.trans_xyz, h_trans_xyz.data(), h_trans_xyz.size(), cudaStreamPerThread);
+	else
+	{
+		std::vector<XFLOAT> h_trans_xyz((size_t)m.translation_num * 3);
+		std::vector<RFLOAT> txv, tyv, tzv;
+		for (long int it = 0; it < (long int)m.translation_num; it++)
+		{
+			baseMLO->sampling.getTranslationsInPixel(it, 0, my_pixel_size, txv, tyv, tzv, false);
+			h_trans_xyz[it]                         = (XFLOAT)(-2.0 * PI * txv[0] / (double)baseMLO->image_full_size[optics_group]);
+			h_trans_xyz[m.translation_num + it]     = (XFLOAT)(-2.0 * PI * tyv[0] / (double)baseMLO->image_full_size[optics_group]);
+			h_trans_xyz[2 * m.translation_num + it] = (XFLOAT)0.0;
+		}
+		fine2d::uploadViaPinnedStage(m.trans_xyz, h_trans_xyz.data(), h_trans_xyz.size(), cudaStreamPerThread);
+	}
 
 	const XFLOAT scale_correction = baseMLO->do_scale_correction ? (XFLOAT)baseMLO->mymodel.scale_correction[group_id] : (XFLOAT)1.0;
 	const int exp_current_image_size = (baseMLO->strict_highres_exp > 0. || baseMLO->adaptive_oversampling > 0)

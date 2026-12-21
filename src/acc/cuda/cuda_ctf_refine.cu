@@ -11,6 +11,7 @@
 #ifdef _CUDA_ENABLED
 
 #include "src/acc/cuda/cuda_reconstruct.h"
+#include "src/acc/settings.h"
 
 #include <algorithm>
 #include <cmath>
@@ -365,8 +366,16 @@ __global__ void k_extractDefocusCompactFP64(
 		d_O2[b] = s_o2[0];
 }
 
-// Kernel 4: GPU L-BFGS gradAndValue for ModularCtfOptimisation (used when FP64 ratio <= 4)
-// Static shared memory: 8 * 256 * 8 = 16 KiB (well under 48 KiB sm_75 limit)
+__device__ __forceinline__ double warpReduceSumFP64(double val)
+{
+	#pragma unroll
+	for (int offset = 16; offset > 0; offset >>= 1)
+		val += __shfl_down_sync(0xffffffffu, val, offset);
+	return val;
+}
+
+// Kernel 4: GPU L-BFGS gradAndValue for ModularCtfOptimisation
+// Uses warp-shuffle reduction (512 B shared memory vs 16 KiB) and active_param_mask.
 __global__ void k_evalDefocusGradAndValueFP64(
 	const double * __restrict__ d_P2,
 	const double * __restrict__ d_OP,
@@ -381,6 +390,254 @@ __global__ void k_evalDefocusGradAndValueFP64(
 	const double * const * __restrict__ d_goff_ptrs,
 	const double * __restrict__ d_part_params, // [pc * 7]
 	double * __restrict__ d_part_out,          // [pc * 8]
+	int total_particles,
+	unsigned int active_param_mask)
+{
+	const int p = static_cast<int>(blockIdx.x);
+	if (p >= total_particles) return;
+
+	const int og = d_part_og[p];
+	const int n_act = d_og_n_active[og];
+	const size_t off = d_part_offsets[p];
+
+	const double *p2_arr = d_P2 + off;
+	const double *op_arr = d_OP + off;
+	const double *xu2_arr = d_xu2_ptrs[og];
+	const double *yu2_arr = d_yu2_ptrs[og];
+	const double *xy2_arr = d_two_xuyu_ptrs[og];
+	const double *u4_arr  = d_u4_ptrs[og];
+	const double *goff_arr = (d_goff_ptrs != NULL) ? d_goff_ptrs[og] : NULL;
+
+	const double *pp = d_part_params + static_cast<size_t>(p) * 7;
+	const double ph = pp[0];
+	const double dz = pp[1];
+	const double a1 = pp[2];
+	const double a2 = pp[3];
+	const double cs = pp[4];
+	const double bf = pp[5];
+	const double kf = pp[6];
+
+	const double dz_p_a1 = dz + a1;
+	const double dz_m_a1 = dz - a1;
+	const bool bf_zero = (bf == 0.0);
+	const double neg_bf_4 = -0.25 * bf;
+	const bool need_ph = (active_param_mask & (1u << 0)) != 0;
+	const bool need_dz = (active_param_mask & (1u << 1)) != 0;
+	const bool need_a1 = (active_param_mask & (1u << 2)) != 0;
+	const bool need_a2 = (active_param_mask & (1u << 3)) != 0;
+	const bool need_cs = (active_param_mask & (1u << 4)) != 0;
+	const bool need_bf = (active_param_mask & (1u << 5)) != 0;
+	const bool need_kf = (active_param_mask & (1u << 6)) != 0;
+	const bool need_gamma_grad = need_ph || need_dz || need_a1 || need_a2 || need_cs;
+
+	double e_sum = 0.0;
+	double g_ph = 0.0, g_dz = 0.0, g_a1 = 0.0, g_a2 = 0.0;
+	double g_cs = 0.0, g_bf = 0.0, g_kf = 0.0;
+
+	for (int k = static_cast<int>(threadIdx.x); k < n_act; k += static_cast<int>(blockDim.x))
+	{
+		const double x2  = __ldg(&xu2_arr[k]);
+		const double y2  = __ldg(&yu2_arr[k]);
+		const double xy2 = __ldg(&xy2_arr[k]);
+		const double u4k = __ldg(&u4_arr[k]);
+		const double u2  = x2 + y2;
+		const double goff = (goff_arr != NULL) ? __ldg(&goff_arr[k]) : 0.0;
+
+		const double gamma = ph + dz_p_a1 * x2 + a2 * xy2 + dz_m_a1 * y2 + cs * u4k + goff;
+		double sg, cg;
+		sincos(gamma, &sg, &cg);
+
+		const double env = bf_zero ? 1.0 : exp(neg_bf_4 * u2);
+		const double wave = -sg;
+		const double kf_env = kf * env;
+		const double ctfVal = kf_env * wave;
+
+		const double p2 = p2_arr[k];
+		const double op = op_arr[k];
+
+		e_sum += ctfVal * (ctfVal * p2 - 2.0 * op);
+
+		const double dE_dCtf = 2.0 * (ctfVal * p2 - op);
+		if (need_gamma_grad)
+		{
+			const double dE_dGamma = dE_dCtf * kf_env * (-cg);
+			if (need_ph) g_ph += dE_dGamma;
+			if (need_dz) g_dz += dE_dGamma * u2;
+			if (need_a1) g_a1 += dE_dGamma * (x2 - y2);
+			if (need_a2) g_a2 += dE_dGamma * xy2;
+			if (need_cs) g_cs += dE_dGamma * u4k;
+		}
+		if (need_bf) g_bf += dE_dCtf * ctfVal * (-0.25 * u2);
+		if (need_kf) g_kf += dE_dCtf * env * wave;
+	}
+
+	const int tid = static_cast<int>(threadIdx.x);
+	const int lane = tid & 31;
+	const int warp = tid >> 5;
+
+	double vals[8] = {e_sum, g_ph, g_dz, g_a1, g_a2, g_cs, g_bf, g_kf};
+	__shared__ double s_warp[8][8];
+
+	#pragma unroll
+	for (int r = 0; r < 8; r++)
+	{
+		if (r == 0 || ((active_param_mask & (1u << (r - 1))) != 0))
+		{
+			double v = warpReduceSumFP64(vals[r]);
+			if (lane == 0) s_warp[r][warp] = v;
+		}
+		else if (lane == 0)
+		{
+			s_warp[r][warp] = 0.0;
+		}
+	}
+	__syncthreads();
+
+	if (warp == 0)
+	{
+		double *out_p = d_part_out + static_cast<size_t>(p) * 8;
+		#pragma unroll
+		for (int r = 0; r < 8; r++)
+		{
+			if (r == 0 || ((active_param_mask & (1u << (r - 1))) != 0))
+			{
+				double v = (lane < 8) ? s_warp[r][lane] : 0.0;
+				v = warpReduceSumFP64(v);
+				if (lane == 0)
+					out_p[r] = (r == 0) ? (v + d_O2[p]) : v;
+			}
+			else if (lane == 0)
+			{
+				out_p[r] = 0.0;
+			}
+		}
+	}
+}
+
+// Kernel 4b: Stage-1 empirical-Bayes diagnostics (E[p], H[p], V[p]) in exact FP64
+__global__ void k_evalDefocusDiagnosticsFP64(
+	const double * __restrict__ d_P2,
+	const double * __restrict__ d_OP,
+	const double * __restrict__ d_O2,
+	const int * __restrict__ d_part_og,
+	const size_t * __restrict__ d_part_offsets,
+	const int * __restrict__ d_og_n_active,
+	const double * const * __restrict__ d_xu2_ptrs,
+	const double * const * __restrict__ d_yu2_ptrs,
+	const double * const * __restrict__ d_two_xuyu_ptrs,
+	const double * const * __restrict__ d_u4_ptrs,
+	const double * const * __restrict__ d_goff_ptrs,
+	const double * const * __restrict__ d_f_freq_ptrs,
+	const double * __restrict__ d_part_params_k1, // [pc * 8]: ph, dz, a1, a2, cs, bf, kf, K1
+	double * __restrict__ d_ehv_out,              // [pc * 3]: E, H, V
+	int total_particles)
+{
+	const int p = static_cast<int>(blockIdx.x);
+	if (p >= total_particles) return;
+
+	const int og = d_part_og[p];
+	const int n_act = d_og_n_active[og];
+	const size_t off = d_part_offsets[p];
+
+	const double *p2_arr = d_P2 + off;
+	const double *op_arr = d_OP + off;
+	const double *xu2_arr = d_xu2_ptrs[og];
+	const double *yu2_arr = d_yu2_ptrs[og];
+	const double *xy2_arr = d_two_xuyu_ptrs[og];
+	const double *u4_arr  = d_u4_ptrs[og];
+	const double *goff_arr = (d_goff_ptrs != NULL) ? d_goff_ptrs[og] : NULL;
+	const double *ff_arr   = d_f_freq_ptrs[og];
+
+	const double *pp = d_part_params_k1 + static_cast<size_t>(p) * 8;
+	const double ph = pp[0];
+	const double dz = pp[1];
+	const double a1 = pp[2];
+	const double a2 = pp[3];
+	const double cs = pp[4];
+	const double bf = pp[5];
+	const double kf = pp[6];
+	const double K1 = pp[7];
+
+	const double dz_p_a1 = dz + a1;
+	const double dz_m_a1 = dz - a1;
+	const bool bf_zero = (bf == 0.0);
+	const double neg_bf_4 = -0.25 * bf;
+
+	double e_sum = 0.0;
+	double h_sum = 0.0;
+	double v_sum = 0.0;
+
+	for (int k = static_cast<int>(threadIdx.x); k < n_act; k += static_cast<int>(blockDim.x))
+	{
+		const double x2  = __ldg(&xu2_arr[k]);
+		const double y2  = __ldg(&yu2_arr[k]);
+		const double xy2 = __ldg(&xy2_arr[k]);
+		const double u4k = __ldg(&u4_arr[k]);
+		const double u2  = x2 + y2;
+		const double goff = (goff_arr != NULL) ? __ldg(&goff_arr[k]) : 0.0;
+
+		const double gamma = ph + dz_p_a1 * x2 + a2 * xy2 + dz_m_a1 * y2 + cs * u4k + goff;
+		double sg, cg;
+		sincos(gamma, &sg, &cg);
+
+		const double env = bf_zero ? 1.0 : exp(neg_bf_4 * u2);
+		const double kf_env = kf * env;
+		const double ctfVal = kf_env * (-sg);
+
+		const double p2 = p2_arr[k];
+		const double op = op_arr[k];
+
+		e_sum += ctfVal * (ctfVal * p2 - 2.0 * op);
+
+		const double c_prime = K1 * u2 * kf_env * cg;
+		const double cp2_p2 = (c_prime * c_prime) * p2;
+		h_sum += cp2_p2;
+		v_sum += __ldg(&ff_arr[k]) * cp2_p2;
+	}
+
+	const int tid = static_cast<int>(threadIdx.x);
+	const int lane = tid & 31;
+	const int warp = tid >> 5;
+	__shared__ double s_warp[3][8];
+
+	double vals[3] = {e_sum, h_sum, v_sum};
+	#pragma unroll
+	for (int r = 0; r < 3; r++)
+	{
+		double v = warpReduceSumFP64(vals[r]);
+		if (lane == 0) s_warp[r][warp] = v;
+	}
+	__syncthreads();
+
+	if (warp == 0)
+	{
+		double *out_p = d_ehv_out + static_cast<size_t>(p) * 3;
+		#pragma unroll
+		for (int r = 0; r < 3; r++)
+		{
+			double v = (lane < 8) ? s_warp[r][lane] : 0.0;
+			v = warpReduceSumFP64(v);
+			if (lane == 0)
+				out_p[r] = (r == 0) ? (v + d_O2[p]) : (2.0 * v);
+		}
+	}
+}
+
+// Kernel 4c: Exact 1D defocus data cost using sin(gamma) only (for Stage 3A basin escape)
+__global__ void k_evalDefocus1DCostFP64(
+	const double * __restrict__ d_P2,
+	const double * __restrict__ d_OP,
+	const double * __restrict__ d_O2,
+	const int * __restrict__ d_part_og,
+	const size_t * __restrict__ d_part_offsets,
+	const int * __restrict__ d_og_n_active,
+	const double * const * __restrict__ d_xu2_ptrs,
+	const double * const * __restrict__ d_yu2_ptrs,
+	const double * const * __restrict__ d_two_xuyu_ptrs,
+	const double * const * __restrict__ d_u4_ptrs,
+	const double * const * __restrict__ d_goff_ptrs,
+	const double * __restrict__ d_part_params, // [pc * 7]
+	double * __restrict__ d_cost_out,          // [pc]
 	int total_particles)
 {
 	const int p = static_cast<int>(blockIdx.x);
@@ -413,9 +670,6 @@ __global__ void k_evalDefocusGradAndValueFP64(
 	const double neg_bf_4 = -0.25 * bf;
 
 	double e_sum = 0.0;
-	double g_ph = 0.0, g_dz = 0.0, g_a1 = 0.0, g_a2 = 0.0;
-	double g_cs = 0.0, g_bf = 0.0, g_kf = 0.0;
-
 	for (int k = static_cast<int>(threadIdx.x); k < n_act; k += static_cast<int>(blockDim.x))
 	{
 		const double x2  = __ldg(&xu2_arr[k]);
@@ -426,64 +680,28 @@ __global__ void k_evalDefocusGradAndValueFP64(
 		const double goff = (goff_arr != NULL) ? __ldg(&goff_arr[k]) : 0.0;
 
 		const double gamma = ph + dz_p_a1 * x2 + a2 * xy2 + dz_m_a1 * y2 + cs * u4k + goff;
-		double sg, cg;
-		sincos(gamma, &sg, &cg);
-
+		const double sg = sin(gamma);
 		const double env = bf_zero ? 1.0 : exp(neg_bf_4 * u2);
-		const double wave = -sg;
-		const double ctfVal = kf * env * wave;
+		const double ctfVal = kf * env * (-sg);
 
-		const double p2 = p2_arr[k];
-		const double op = op_arr[k];
-
-		e_sum += ctfVal * (ctfVal * p2 - 2.0 * op);
-
-		const double dE_dCtf = 2.0 * (ctfVal * p2 - op);
-		const double dE_dGamma = dE_dCtf * kf * env * (-cg);
-
-		g_ph += dE_dGamma;
-		g_dz += dE_dGamma * u2;
-		g_a1 += dE_dGamma * (x2 - y2);
-		g_a2 += dE_dGamma * xy2;
-		g_cs += dE_dGamma * u4k;
-		g_bf += dE_dCtf * ctfVal * (-0.25 * u2);
-		g_kf += dE_dCtf * env * wave;
+		e_sum += ctfVal * (ctfVal * p2_arr[k] - 2.0 * op_arr[k]);
 	}
 
-	__shared__ double s_red[8][256];
 	const int tid = static_cast<int>(threadIdx.x);
-	s_red[0][tid] = e_sum;
-	s_red[1][tid] = g_ph;
-	s_red[2][tid] = g_dz;
-	s_red[3][tid] = g_a1;
-	s_red[4][tid] = g_a2;
-	s_red[5][tid] = g_cs;
-	s_red[6][tid] = g_bf;
-	s_red[7][tid] = g_kf;
+	const int lane = tid & 31;
+	const int warp = tid >> 5;
+	__shared__ double s_warp[8];
+
+	double v = warpReduceSumFP64(e_sum);
+	if (lane == 0) s_warp[warp] = v;
 	__syncthreads();
 
-	for (int stride = 128; stride > 0; stride >>= 1)
+	if (warp == 0)
 	{
-		if (tid < stride)
-		{
-			#pragma unroll
-			for (int r = 0; r < 8; r++)
-				s_red[r][tid] += s_red[r][tid + stride];
-		}
-		__syncthreads();
-	}
-
-	if (tid == 0)
-	{
-		double *out_p = d_part_out + static_cast<size_t>(p) * 8;
-		out_p[0] = s_red[0][0] + d_O2[p];
-		out_p[1] = s_red[1][0];
-		out_p[2] = s_red[2][0];
-		out_p[3] = s_red[3][0];
-		out_p[4] = s_red[4][0];
-		out_p[5] = s_red[5][0];
-		out_p[6] = s_red[6][0];
-		out_p[7] = s_red[7][0];
+		double sum = (lane < 8) ? s_warp[lane] : 0.0;
+		sum = warpReduceSumFP64(sum);
+		if (lane == 0)
+			d_cost_out[p] = sum + d_O2[p];
 	}
 }
 
@@ -849,6 +1067,7 @@ struct CudaCtfRefineContext
 	int max_n_active = 0;
 	bool any_odd_zernike = false;
 	bool use_gpu_lbfgs = false;
+	bool has_lbfgs_f_freq = false;
 	int lbfgs_max_particles = 0;
 	size_t lbfgs_max_active_total = 0;
 	size_t vol_elems = 0;
@@ -896,6 +1115,7 @@ struct CudaCtfRefineContext
 	std::vector<double *> d_two_xuyu_vec;
 	std::vector<double *> d_u4_vec;
 	std::vector<double *> d_goff_vec;
+	std::vector<double *> d_f_freq_vec;
 
 	int **d_active_pix_ptrs = NULL;
 	double **d_active_w_ptrs = NULL;
@@ -904,13 +1124,14 @@ struct CudaCtfRefineContext
 	double **d_two_xuyu_ptrs = NULL;
 	double **d_u4_ptrs = NULL;
 	double **d_goff_ptrs = NULL;
+	double **d_f_freq_ptrs = NULL;
 
 	size_t *d_batch_offsets = NULL;
 	double *d_batch_P2 = NULL;
 	double *d_batch_OP = NULL;
 	double *d_batch_O2 = NULL;
 
-	// GPU L-BFGS persistent micrograph staging (only when fp64_ratio <= 4)
+	// GPU L-BFGS persistent micrograph staging
 	double *d_lbfgs_P2 = NULL;
 	double *d_lbfgs_OP = NULL;
 	double *d_lbfgs_O2 = NULL;
@@ -977,6 +1198,7 @@ void cudaCtfRefineDestroy(CudaCtfRefineContext *ctx)
 	for (double *p : ctx->d_two_xuyu_vec) if (p) cudaFree(p);
 	for (double *p : ctx->d_u4_vec) if (p) cudaFree(p);
 	for (double *p : ctx->d_goff_vec) if (p) cudaFree(p);
+	for (double *p : ctx->d_f_freq_vec) if (p) cudaFree(p);
 
 	if (ctx->d_active_pix_ptrs) cudaFree(ctx->d_active_pix_ptrs);
 	if (ctx->d_active_w_ptrs) cudaFree(ctx->d_active_w_ptrs);
@@ -985,6 +1207,7 @@ void cudaCtfRefineDestroy(CudaCtfRefineContext *ctx)
 	if (ctx->d_two_xuyu_ptrs) cudaFree(ctx->d_two_xuyu_ptrs);
 	if (ctx->d_u4_ptrs) cudaFree(ctx->d_u4_ptrs);
 	if (ctx->d_goff_ptrs) cudaFree(ctx->d_goff_ptrs);
+	if (ctx->d_f_freq_ptrs) cudaFree(ctx->d_f_freq_ptrs);
 
 	if (ctx->d_batch_offsets) cudaFree(ctx->d_batch_offsets);
 	if (ctx->d_batch_P2) cudaFree(ctx->d_batch_P2);
@@ -1095,10 +1318,6 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 		{
 			max_n_active = std::max(max_n_active, optics[og].n_active);
 			optics_bytes += static_cast<size_t>(optics[og].n_active) * (sizeof(int) + sizeof(double));
-			if (fp64_ratio <= 4)
-			{
-				optics_bytes += static_cast<size_t>(optics[og].n_active) * 5 * sizeof(double);
-			}
 		}
 	}
 	ctx->max_n_active = max_n_active;
@@ -1188,24 +1407,6 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 	if (cfg.do_mag)
 		accum_bytes += static_cast<size_t>(num_optics) * static_cast<size_t>(ctx->n2d) * 5ULL * sizeof(double);
 
-	// Optional GPU L-BFGS buffer budget (only when native FP64 ratio <= 4 and extra VRAM permits)
-	size_t lbfgs_bytes = 0;
-	int lbfgs_max_p = 0;
-	if (cfg.do_defocus && max_n_active > 0 && fp64_ratio <= 4)
-	{
-		// Cap GPU L-BFGS staging at ~128 MiB (e.g. ~256 particles at 360px)
-		const size_t per_part = static_cast<size_t>(max_n_active) * 2ULL * sizeof(double) + 160ULL;
-		lbfgs_max_p = static_cast<int>(std::min<size_t>(512ULL, (128ULL << 20) / std::max<size_t>(1, per_part)));
-		if (lbfgs_max_p >= 16)
-		{
-			lbfgs_bytes = static_cast<size_t>(lbfgs_max_p) * per_part;
-		}
-		else
-		{
-			lbfgs_max_p = 0;
-		}
-	}
-
 	size_t mem_free = 0, mem_tot = 0;
 	if (cudaMemGetInfo(&mem_free, &mem_tot) != cudaSuccess)
 	{
@@ -1223,11 +1424,46 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 		return NULL;
 	}
 
-	if (lbfgs_max_p > 0 && mem_free > base_required + lbfgs_bytes + safety_margin)
+	// Optional GPU L-BFGS + diagnostics/1D-cost buffer budget.
+	// Enabled on native FP64 GPUs (ratio <= 4) always; on 1:32/1:64 consumer GPUs when
+	// RELION_CTF_REG_FAST >= 1 AND GPU SM count can beat host CPU FP64 throughput
+	// (avoids regressing 24-SM 1:64 GPUs vs 32-128 core CPUs; override via RELION_CTF_GPU_LBFGS=0|1).
+	int sm_count = 32;
+	if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, cfg.gpu_dev_id) != cudaSuccess || sm_count <= 0)
 	{
-		ctx->use_gpu_lbfgs = true;
-		ctx->lbfgs_max_particles = lbfgs_max_p;
-		ctx->lbfgs_max_active_total = static_cast<size_t>(lbfgs_max_p) * static_cast<size_t>(max_n_active);
+		cudaGetLastError();
+		sm_count = 32;
+	}
+	const int host_thr = std::max(1, cfg.nr_omp_threads);
+	bool allow_gpu_lbfgs = (fp64_ratio <= 4) ||
+	                       (getCtfRegFastMode() >= 1 && sm_count >= 40 && sm_count >= host_thr * 2);
+	if (const char *env_lbfgs = std::getenv("RELION_CTF_GPU_LBFGS"))
+	{
+		if (env_lbfgs[0] != '\0')
+			allow_gpu_lbfgs = (std::atoi(env_lbfgs) != 0);
+	}
+	if (cfg.do_defocus && max_n_active > 0 && allow_gpu_lbfgs)
+	{
+		const size_t headroom = mem_free - base_required - safety_margin;
+		size_t lbfgs_optics_bytes = 0;
+		for (int og = 0; og < num_optics; og++)
+		{
+			if (optics[og].n_active > 0)
+				lbfgs_optics_bytes += static_cast<size_t>(optics[og].n_active) * 6ULL * sizeof(double);
+		}
+		if (headroom > lbfgs_optics_bytes + (32ULL << 20))
+		{
+			const size_t avail_for_parts = headroom - lbfgs_optics_bytes;
+			const size_t max_budget = (avail_for_parts >= (512ULL << 20)) ? (256ULL << 20) : std::min<size_t>(128ULL << 20, avail_for_parts / 2ULL);
+			const size_t per_part = static_cast<size_t>(max_n_active) * 2ULL * sizeof(double) + 192ULL;
+			const int lbfgs_max_p = static_cast<int>(std::min<size_t>(1024ULL, max_budget / std::max<size_t>(1, per_part)));
+			if (lbfgs_max_p >= 16)
+			{
+				ctx->use_gpu_lbfgs = true;
+				ctx->lbfgs_max_particles = lbfgs_max_p;
+				ctx->lbfgs_max_active_total = static_cast<size_t>(lbfgs_max_p) * static_cast<size_t>(max_n_active);
+			}
+		}
 	}
 
 	// Commit device allocations
@@ -1338,7 +1574,7 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 		return NULL;
 	}
 
-	// Upload Defocus compact extraction tables (+ GPU L-BFGS buffers when fp64_ratio <= 4)
+	// Upload Defocus compact extraction tables (+ GPU L-BFGS / diagnostics buffers)
 	if (cfg.do_defocus && max_n_active > 0)
 	{
 		std::vector<int> h_n_act(num_optics, 0);
@@ -1349,6 +1585,8 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 		ctx->d_two_xuyu_vec.assign(num_optics, NULL);
 		ctx->d_u4_vec.assign(num_optics, NULL);
 		ctx->d_goff_vec.assign(num_optics, NULL);
+		ctx->d_f_freq_vec.assign(num_optics, NULL);
+		bool all_have_f_freq = ctx->use_gpu_lbfgs;
 
 		for (int og = 0; og < num_optics; og++)
 		{
@@ -1392,6 +1630,20 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 						return NULL;
 					}
 				}
+				if (optics[og].active_f_freq != NULL)
+				{
+					if (cudaMalloc(&ctx->d_f_freq_vec[og], na_s * sizeof(double)) != cudaSuccess ||
+					    cudaMemcpyAsync(ctx->d_f_freq_vec[og], optics[og].active_f_freq, na_s * sizeof(double), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
+					{
+						fail_reason = "failed to upload GPU L-BFGS f_freq";
+						cudaCtfRefineDestroy(ctx);
+						return NULL;
+					}
+				}
+				else
+				{
+					all_have_f_freq = false;
+				}
 			}
 		}
 
@@ -1420,25 +1672,28 @@ CudaCtfRefineContext *cudaCtfRefineCreate(
 			    cudaMalloc(&ctx->d_two_xuyu_ptrs, static_cast<size_t>(num_optics) * sizeof(double *)) != cudaSuccess ||
 			    cudaMalloc(&ctx->d_u4_ptrs, static_cast<size_t>(num_optics) * sizeof(double *)) != cudaSuccess ||
 			    cudaMalloc(&ctx->d_goff_ptrs, static_cast<size_t>(num_optics) * sizeof(double *)) != cudaSuccess ||
+			    cudaMalloc(&ctx->d_f_freq_ptrs, static_cast<size_t>(num_optics) * sizeof(double *)) != cudaSuccess ||
 			    cudaMemcpyAsync(ctx->d_xu2_ptrs, ctx->d_xu2_vec.data(), static_cast<size_t>(num_optics) * sizeof(double *), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
 			    cudaMemcpyAsync(ctx->d_yu2_ptrs, ctx->d_yu2_vec.data(), static_cast<size_t>(num_optics) * sizeof(double *), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
 			    cudaMemcpyAsync(ctx->d_two_xuyu_ptrs, ctx->d_two_xuyu_vec.data(), static_cast<size_t>(num_optics) * sizeof(double *), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
 			    cudaMemcpyAsync(ctx->d_u4_ptrs, ctx->d_u4_vec.data(), static_cast<size_t>(num_optics) * sizeof(double *), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
 			    cudaMemcpyAsync(ctx->d_goff_ptrs, ctx->d_goff_vec.data(), static_cast<size_t>(num_optics) * sizeof(double *), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
+			    cudaMemcpyAsync(ctx->d_f_freq_ptrs, ctx->d_f_freq_vec.data(), static_cast<size_t>(num_optics) * sizeof(double *), cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess ||
 			    cudaMalloc(&ctx->d_lbfgs_P2, ctx->lbfgs_max_active_total * sizeof(double)) != cudaSuccess ||
 			    cudaMalloc(&ctx->d_lbfgs_OP, ctx->lbfgs_max_active_total * sizeof(double)) != cudaSuccess ||
 			    cudaMalloc(&ctx->d_lbfgs_O2, mp * sizeof(double)) != cudaSuccess ||
 			    cudaMalloc(&ctx->d_lbfgs_part_og, mp * sizeof(int)) != cudaSuccess ||
 			    cudaMalloc(&ctx->d_lbfgs_part_offsets, mp * sizeof(size_t)) != cudaSuccess ||
-			    cudaMalloc(&ctx->d_lbfgs_params, mp * 7ULL * sizeof(double)) != cudaSuccess ||
+			    cudaMalloc(&ctx->d_lbfgs_params, mp * 8ULL * sizeof(double)) != cudaSuccess ||
 			    cudaMalloc(&ctx->d_lbfgs_out, mp * 8ULL * sizeof(double)) != cudaSuccess ||
-			    cudaMallocHost(&ctx->h_lbfgs_params, mp * 7ULL * sizeof(double)) != cudaSuccess ||
+			    cudaMallocHost(&ctx->h_lbfgs_params, mp * 8ULL * sizeof(double)) != cudaSuccess ||
 			    cudaMallocHost(&ctx->h_lbfgs_out, mp * 8ULL * sizeof(double)) != cudaSuccess)
 			{
 				fail_reason = "failed to allocate GPU L-BFGS buffers";
 				cudaCtfRefineDestroy(ctx);
 				return NULL;
 			}
+			ctx->has_lbfgs_f_freq = all_have_f_freq;
 		}
 	}
 
@@ -1740,9 +1995,11 @@ bool cudaCtfRefineEvalDefocusGradAndValue(
 	CudaCtfRefineContext *ctx,
 	int total_particles,
 	const double *h_part_params,
-	double *h_part_out)
+	double *h_part_out,
+	unsigned int active_param_mask)
 {
-	if (!ctx || !ctx->use_gpu_lbfgs || total_particles <= 0 || total_particles > ctx->lbfgs_max_particles)
+	if (!ctx || !ctx->use_gpu_lbfgs || total_particles <= 0 || total_particles > ctx->lbfgs_max_particles ||
+	    h_part_params == NULL || h_part_out == NULL)
 		return false;
 
 	ScopedCudaDeviceGuard dev_guard(true, ctx->cfg.gpu_dev_id);
@@ -1761,7 +2018,7 @@ bool cudaCtfRefineEvalDefocusGradAndValue(
 		ctx->d_lbfgs_part_og, ctx->d_lbfgs_part_offsets,
 		ctx->d_og_n_active,
 		ctx->d_xu2_ptrs, ctx->d_yu2_ptrs, ctx->d_two_xuyu_ptrs, ctx->d_u4_ptrs, ctx->d_goff_ptrs,
-		ctx->d_lbfgs_params, ctx->d_lbfgs_out, total_particles);
+		ctx->d_lbfgs_params, ctx->d_lbfgs_out, total_particles, active_param_mask);
 
 	if (cudaGetLastError() != cudaSuccess)
 		return false;
@@ -1771,6 +2028,86 @@ bool cudaCtfRefineEvalDefocusGradAndValue(
 		return false;
 
 	std::memcpy(h_part_out, ctx->h_lbfgs_out, out_bytes);
+	return true;
+}
+
+bool cudaCtfRefineEvalDefocusDiagnostics(
+	CudaCtfRefineContext *ctx,
+	int total_particles,
+	const double *h_part_params_k1,
+	double *h_ehv_out)
+{
+	if (!ctx || !ctx->use_gpu_lbfgs || !ctx->has_lbfgs_f_freq ||
+	    total_particles <= 0 || total_particles > ctx->lbfgs_max_particles ||
+	    h_part_params_k1 == NULL || h_ehv_out == NULL)
+		return false;
+
+	ScopedCudaDeviceGuard dev_guard(true, ctx->cfg.gpu_dev_id);
+	if (!dev_guard.ok()) return false;
+
+	const size_t in_bytes  = static_cast<size_t>(total_particles) * 8ULL * sizeof(double);
+	const size_t out_bytes = static_cast<size_t>(total_particles) * 3ULL * sizeof(double);
+
+	std::memcpy(ctx->h_lbfgs_params, h_part_params_k1, in_bytes);
+
+	if (cudaMemcpyAsync(ctx->d_lbfgs_params, ctx->h_lbfgs_params, in_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
+		return false;
+
+	k_evalDefocusDiagnosticsFP64<<<total_particles, 256, 0, ctx->stream>>>(
+		ctx->d_lbfgs_P2, ctx->d_lbfgs_OP, ctx->d_lbfgs_O2,
+		ctx->d_lbfgs_part_og, ctx->d_lbfgs_part_offsets,
+		ctx->d_og_n_active,
+		ctx->d_xu2_ptrs, ctx->d_yu2_ptrs, ctx->d_two_xuyu_ptrs, ctx->d_u4_ptrs,
+		ctx->d_goff_ptrs, ctx->d_f_freq_ptrs,
+		ctx->d_lbfgs_params, ctx->d_lbfgs_out, total_particles);
+
+	if (cudaGetLastError() != cudaSuccess)
+		return false;
+
+	if (cudaMemcpyAsync(ctx->h_lbfgs_out, ctx->d_lbfgs_out, out_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+	    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+		return false;
+
+	std::memcpy(h_ehv_out, ctx->h_lbfgs_out, out_bytes);
+	return true;
+}
+
+bool cudaCtfRefineEvalDefocus1DCost(
+	CudaCtfRefineContext *ctx,
+	int total_particles,
+	const double *h_part_params,
+	double *h_cost_out)
+{
+	if (!ctx || !ctx->use_gpu_lbfgs || total_particles <= 0 || total_particles > ctx->lbfgs_max_particles ||
+	    h_part_params == NULL || h_cost_out == NULL)
+		return false;
+
+	ScopedCudaDeviceGuard dev_guard(true, ctx->cfg.gpu_dev_id);
+	if (!dev_guard.ok()) return false;
+
+	const size_t in_bytes  = static_cast<size_t>(total_particles) * 7ULL * sizeof(double);
+	const size_t out_bytes = static_cast<size_t>(total_particles) * sizeof(double);
+
+	std::memcpy(ctx->h_lbfgs_params, h_part_params, in_bytes);
+
+	if (cudaMemcpyAsync(ctx->d_lbfgs_params, ctx->h_lbfgs_params, in_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
+		return false;
+
+	k_evalDefocus1DCostFP64<<<total_particles, 256, 0, ctx->stream>>>(
+		ctx->d_lbfgs_P2, ctx->d_lbfgs_OP, ctx->d_lbfgs_O2,
+		ctx->d_lbfgs_part_og, ctx->d_lbfgs_part_offsets,
+		ctx->d_og_n_active,
+		ctx->d_xu2_ptrs, ctx->d_yu2_ptrs, ctx->d_two_xuyu_ptrs, ctx->d_u4_ptrs, ctx->d_goff_ptrs,
+		ctx->d_lbfgs_params, ctx->d_lbfgs_out, total_particles);
+
+	if (cudaGetLastError() != cudaSuccess)
+		return false;
+
+	if (cudaMemcpyAsync(ctx->h_lbfgs_out, ctx->d_lbfgs_out, out_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess ||
+	    cudaStreamSynchronize(ctx->stream) != cudaSuccess)
+		return false;
+
+	std::memcpy(h_cost_out, ctx->h_lbfgs_out, out_bytes);
 	return true;
 }
 

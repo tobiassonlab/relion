@@ -1560,7 +1560,8 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
                                         bool do_blush,
                                         std::string blush_args,
                                         RFLOAT tau2_fudge,
-                                        int verb)
+                                        int verb,
+                                        std::string ext_gpu_spec)
 {
 
 	FileName fn_recons = fn_out+"_external_reconstruct.mrc";
@@ -1698,6 +1699,23 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 		if (my_exec == NULL)
 			my_exec = default_exec;
 		std::string command = std::string(my_exec) + " " + fn_star;
+		// Auto-forward active --gpu device IDs to SIDESPLITTER_GPU when unset (CLI convenience, thread-safe prefix).
+		// Set RELION_SIDESPLITTER_AUTO_GPU=0 to disable, or set SIDESPLITTER_GPU explicitly (e.g. SIDESPLITTER_GPU=none).
+		const char *auto_gpu_env = getenv("RELION_SIDESPLITTER_AUTO_GPU");
+		const bool allow_auto_gpu = (auto_gpu_env == NULL || auto_gpu_env[0] == '\0' || std::atoi(auto_gpu_env) != 0);
+		if (allow_auto_gpu && !ext_gpu_spec.empty() && getenv("SIDESPLITTER_GPU") == NULL)
+		{
+			bool safe_spec = (ext_gpu_spec.front() >= '0' && ext_gpu_spec.front() <= '9' &&
+			                  ext_gpu_spec.back() >= '0' && ext_gpu_spec.back() <= '9');
+			for (size_t si = 0; safe_spec && si < ext_gpu_spec.size(); si++)
+			{
+				const char ch = ext_gpu_spec[si];
+				if (!((ch >= '0' && ch <= '9') || ch == ':' || ch == ','))
+					safe_spec = false;
+			}
+			if (safe_spec)
+				command = "SIDESPLITTER_GPU=" + ext_gpu_spec + " " + command;
+		}
 		if (verb > 0)
 			std::cout << std::endl << " + Making system call for external reconstruction: " << command << std::endl;
 		int res = system(command.c_str());

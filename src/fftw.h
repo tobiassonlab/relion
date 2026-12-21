@@ -1212,9 +1212,12 @@ void cropInFourierSpace(MultidimArray<T> &Fref, MultidimArray<T> &Fbinned) {
 	}
 }
 
-// Initialize OpenMP and FFTW thread settings cleanly across standalone RELION tools.
-// Clamps nr_threads >= 1, sets omp_set_num_threads, initializes fftw/fftwf threads once,
-// and configures FourierTransformer::setFftwPlanThreads(nr_threads).
+// Lift soft RLIMIT_NOFILE up to min(16384, rlim_max) once per process (non-fatal if capped).
+void relionLiftNofileLimit();
+
+// Initialize OpenMP, FFTW thread settings, and RLIMIT_NOFILE cleanly across RELION binaries.
+// Clamps nr_threads >= 1, lifts soft RLIMIT_NOFILE, sets omp_set_num_threads, initializes
+// fftw/fftwf threads once, and configures FourierTransformer::setFftwPlanThreads(nr_threads).
 void relionInitCpuThreading(int nr_threads);
 
 #endif // __RELIONFFTW_H

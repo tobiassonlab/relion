@@ -200,6 +200,8 @@ public:
 		  write_float16_(write_float16),
 		  flush_bytes_(flush_bytes)
 	{
+		if (relion_io::getLocalStageOutMode() >= 1 && relion_io::isPathParentRemote(fn_out + "Particles") && flush_bytes_ < (32ULL << 20))
+			flush_bytes_ = (32ULL << 20);
 		FileName base = fn_out + "Particles/subtracted";
 		if (size > 1)
 			base += "_rank" + integerToString(rank + 1);
@@ -258,13 +260,55 @@ public:
 		out_fn_img.compose(slice_1based, fn_stacks_[og]);
 	}
 
-	void finalizeAll()
+	void abortAll() noexcept
 	{
 		for (auto &w : writers_)
+			w.abortAndCleanupPublic();
+	}
+
+	void finalizeAll()
+	{
+		std::vector<size_t> open_idx;
+		for (size_t i = 0; i < writers_.size(); i++)
+			if (writers_[i].isOpen())
+				open_idx.push_back(i);
+		if (open_idx.size() <= 1 || relion_io::getLocalStageOutMode() <= 0)
 		{
-			if (w.isOpen())
-				w.finalize();
+			for (size_t idx : open_idx)
+				writers_[idx].finalize();
+			return;
 		}
+		const size_t n_thr = std::min<size_t>(4, open_idx.size());
+		std::atomic<size_t> next_k{0};
+		std::mutex err_mtx;
+		std::exception_ptr first_err = nullptr;
+		std::vector<std::thread> thrs;
+		thrs.reserve(n_thr);
+		for (size_t t = 0; t < n_thr; t++)
+		{
+			thrs.emplace_back([&]() {
+				while (true)
+				{
+					const size_t k = next_k.fetch_add(1, std::memory_order_relaxed);
+					if (k >= open_idx.size())
+						break;
+					try
+					{
+						writers_[open_idx[k]].finalize();
+					}
+					catch (...)
+					{
+						std::lock_guard<std::mutex> lk(err_mtx);
+						if (!first_err)
+							first_err = std::current_exception();
+					}
+				}
+			});
+		}
+		for (auto &th : thrs)
+			th.join();
+		if (first_err)
+			std::rethrow_exception(first_err);
 	}
 
 private:
@@ -2920,7 +2964,10 @@ void ParticleSubtractor::run()
 	}
 
 	if (was_aborted)
+	{
+		writer_bank.abortAll();
 		abortJobCleanly();
+	}
 
 	// Finalize all open contiguous .mrcs writers (flush + header patch + close(fd)==0 check)
 	// BEFORE populating MDimg_out / writing any STAR files!

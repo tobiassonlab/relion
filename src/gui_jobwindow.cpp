@@ -660,6 +660,7 @@ void JobWindow::initialiseMotioncorrWindow()
 	group2->begin();
 	place("group_for_ps", TOGGLE_DEACTIVATE);
 	group2->end();
+	guientries["do_save_ps"].cb_menu_i();
 	tab1->end();
 
 	tab2->begin();
@@ -1499,7 +1500,9 @@ void JobWindow::initialiseClass2DWindow()
 	place("do_preread_images", TOGGLE_LEAVE_ACTIVE, group5, true);
 	group5->begin();
 	place("scratch_dir");
+	if (!is_tomo) place("do_auto_scratch");
 	group5->end();
+	guientries["do_preread_images"].cb_menu_i();
 	place("do_combine_thru_disc");
 
 	// Add a little spacer
@@ -1593,7 +1596,9 @@ void JobWindow::initialiseInimodelWindow()
 	place("do_preread_images", TOGGLE_LEAVE_ACTIVE, group5, true);
 	group5->begin();
 	place("scratch_dir");
+	if (!is_tomo) place("do_auto_scratch");
 	group5->end();
+	guientries["do_preread_images"].cb_menu_i();
 	place("do_combine_thru_disc");
 
 	// Add a little spacer
@@ -1607,7 +1612,7 @@ void JobWindow::initialiseInimodelWindow()
 
 	group6->begin();
 	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
-	group5->end();
+	group6->end();
 
 	guientries["use_gpu"].cb_menu_i();
 
@@ -1803,7 +1808,9 @@ void JobWindow::initialiseClass3DWindow()
 	place("do_preread_images", TOGGLE_LEAVE_ACTIVE, group7, true);
 	group7->begin();
 	place("scratch_dir");
+	if (!is_tomo) place("do_auto_scratch");
 	group7->end();
+	guientries["do_preread_images"].cb_menu_i();
 	place("do_combine_thru_disc");
 	// Add a little spacer
 	current_y += STEPY/2;
@@ -2002,7 +2009,9 @@ void JobWindow::initialiseAutorefineWindow()
 	place("do_preread_images", TOGGLE_LEAVE_ACTIVE, group4, true);
 	group4->begin();
 	place("scratch_dir");
+	if (!is_tomo) place("do_auto_scratch");
 	group4->end();
+	guientries["do_preread_images"].cb_menu_i();
 	place("do_combine_thru_disc");
 
 	// Add a little spacer
@@ -2147,7 +2156,9 @@ void JobWindow::initialiseMultiBodyWindow()
 	place("do_preread_images", TOGGLE_LEAVE_ACTIVE, group7, true);
 	group7->begin();
 	place("scratch_dir");
+	if (!is_tomo) place("do_auto_scratch");
 	group7->end();
+	guientries["do_preread_images"].cb_menu_i();
 	place("do_combine_thru_disc");
 
 	// Add a little spacer
@@ -2590,6 +2601,9 @@ void JobWindow::initialiseMotionrefineWindow()
 	place("minres", TOGGLE_DEACTIVATE);
 	place("maxres", TOGGLE_DEACTIVATE);
 
+	group1->end();
+	guientries["do_polish"].cb_menu_i();
+
 	tab3->end();
 
 	tab4->begin();
@@ -2601,6 +2615,7 @@ void JobWindow::initialiseMotionrefineWindow()
 	place("use_gpu", TOGGLE_LEAVE_ACTIVE, grp_mr_gpu);
 	grp_mr_gpu->begin();
 	place("gpu_ids", TOGGLE_LEAVE_ACTIVE);
+	place("do_neon_polish_fp32", TOGGLE_LEAVE_ACTIVE);
 	grp_mr_gpu->end();
 	guientries["use_gpu"].cb_menu_i();
 
@@ -2931,7 +2946,7 @@ void JobWindow::initialiseTomoImportWindow()
     // Add a little spacer
     current_y += STEPY/2;
 
-    place("is_center", TOGGLE_DEACTIVATE, group2, false);
+    place("is_center", TOGGLE_DEACTIVATE);
     place("scale_factor", TOGGLE_DEACTIVATE);
     place("add_factor", TOGGLE_DEACTIVATE);
 
@@ -3124,6 +3139,8 @@ void JobWindow::initialiseTomoDenoiseTomogramsWindow()
     
     place("cryocare_path");
     place("gpu_ids");
+
+    tab1->end();
 
     tab2->begin();
     tab2->label("CryoCARE: Train");
