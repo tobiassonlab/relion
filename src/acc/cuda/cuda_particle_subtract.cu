@@ -42,11 +42,13 @@
 #include <cufft.h>
 #include <sstream>
 #include <string>
+#include <memory>
 #include <vector>
 
-// Host staging buffers for cufftDoubleComplex data. With CUDA <= 11.x nvcc (seen with 11.1 + GCC 8.3),
-// std::vector<cufftDoubleComplex> in this translation unit leaves an undefined reference to
-// std::allocator<double2>::allocator() at link time, so host-side buffers use a plain struct with the same layout.
+// Host staging buffers for cufftDoubleComplex data. With CUDA 11.1 nvcc (+ GCC 8.3, P100 cluster toolchain) a
+// std::vector in runOptMode2KernelSelfCheck leaves an undefined reference to std::allocator<T>::allocator() at link
+// time (whatever T is), so that function uses unique_ptr arrays; the other host buffers use a plain struct with the
+// cufftDoubleComplex layout.
 struct HostDoubleComplex
 {
 	double x, y;
@@ -2289,12 +2291,12 @@ static bool runOptMode2KernelSelfCheck(
 			ctx->cfg.do_ctf, ctx->cfg.ctf_phase_flipped, ctx->cfg.intact_ctf_first_peak,
 			ctx->cfg.do_scale_correction, 0);
 
-		std::vector<HostDoubleComplex> h_opt(total_cpx);
-		std::vector<HostDoubleComplex> h_ref(total_cpx);
+		std::unique_ptr<HostDoubleComplex[]> h_opt(new HostDoubleComplex[total_cpx]);
+		std::unique_ptr<HostDoubleComplex[]> h_ref(new HostDoubleComplex[total_cpx]);
 		bool copy_ok =
 			cudaStreamSynchronize(ctx->stream_compute) == cudaSuccess &&
-			cudaMemcpy(h_opt.data(), ctx->d_fft, fft_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
-			cudaMemcpy(h_ref.data(), d_fft_ref, fft_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
+			cudaMemcpy(h_opt.get(), ctx->d_fft, fft_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+			cudaMemcpy(h_ref.get(), d_fft_ref, fft_bytes, cudaMemcpyDeviceToHost) == cudaSuccess;
 		cudaFree(d_fft_ref);
 		if (!copy_ok)
 		{
