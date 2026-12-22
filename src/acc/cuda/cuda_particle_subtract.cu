@@ -44,6 +44,15 @@
 #include <string>
 #include <vector>
 
+// Host staging buffers for cufftDoubleComplex data. With CUDA <= 11.x nvcc (seen with 11.1 + GCC 8.3),
+// std::vector<cufftDoubleComplex> in this translation unit leaves an undefined reference to
+// std::allocator<double2>::allocator() at link time, so host-side buffers use a plain struct with the same layout.
+struct HostDoubleComplex
+{
+	double x, y;
+};
+static_assert(sizeof(HostDoubleComplex) == sizeof(cufftDoubleComplex), "HostDoubleComplex must match cufftDoubleComplex");
+
 namespace
 {
 
@@ -987,7 +996,7 @@ bool uploadComplexHostToDevice(
 	{
 		if (cudaStreamSynchronize(stream) != cudaSuccess)
 			return false;
-		std::vector<cufftDoubleComplex> tmp(n);
+		std::vector<HostDoubleComplex> tmp(n);
 		for (size_t i = 0; i < n; i++)
 		{
 			tmp[i].x = static_cast<double>(h_src[i].real);
@@ -1025,7 +1034,7 @@ bool uploadComplexLutUnconjSync(const Complex *h_src, size_t n, cufftDoubleCompl
 	}
 	else
 	{
-		std::vector<cufftDoubleComplex> tmp(n);
+		std::vector<HostDoubleComplex> tmp(n);
 		for (size_t i = 0; i < n; i++)
 		{
 			tmp[i].x = static_cast<double>(h_src[i].real);
@@ -2280,8 +2289,8 @@ static bool runOptMode2KernelSelfCheck(
 			ctx->cfg.do_ctf, ctx->cfg.ctf_phase_flipped, ctx->cfg.intact_ctf_first_peak,
 			ctx->cfg.do_scale_correction, 0);
 
-		std::vector<cufftDoubleComplex> h_opt(total_cpx);
-		std::vector<cufftDoubleComplex> h_ref(total_cpx);
+		std::vector<HostDoubleComplex> h_opt(total_cpx);
+		std::vector<HostDoubleComplex> h_ref(total_cpx);
 		bool copy_ok =
 			cudaStreamSynchronize(ctx->stream_compute) == cudaSuccess &&
 			cudaMemcpy(h_opt.data(), ctx->d_fft, fft_bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
