@@ -13,6 +13,8 @@
 #include <src/jaz/tomography/projection/projection.h>
 #include <src/jaz/optics/damage.h>
 #include <src/jaz/util/zio.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
+#include <src/fftw.h>
 #include <iostream>
 #include <src/time.h>
 
@@ -55,6 +57,8 @@ void RefinementProgram::_readParams(IOParser &parser)
 
 void RefinementProgram::init()
 {
+	relionInitCpuThreading(num_threads);
+
 	outDir = ZIO::prepareTomoOutputDirectory(outDir, argc, argv);
 
 	tomogramSet = TomogramSet(optimisationSet.tomograms, verbosity > 0);

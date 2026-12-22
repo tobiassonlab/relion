@@ -383,7 +383,9 @@ public:
 	// Safe lazy on-demand NVMe scratch caching (2D single-particle stacks only; non-reusable filename)
 	bool enableLazyScratch(FileName _fn_scratch, RFLOAT free_space_Gb = 10, int verb = 0);
 	bool ensureParticleCachedOnScratch(long int part_id, FileName &fn_out);
+	void ensureParticlesCachedOnScratchBatch(const std::vector<long int> &part_ids, std::vector<FileName> &fns_out);
 	bool isLazyScratchEnabled() const;
+	uint64_t estimateScratchBytes() const;
 
 	// Preread all particle images into RAM using sorted sequential MRC stack reads
 	void prereadImages(int verb = 0, int nr_reader_threads = 1);
@@ -399,6 +401,7 @@ public:
 
 	// Write
 	void write(FileName fn_root, bool remove_offset_priors = false);
+	void writeToStream(std::ostream &ofs, bool remove_offset_priors = false);
 
 
 private:

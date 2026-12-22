@@ -76,10 +76,13 @@ using CudaLocresAbortCheckFn = std::function<bool()>;
 /**
  * Run exact-FP64 pruned separable 1D batched cuFFT local-resolution sampling on GPU(s).
  *
+ * - Controlled by RELION_LOCRES_GPU_FAST=0|1|2 (default 1; forced 0 under RELION_STOCK_PARITY=1):
+ *   0 = legacy per-point path, 1 = fast batched/resident/bucketed path, 2 = fast + live self-check.
  * - Deduplicates GPU IDs in standalone multi-GPU mode (mpi_size == 1); assigns
  *   rank % num_devs in MPI mode (mpi_size > 1).
- * - Locks CudaDeviceSemGuard (PCI bus ID, magic 0x504F5354u) per sampling point
- *   so multiple MPI ranks can safely share a physical GPU.
+ * - In MPI mode (mpi_size > 1), locks CudaDeviceSemGuard (PCI bus ID, magic 0x504F5354u)
+ *   once per batch (or per point in legacy mode) so multiple ranks safely share a GPU;
+ *   skips semaphore locking in standalone mode (mpi_size <= 1).
  * - Marks point_done[local_idx] = 1 for every completed point after invoking
  *   on_point_done. Returns true if all points completed (or aborted cleanly);
  *   returns false with fail_reason populated if caller should run/finish remaining

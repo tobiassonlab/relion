@@ -22,6 +22,7 @@
 #define RECONSTRUCTION_H
 
 #include <string>
+#include <vector>
 #include <omp.h>
 #include <src/jaz/gravis/t3Vector.h>
 
@@ -32,6 +33,7 @@
 #include <src/jaz/optics/dual_contrast/dual_contrast_solution.h>
 #include "extraction.h"
 #include "tomo_stack.h"
+#include "tomo_neon_opt.h"
 
 
 class Reconstruction
@@ -172,7 +174,7 @@ void Reconstruction :: griddingCorrect3D(
 	// gridding correction
 	
 	BufferedImage<T> dataImg(w,h,d);	
-	FFT::inverseFourierTransform(dataImgFS, dataImg, FFT::Both);
+	FFT::inverseFourierTransform(dataImgFS, dataImg, FFT::Both, true, num_threads);
 
 	BufferedImage<tComplex<T>> psfImgFS_complex(wh,h,d);
 	
@@ -190,7 +192,7 @@ void Reconstruction :: griddingCorrect3D(
 	}
 	
 	BufferedImage<T> dataEnv(w,h,d);	
-	FFT::inverseFourierTransform(psfImgFS_complex, dataEnv, FFT::Both);
+	FFT::inverseFourierTransform(psfImgFS_complex, dataEnv, FFT::Both, (relion_tomo::cpuOptMode() == 0), num_threads);
 		
 	const double eps = 1e-10;
 	
@@ -418,7 +420,7 @@ void Reconstruction :: griddingCorrect3D_sinc2(
 	// gridding correction
 	
 	BufferedImage<T> dataImg(w,h,d);	
-	FFT::inverseFourierTransform(dataImgFS, dataImg, FFT::Both);
+	FFT::inverseFourierTransform(dataImgFS, dataImg, FFT::Both, true, num_threads);
 	
 	const double eps = 1e-2;
 	
@@ -468,7 +470,7 @@ void Reconstruction :: ctfCorrect3D_Wiener(
 	const long int d = img.zdim;
 
 	BufferedImage<tComplex<T>> dataImgCorrFS(wh,h,d);
-	FFT::FourierTransform(img, dataImgCorrFS, FFT::Both);
+	FFT::FourierTransform(img, dataImgCorrFS, FFT::Both, num_threads);
 
 	#pragma omp parallel for num_threads(num_threads)
 	for (long int z = 0; z < d;  z++)
@@ -478,7 +480,7 @@ void Reconstruction :: ctfCorrect3D_Wiener(
 		dataImgCorrFS(x,y,z) /= ctfImgFS(x,y,z) + WienerOffset;
 	}
 
-	FFT::inverseFourierTransform(dataImgCorrFS, out, FFT::Both);
+	FFT::inverseFourierTransform(dataImgCorrFS, out, FFT::Both, (relion_tomo::cpuOptMode() == 0), num_threads);
 }
 
 template <typename T>
@@ -495,9 +497,9 @@ void Reconstruction :: ctfCorrect3D_heuristic(
 	const long int d = img.zdim;
 
 	BufferedImage<tComplex<T>> dataImgCorrFS(wh,h,d);
-	FFT::FourierTransform(img, dataImgCorrFS, FFT::Both);
+	FFT::FourierTransform(img, dataImgCorrFS, FFT::Both, num_threads);
 
-	std::vector<T> rad_avg = RadialAvg::fftwHalf_3D_lin(ctfImgFS);
+	std::vector<T> rad_avg = RadialAvg::fftwHalf_3D_lin(ctfImgFS, num_threads);
 
 	#pragma omp parallel for num_threads(num_threads)
 	for (long int z = 0; z < d;  z++)
@@ -547,7 +549,7 @@ void Reconstruction :: ctfCorrect3D_heuristic(
 		}
 	}
 
-	FFT::inverseFourierTransform(dataImgCorrFS, out, FFT::Both);
+	FFT::inverseFourierTransform(dataImgCorrFS, out, FFT::Both, (relion_tomo::cpuOptMode() == 0), num_threads);
 }
 
 template<typename T>
@@ -666,6 +668,94 @@ void Reconstruction :: taper(
 	
 	const int s = img.xdim;
 	const double m = s/2.0;
+
+	if (num_threads > 1 && s > 1 && !omp_in_parallel() && relion_tomo::cpuOptMode() > 0)
+	{
+		const double m2 = m * m;
+		if (do_subtract_mean)
+		{
+			std::vector<double> sliceAvg(s, 0.0);
+			std::vector<double> sliceWgh(s, 0.0);
+
+			#pragma omp parallel for num_threads(num_threads) schedule(static)
+			for (int z = 0; z < s; z++)
+			{
+				const double dz = z - m;
+				const double dz2 = dz * dz;
+				double s_avg = 0.0;
+				double s_wgh = 0.0;
+				for (int y = 0; y < s; y++)
+				{
+					const double dy = y - m;
+					const double yz2 = dy * dy + dz2;
+					for (int x = 0; x < s; x++)
+					{
+						const double dx = x - m;
+						const double r2 = dx * dx + yz2;
+						if (r2 < m2)
+						{
+							const double r = sqrt(r2);
+							if (r < m)
+							{
+								const double c = r < m - dist ? 1.0 : 0.5 - 0.5 * cos(PI * (m - r) / dist);
+								s_avg += c * img(x, y, z);
+								s_wgh += c;
+							}
+						}
+					}
+				}
+				sliceAvg[z] = s_avg;
+				sliceWgh[z] = s_wgh;
+			}
+
+			for (int z = 0; z < s; z++)
+			{
+				innerAvg += sliceAvg[z];
+				innerWgh += sliceWgh[z];
+			}
+
+			innerAvg /= innerWgh;
+		}
+		else
+		{
+			innerAvg = 0.0;
+		}
+
+		#pragma omp parallel for num_threads(num_threads) schedule(static)
+		for (int z = 0; z < s; z++)
+		{
+			const double dz = z - m;
+			const double dz2 = dz * dz;
+			for (int y = 0; y < s; y++)
+			{
+				const double dy = y - m;
+				const double yz2 = dy * dy + dz2;
+				for (int x = 0; x < s; x++)
+				{
+					const double dx = x - m;
+					const double r2 = dx * dx + yz2;
+					if (r2 < m2)
+					{
+						const double r = sqrt(r2);
+						if (r < m)
+						{
+							const double c = r < m - dist ? 1.0 : 0.5 - 0.5 * cos(PI * (m - r) / dist);
+							img(x, y, z) = c * (img(x, y, z) - innerAvg);
+						}
+						else
+						{
+							img(x, y, z) = 0;
+						}
+					}
+					else
+					{
+						img(x, y, z) = 0;
+					}
+				}
+			}
+		}
+		return;
+	}
 	
 	if (do_subtract_mean)
 	{
@@ -784,8 +874,8 @@ void Reconstruction :: correct3D_RS(
 {
 	BufferedImage<fComplex> dataFS, psfFS;
 	
-	FFT::FourierTransform(dataImgRS, dataFS, FFT::Both);
-	FFT::FourierTransform(psfImgRS, psfFS, FFT::Both);
+	FFT::FourierTransform(dataImgRS, dataFS, FFT::Both, num_threads);
+	FFT::FourierTransform(psfImgRS, psfFS, FFT::Both, num_threads);
 		
 	#pragma omp parallel for num_threads(num_threads)
 	for (int z = 0; z < dataFS.zdim; z++)
@@ -797,7 +887,7 @@ void Reconstruction :: correct3D_RS(
 		if (wa > 0.0) dataFS(x,y,z) /= wa;
 	}
 	
-	FFT::inverseFourierTransform(dataFS, out, FFT::Both);
+	FFT::inverseFourierTransform(dataFS, out, FFT::Both, (relion_tomo::cpuOptMode() == 0), num_threads);
 }
 
 template <typename T>

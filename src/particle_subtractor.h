@@ -26,6 +26,28 @@
 #include "src/time.h"
 #include "src/mask.h"
 #include "src/funcs.h"
+#include <cstdlib>
+
+// Runtime toggle for Particle Subtraction MPI stack-aligned partitioning:
+//   0 = stock divide_equally (forced when RELION_STOCK_PARITY=1)
+//   1 = stack-aligned partitioning within each half-set (default)
+//   2 = stack-aligned partitioning + cross-rank bijection & count self-check
+inline int relionSubtractMpiBalanceMode()
+{
+	static const int mode = []() -> int {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
+			return 0;
+		const char *env = std::getenv("RELION_SUBTRACT_MPI_BALANCE");
+		if (env == NULL || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
 
 
 class ParticleSubtractor

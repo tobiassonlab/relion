@@ -4,6 +4,10 @@
 #include "buffered_image.h"
 #include <src/jaz/math/t_complex.h>
 #include <src/jaz/math/fft.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <vector>
 #include <omp.h>
 
@@ -211,6 +215,61 @@ void NewStackHelper::FourierTransformStack(
 
 	const int wh = w/2 + 1;
 
+	if (relion_tomo::cpuOptMode() > 0)
+	{
+		if (num_threads <= 1 || fc <= 1 || omp_in_parallel())
+		{
+			BufferedImage<T> tempRS(w, h);
+			BufferedImage<tComplex<T>> tempFS(wh, h);
+			for (int f = 0; f < fc; f++)
+			{
+				for (long int y = 0; y < h; y++)
+				for (long int x = 0; x < w; x++)
+				{
+					tempRS(x, y) = center ? stack((x + w / 2) % w, (y + h / 2) % h, f) : stack(x, y, f);
+				}
+
+				FFT::FourierTransform2D_cached(tempRS, tempFS, normalization);
+
+				for (long int y = 0; y < h; y++)
+				for (long int x = 0; x < wh; x++)
+				{
+					stackOut(x, y, f) = tempFS(x, y);
+				}
+			}
+			return;
+		}
+
+		std::vector<BufferedImage<T>> tempRS(num_threads);
+		std::vector<BufferedImage<tComplex<T>>> tempFS(num_threads);
+		for (int t = 0; t < num_threads; t++)
+		{
+			tempRS[t] = BufferedImage<T>(w, h);
+			tempFS[t] = BufferedImage<tComplex<T>>(wh, h);
+		}
+
+		#pragma omp parallel for num_threads(num_threads)
+		for (int f = 0; f < fc; f++)
+		{
+			const int t = omp_get_thread_num();
+
+			for (long int y = 0; y < h; y++)
+			for (long int x = 0; x < w; x++)
+			{
+				tempRS[t](x, y) = center ? stack((x + w / 2) % w, (y + h / 2) % h, f) : stack(x, y, f);
+			}
+
+			FFT::FourierTransform2D_cached(tempRS[t], tempFS[t], normalization);
+
+			for (long int y = 0; y < h; y++)
+			for (long int x = 0; x < wh; x++)
+			{
+				stackOut(x, y, f) = tempFS[t](x, y);
+			}
+		}
+		return;
+	}
+
 	std::vector<BufferedImage<T>> tempRS(num_threads);
 	std::vector<BufferedImage<tComplex<T>>> tempFS(num_threads);
 
@@ -274,6 +333,67 @@ void NewStackHelper::inverseFourierTransformStack(
 						 << " (expected: " 
 						 << w << "x" << h << "x" << fc << ")");
 	}
+
+	if (relion_tomo::cpuOptMode() > 0)
+	{
+		if (num_threads <= 1 || fc <= 1 || omp_in_parallel())
+		{
+			BufferedImage<T> tempRS(w, h);
+			BufferedImage<tComplex<T>> tempFS(wh, h);
+
+			for (int f = 0; f < fc; f++)
+			{
+				for (long int y = 0; y < h;  y++)
+				for (long int x = 0; x < wh; x++)
+				{
+					const int mod = decenter ? ((1 - 2 * (x % 2)) * (1 - 2 * (y % 2))) : 1;
+					tempFS(x, y) = mod * stack(x, y, f);
+				}
+
+				// tempFS is a private scratch buffer; input stack is untouched.
+				FFT::inverseFourierTransform2D_cached(tempFS, tempRS, normalization, false);
+
+				for (long int y = 0; y < h; y++)
+				for (long int x = 0; x < w; x++)
+				{
+					stackOut(x, y, f) = tempRS(x, y);
+				}
+			}
+			return;
+		}
+
+		std::vector<BufferedImage<T>> tempRS(num_threads);
+		std::vector<BufferedImage<tComplex<T>>> tempFS(num_threads);
+
+		for (int t = 0; t < num_threads; t++)
+		{
+			tempRS[t] = BufferedImage<T>(w, h);
+			tempFS[t] = BufferedImage<tComplex<T>>(wh, h);
+		}
+
+		#pragma omp parallel for num_threads(num_threads)
+		for (int f = 0; f < fc; f++)
+		{
+			const int t = omp_get_thread_num();
+
+			for (long int y = 0; y < h;  y++)
+			for (long int x = 0; x < wh; x++)
+			{
+				const int mod = decenter ? ((1 - 2 * (x % 2)) * (1 - 2 * (y % 2))) : 1;
+				tempFS[t](x, y) = mod * stack(x, y, f);
+			}
+
+			// tempFS[t] is a private scratch buffer; input stack is untouched.
+			FFT::inverseFourierTransform2D_cached(tempFS[t], tempRS[t], normalization, false);
+
+			for (long int y = 0; y < h; y++)
+			for (long int x = 0; x < w; x++)
+			{
+				stackOut(x, y, f) = tempRS[t](x, y);
+			}
+		}
+		return;
+	}
 		
 	std::vector<BufferedImage<T>> tempRS(num_threads);
 	std::vector<BufferedImage<tComplex<T>>> tempFS(num_threads);
@@ -331,6 +451,80 @@ void NewStackHelper::shiftStack(
 	const int h = stack.ydim;
 	const int fc = stack.zdim;
 	
+	const int opt_mode = relion_tomo::cpuOptMode();
+	if (opt_mode > 0)
+	{
+		std::atomic<bool> check_failed(false);
+		const bool use_omp = (num_threads > 1 && fc > 1 && !omp_in_parallel());
+
+		#pragma omp parallel for num_threads(num_threads) if(use_omp)
+		for (int f = 0; f < fc; f++)
+		{
+			const double tx = centered ? pos[f].x - w / 2 : pos[f].x;
+			const double ty = centered ? pos[f].y - h / 2 : pos[f].y;
+
+			const double mx = 2 * PI * tx / (double) w;
+			const double my = 2 * PI * ty / (double) h;
+
+			std::vector<double> ex_r(wh), ex_i(wh);
+			std::vector<double> ey_r(h), ey_i(h);
+
+			for (int x = 0; x < wh; x++)
+			{
+				const double px = mx * (double) x;
+				ex_r[x] = cos(px);
+				ex_i[x] = sin(px);
+			}
+			for (int y = 0; y < h; y++)
+			{
+				const double yy = y < h / 2 ? y : y - h;
+				const double py = my * yy;
+				ey_r[y] = cos(py);
+				ey_i[y] = sin(py);
+			}
+
+			for (int y = 0; y < h; y++)
+			{
+				const double cy = ey_r[y];
+				const double sy = ey_i[y];
+				const double yy = y < h / 2 ? y : y - h;
+
+				for (int x = 0; x < wh; x++)
+				{
+					const double zr = ex_r[x] * cy - ex_i[x] * sy;
+					const double zi = ex_r[x] * sy + ex_i[x] * cy;
+					const tComplex<T> z(static_cast<T>(zr), static_cast<T>(zi));
+					const tComplex<T> in_val = stack(x, y, f);
+					const tComplex<T> out_val = z * in_val;
+					stackOut(x, y, f) = out_val;
+
+					if (opt_mode == 2 && !check_failed.load(std::memory_order_relaxed))
+					{
+						const double phi = mx * (double) x + my * yy;
+						const tComplex<T> z_ref(static_cast<T>(cos(phi)), static_cast<T>(sin(phi)));
+						const tComplex<T> ref_val = z_ref * in_val;
+						const double ref_mag = std::max(
+								std::abs(static_cast<double>(ref_val.real)),
+								std::abs(static_cast<double>(ref_val.imag)));
+						const double lim = 1e-5 * std::max(1.0, ref_mag);
+						const double dr = std::abs(static_cast<double>(out_val.real) - static_cast<double>(ref_val.real));
+						const double di = std::abs(static_cast<double>(out_val.imag) - static_cast<double>(ref_val.imag));
+						if (!(dr <= lim && di <= lim))
+						{
+							check_failed.store(true, std::memory_order_relaxed);
+						}
+					}
+				}
+			}
+		}
+
+		if (check_failed.load(std::memory_order_relaxed))
+		{
+			relion_tomo::reportSelfCheckFailure("NewStackHelper::shiftStack: separable 1D phase self-check failed");
+		}
+		return;
+	}
+
 	#pragma omp parallel for num_threads(num_threads)	
 	for (int f = 0; f < fc; f++)
 	{

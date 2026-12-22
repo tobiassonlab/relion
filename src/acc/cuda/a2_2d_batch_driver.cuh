@@ -25,6 +25,12 @@
  *   RELION_A2_2D_BATCH = 16 (default, clamped 2..32): particles per 2D batch
  *   RELION_A2_2D_MAX_MB= 0 (default: dynamic against free VRAM; >0 caps cached Proj/Q MiB)
  *   RELION_A2_2D_TF32  = 1 (default): TF32 Tensor Core + exact FP32 rescore window (sm_80+)
+ *   RELION_A2_2D_P2P   = 1 (default, forced 0 under RELION_STOCK_PARITY=1):
+ *                        host-shared A2_2D geometry + verified interconnect-guarded P2P /
+ *                        pinned broadcast of shared 2D class references (=2: bit-exact check)
+ *   RELION_A2_2D_DESC_BATCH = 1 (default, forced 0 under RELION_STOCK_PARITY=1):
+ *                        batched stageB_2d descriptor launches (~48->3), shared NOPRIOR prior
+ *                        cache, coalesced D10/D8 H2D/D2H, k_scatterProj2DPitched (=2: self-check)
  */
 
 #include "src/acc/cuda/a2_batch.cuh"
@@ -121,10 +127,50 @@ inline int rescoreCap()  { static const int v = std::max(256, envInt("RELION_A2_
 inline int kcompactOn()  { static const int v = envInt("RELION_A2_2D_KCOMPACT", 1); return v; }
 inline int verbose()     { static const int v = envInt("RELION_A2_2D_VERBOSE", 0); return v; }
 
+inline bool stockParityOn()
+{
+	static const bool sp = []() {
+		const char *s = std::getenv("RELION_STOCK_PARITY");
+		return (s != nullptr && s[0] != '\0' && std::atoi(s) != 0);
+	}();
+	return sp;
+}
+
+inline int p2pMode()
+{
+	static const int m = []() {
+		if (stockParityOn()) return 0;
+		int v = envInt("RELION_A2_2D_P2P", 1);
+		if (v < 0) v = 0;
+		if (v > 2) v = 2;
+		return v;
+	}();
+	return m;
+}
+inline bool p2pEnabled()  { return p2pMode() != 0; }
+inline bool p2pChecking() { return p2pMode() == 2; }
+
+inline int descBatchMode()
+{
+	static const int m = []() {
+		if (stockParityOn()) return 0;
+		int v = envInt("RELION_A2_2D_DESC_BATCH", 1);
+		if (v < 0) v = 0;
+		if (v > 2) v = 2;
+		return v;
+	}();
+	return m;
+}
+inline bool descBatchEnabled()  { return descBatchMode() != 0; }
+inline bool descBatchChecking() { return descBatchMode() == 2; }
+
 struct CheckTotals
 {
 	std::atomic<unsigned long long> a2_checked{0}, a2_mismatches{0};
 	std::atomic<unsigned long long> e1_checked{0}, e1_mismatches{0};
+	std::atomic<unsigned long long> p2p_checked{0}, p2p_mismatches{0};
+	std::atomic<unsigned long long> desc_checked{0}, desc_mismatches{0};
+	std::atomic<unsigned long long> geom_hits{0}, p2p_hits{0}, pinned_hits{0}, prior_hits{0};
 	std::atomic<unsigned long long> particles_gemm{0}, particles_fb{0}, cache_builds{0}, tiled_runs{0};
 	~CheckTotals()
 	{
@@ -138,12 +184,26 @@ struct CheckTotals
 					e1_mismatches.load() ? "mismatch" : "ok",
 					(unsigned long long)e1_checked.load(),
 					(unsigned long long)e1_mismatches.load());
+		if (p2pChecking() && p2p_checked.load() > 0)
+			std::fprintf(stderr, "A2_2D_P2P_CHECK %s checked=%llu mismatches=%llu\n",
+					p2p_mismatches.load() ? "mismatch" : "ok",
+					(unsigned long long)p2p_checked.load(),
+					(unsigned long long)p2p_mismatches.load());
+		if (descBatchChecking() && desc_checked.load() > 0)
+			std::fprintf(stderr, "A2_2D_DESC_BATCH_CHECK %s checked=%llu mismatches=%llu\n",
+					desc_mismatches.load() ? "mismatch" : "ok",
+					(unsigned long long)desc_checked.load(),
+					(unsigned long long)desc_mismatches.load());
 		if (verbose() && (particles_gemm.load() > 0 || particles_fb.load() > 0))
-			std::fprintf(stderr, "A2_2D_STATS gemm_particles=%llu fb_particles=%llu cache_builds=%llu tiled_runs=%llu\n",
+			std::fprintf(stderr, "A2_2D_STATS gemm_particles=%llu fb_particles=%llu cache_builds=%llu tiled_runs=%llu geom_hits=%llu p2p_hits=%llu pinned_hits=%llu prior_hits=%llu\n",
 					(unsigned long long)particles_gemm.load(),
 					(unsigned long long)particles_fb.load(),
 					(unsigned long long)cache_builds.load(),
-					(unsigned long long)tiled_runs.load());
+					(unsigned long long)tiled_runs.load(),
+					(unsigned long long)geom_hits.load(),
+					(unsigned long long)p2p_hits.load(),
+					(unsigned long long)pinned_hits.load(),
+					(unsigned long long)prior_hits.load());
 	}
 };
 
@@ -276,6 +336,372 @@ build_proj_2d_single_kernel(
 	const size_t row = (size_t)(row_offset + o);
 	proj[row * (size_t)Pk + (size_t)j] = v;
 	q[row * (size_t)Pk + (size_t)j] = v.x * v.x + v.y * v.y;
+}
+
+// Compact POD descriptor for pitched/coalesced multi-class 2D projection scatter.
+struct Proj2DPitchedDesc
+{
+	AccProjectorKernel pk;
+};
+
+// Batched coalesced 2D projection scatter across K_tile classes x O orientations x Pk kept pixels.
+// Replaces K_tile per-class build_proj_2d_single_kernel launches with 1 launch using a 1D grid
+// (blockIdx.x = row * pBlocks + pBlock, supporting K_tile * O > 65535) and coalesced pitched row writes.
+__global__ void __launch_bounds__(128)
+k_scatterProj2DPitched(
+	const Proj2DPitchedDesc * __restrict__ d_descs,
+	const XFLOAT * __restrict__ eulers,
+	const int * __restrict__ idx,
+	float2 * __restrict__ proj,
+	XFLOAT * __restrict__ q,
+	int K_tile,
+	int O,
+	int Pk,
+	int pBlocks)
+{
+	const int row = (int)(blockIdx.x / (unsigned)pBlocks);
+	const int j   = (int)(blockIdx.x % (unsigned)pBlocks) * 128 + (int)threadIdx.x;
+	if (j >= Pk || row >= K_tile * O)
+		return;
+	const int ci = row / O;
+	const int o  = row - ci * O;
+	const AccProjectorKernel pk = d_descs[ci].pk;
+	const int p = idx[j];
+	float2 v = make_float2(0.0f, 0.0f);
+	if (p >= 0)
+	{
+		int y = p / pk.imgX;
+		int x = p - y * pk.imgX;
+		if (y > pk.maxR)
+			y -= pk.imgY;
+		const XFLOAT *e = eulers + (size_t)o * 9;
+		const XFLOAT pf = pk.padding_factor;
+		XFLOAT rr = 0.0f, ri = 0.0f;
+		pk.project2Dmodel_premul(x, y, e[0] * pf, e[1] * pf, e[3] * pf, e[4] * pf, rr, ri);
+		v = make_float2(rr, ri);
+	}
+	const size_t dst = (size_t)row * (size_t)Pk + (size_t)j;
+	proj[dst] = v;
+	q[dst] = v.x * v.x + v.y * v.y;
+}
+
+// Compact POD per-particle descriptor for batched stageB_2d launches (uploaded in 1 coalesced H2D copy).
+struct StageB2DDesc
+{
+	const XFLOAT *trans_x;
+	const XFLOAT *trans_y;
+	const XFLOAT *g_real;
+	const XFLOAT *g_imag;
+	const XFLOAT *g_corr;
+	XFLOAT       *out_ptr;
+	XFLOAT        seed;
+	int           _pad;
+};
+
+// Batched 2D direct-form prep kernel across all B members: Grid = dim3((P+31)/32, B), Block = 128.
+// Exact instruction-level arithmetic parity with prep_2d_kernel.
+__global__ void __launch_bounds__(128)
+prep_2d_batched_kernel(
+	const StageB2DDesc * __restrict__ d_descs,
+	float2 * __restrict__ img_t_all,
+	XFLOAT * __restrict__ fp_all,
+	int T,
+	int P,
+	int imgX,
+	int imgY,
+	int maxR)
+{
+	constexpr int BP = 32;
+	constexpr int NT = 128;
+	__shared__ int s_x[BP], s_y[BP];
+	__shared__ XFLOAT s_re[BP], s_im[BP], s_f[BP];
+	__shared__ XFLOAT s_tx[128], s_ty[128];
+
+	const int b   = (int)blockIdx.y;
+	const int tid = (int)threadIdx.x;
+	const int p0  = (int)blockIdx.x * BP;
+	const int n_p = min(BP, P - p0);
+	if (n_p <= 0) return;
+
+	const StageB2DDesc desc = d_descs[b];
+	float2 *img_t = img_t_all + (size_t)b * (size_t)P * (size_t)T;
+	XFLOAT *fp    = fp_all    + (size_t)b * (size_t)P;
+
+	if (tid < n_p)
+	{
+		const int p = p0 + tid;
+		int y = p / imgX;
+		int x = p - y * imgX;
+		if (y > maxR)
+			y -= imgY;
+		const XFLOAT re = desc.g_real[p];
+		const XFLOAT im = desc.g_imag[p];
+		const XFLOAT c2 = desc.g_corr[p] * 0.5f;
+		const XFLOAT f  = (c2 > 0.0f) ? sqrtf(c2) : 0.0f;
+		fp[p] = f;
+		s_x[tid]  = x;
+		s_y[tid]  = y;
+		s_re[tid] = re;
+		s_im[tid] = im;
+		s_f[tid]  = f;
+	}
+	if (T <= 128 && tid < T)
+	{
+		s_tx[tid] = desc.trans_x[tid];
+		s_ty[tid] = desc.trans_y[tid];
+	}
+	__syncthreads();
+
+	const int n_out = n_p * T;
+	if (tid >= n_out) return;
+
+	const size_t base = (size_t)p0 * (size_t)T;
+	for (int idx = tid; idx < n_out; idx += NT)
+	{
+		const int pl = idx / T;
+		const int t  = idx - pl * T;
+		const XFLOAT tx = (T <= 128) ? s_tx[t] : desc.trans_x[t];
+		const XFLOAT ty = (T <= 128) ? s_ty[t] : desc.trans_y[t];
+		const XFLOAT arg = __fmaf_rn((XFLOAT)s_x[pl], tx, __fmul_rn((XFLOAT)s_y[pl], ty));
+		XFLOAT s, c;
+		sincosf(arg, &s, &c);
+		const XFLOAT re = s_re[pl];
+		const XFLOAT im = s_im[pl];
+		const XFLOAT f  = s_f[pl];
+		const XFLOAT tr = __fmaf_rn(c, re, -__fmul_rn(s, im));
+		const XFLOAT ti = __fmaf_rn(c, im,  __fmul_rn(s, re));
+		img_t[base + (size_t)idx] = make_float2(__fmul_rn(tr, f), __fmul_rn(ti, f));
+	}
+}
+
+// Batched RHS & W builder across all B members: Grid = dim3((Pk+127)/128, B), Block = 128.
+// Exact arithmetic parity with a2::build_rhs_kernel.
+__global__ void __launch_bounds__(128)
+build_rhs_2d_batched_kernel(
+	const float2 * __restrict__ img_t_all,
+	const XFLOAT * __restrict__ fp_all,
+	const int * __restrict__ idx,
+	float2 * __restrict__ rhs,
+	XFLOAT * __restrict__ w,
+	int T,
+	int P,
+	int Pk)
+{
+	const int b = (int)blockIdx.y;
+	const int j = (int)blockIdx.x * 128 + (int)threadIdx.x;
+	if (j >= Pk) return;
+	const int p = idx[j];
+	if (p < 0)
+	{
+		for (int t = 0; t < T; t++)
+			rhs[(size_t)(b * T + t) * (size_t)Pk + (size_t)j] = make_float2(0.0f, 0.0f);
+		w[(size_t)b * (size_t)Pk + (size_t)j] = 0.0f;
+		return;
+	}
+	const float2 *img_t = img_t_all + (size_t)b * (size_t)P * (size_t)T;
+	const XFLOAT f = fp_all[(size_t)b * (size_t)P + (size_t)p];
+	for (int t = 0; t < T; t++)
+	{
+		const float2 m = img_t[(size_t)p * (size_t)T + (size_t)t];
+		rhs[(size_t)(b * T + t) * (size_t)Pk + (size_t)j] = make_float2(f * m.x, f * m.y);
+	}
+	w[(size_t)b * (size_t)Pk + (size_t)j] = f * f;
+}
+
+// Batched FP64 image norm across all B members: Grid = dim3(T, B), Block = 256.
+// Exact arithmetic parity with a2::image_norm_kernel.
+__global__ void __launch_bounds__(256)
+image_norm_2d_batched_kernel(
+	const float2 * __restrict__ img_t_all,
+	double * __restrict__ inorm,
+	int T,
+	int P)
+{
+	const int b = (int)blockIdx.y;
+	const int t = (int)blockIdx.x;
+	const float2 *img_t = img_t_all + (size_t)b * (size_t)P * (size_t)T;
+	double s = 0.0;
+	for (int p = (int)threadIdx.x; p < P; p += 256)
+	{
+		const float2 m = img_t[(size_t)p * (size_t)T + (size_t)t];
+		const double mx = (double)m.x, my = (double)m.y;
+		s = fma(mx, mx, fma(my, my, s));
+	}
+	__shared__ double red[32];
+	for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+	if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = s;
+	__syncthreads();
+	if (threadIdx.x < 32)
+	{
+		s = (threadIdx.x < 8) ? red[threadIdx.x] : 0.0;
+		for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+		if (threadIdx.x == 0) inorm[(size_t)b * (size_t)T + (size_t)t] = s;
+	}
+}
+
+// Descriptor-driven combine / rescore kernels (read out_ptr & seed directly from StageB2DDesc).
+__global__ void __launch_bounds__(256)
+combine_2d_desc_kernel(
+	const XFLOAT * __restrict__ X,
+	const XFLOAT * __restrict__ R,
+	const double * __restrict__ inorm,
+	const StageB2DDesc * __restrict__ d_descs,
+	int tile_row0,
+	int M_tile,
+	int T,
+	int B,
+	int Pk,
+	unsigned int * __restrict__ d_ubound,
+	int tf)
+{
+	const int b = (int)blockIdx.y;
+	const size_t i = (size_t)blockIdx.x * 256u + (size_t)threadIdx.x;
+	const size_t total = (size_t)M_tile * (size_t)T;
+	float key = __int_as_float(0x7f800000);
+	if (i < total)
+	{
+		const StageB2DDesc desc = d_descs[b];
+		const int row = (int)(i / (size_t)T);
+		const int t   = (int)(i - (size_t)row * (size_t)T);
+		const size_t N = (size_t)B * (size_t)T;
+		const size_t n = (size_t)b * (size_t)T + (size_t)t;
+		const XFLOAT r = R[(size_t)row * (size_t)B + (size_t)b];
+		const double im = inorm[n];
+		const XFLOAT seed = desc.seed;
+		const XFLOAT v = (XFLOAT)((double)seed + (double)r + im - 2.0 * (double)X[(size_t)row * N + n]);
+		const size_t out_idx = ((size_t)(tile_row0 + row)) * (size_t)T + (size_t)t;
+		desc.out_ptr[out_idx] = v;
+		key = __fadd_ru(v, a2::scoreBound(r, im, seed, Pk, tf));
+	}
+	if (d_ubound != nullptr)
+	{
+		for (int off = 16; off > 0; off >>= 1)
+			key = fminf(key, __shfl_down_sync(0xffffffffu, key, off));
+		if ((threadIdx.x & 31) == 0)
+			atomicMin(&d_ubound[b], a2::fkey(key));
+	}
+}
+
+__global__ void __launch_bounds__(256)
+combine_cc_2d_desc_kernel(
+	const XFLOAT * __restrict__ X,
+	const XFLOAT * __restrict__ R,
+	const StageB2DDesc * __restrict__ d_descs,
+	int tile_row0,
+	int M_tile,
+	int T,
+	int B)
+{
+	const int b = (int)blockIdx.y;
+	const size_t i = (size_t)blockIdx.x * 256u + (size_t)threadIdx.x;
+	const size_t total = (size_t)M_tile * (size_t)T;
+	if (i >= total) return;
+	const int row = (int)(i / (size_t)T);
+	const int t   = (int)(i - (size_t)row * (size_t)T);
+	const size_t N = (size_t)B * (size_t)T;
+	const XFLOAT s_weight = 2.0f * X[(size_t)row * N + (size_t)b * (size_t)T + (size_t)t];
+	const XFLOAT s_norm   = 2.0f * R[(size_t)row * (size_t)B + (size_t)b];
+	const size_t out_idx  = ((size_t)(tile_row0 + row)) * (size_t)T + (size_t)t;
+	d_descs[b].out_ptr[out_idx] = -(s_weight / sqrtf(s_norm));
+}
+
+__global__ void __launch_bounds__(256)
+rescore_select_2d_desc_kernel(
+	const XFLOAT * __restrict__ R,
+	const double * __restrict__ inorm,
+	const StageB2DDesc * __restrict__ d_descs,
+	int tile_row0,
+	int M_tile,
+	int T,
+	int B,
+	int Pk,
+	float win,
+	const unsigned int * __restrict__ d_ubound,
+	unsigned int * __restrict__ d_cnt,
+	unsigned int * __restrict__ d_list,
+	int cap,
+	int tf)
+{
+	const int b = (int)blockIdx.y;
+	const size_t i = (size_t)blockIdx.x * 256u + (size_t)threadIdx.x;
+	const size_t total = (size_t)M_tile * (size_t)T;
+	if (i >= total) return;
+	const StageB2DDesc desc = d_descs[b];
+	const int row = (int)(i / (size_t)T);
+	const int t   = (int)(i - (size_t)row * (size_t)T);
+	const size_t out_idx = ((size_t)(tile_row0 + row)) * (size_t)T + (size_t)t;
+	const XFLOAT v = desc.out_ptr[out_idx];
+	const XFLOAT seed = desc.seed;
+	const float u = a2::funkey(d_ubound[b]);
+	const bool neg = !(v >= seed);
+	if (neg || __fsub_rd(v, a2::scoreBound(R[(size_t)row * (size_t)B + (size_t)b],
+	                                        inorm[(size_t)b * (size_t)T + (size_t)t],
+	                                        seed, Pk, tf)) <= __fadd_ru(u, win))
+	{
+		const unsigned int k = atomicAdd(&d_cnt[b], 1u);
+		if (k < (unsigned int)cap)
+			d_list[(size_t)b * (size_t)cap + (size_t)k] = (unsigned int)i;
+	}
+}
+
+__global__ void __launch_bounds__(256)
+rescore_2d_desc_kernel(
+	const float2 * __restrict__ proj,
+	const int * __restrict__ kmap,
+	int Pk,
+	const float2 * __restrict__ img_t_all,
+	const XFLOAT * __restrict__ fp_all,
+	const StageB2DDesc * __restrict__ d_descs,
+	int tile_row0,
+	int M_tile,
+	int T,
+	int P,
+	const unsigned int * __restrict__ d_cnt,
+	const unsigned int * __restrict__ d_list,
+	int cap)
+{
+	const int b = (int)blockIdx.y;
+	const unsigned int c = d_cnt[b];
+	if (c == 0u) return;
+	const bool all = (c > (unsigned int)cap);
+	const size_t n = all ? ((size_t)M_tile * (size_t)T) : (size_t)c;
+	const int lane = (int)(threadIdx.x & 31u);
+	const size_t warp = ((size_t)blockIdx.x * 256u + (size_t)threadIdx.x) >> 5;
+	const size_t nwarps = ((size_t)gridDim.x * 256u) >> 5;
+
+	const StageB2DDesc desc = d_descs[b];
+	const float2 *img_t = img_t_all + (size_t)b * (size_t)P * (size_t)T;
+	const XFLOAT *fp    = fp_all    + (size_t)b * (size_t)P;
+	XFLOAT *out         = desc.out_ptr;
+	const XFLOAT seed   = desc.seed;
+
+	for (size_t k = warp; k < n; k += nwarps)
+	{
+		const size_t i = all ? k : (size_t)d_list[(size_t)b * (size_t)cap + k];
+		const int row = (int)(i / (size_t)T);
+		const int t   = (int)(i - (size_t)row * (size_t)T);
+		float acc = 0.0f;
+		for (int p = lane; p < P; p += 32)
+		{
+			const int j = kmap[p];
+			float2 v = (j >= 0) ? proj[(size_t)row * (size_t)Pk + (size_t)j] : make_float2(0.0f, 0.0f);
+			const XFLOAT f = fp[p];
+			v.x *= f;
+			v.y *= f;
+			const float2 m = img_t[(size_t)p * (size_t)T + (size_t)t];
+			const XFLOAT dx = v.x - m.x;
+			const XFLOAT dy = v.y - m.y;
+			acc = fmaf(dx, dx, acc);
+			acc = fmaf(dy, dy, acc);
+		}
+		for (int off = 16; off > 0; off >>= 1)
+			acc += __shfl_down_sync(0xffffffffu, acc, off);
+		if (lane == 0)
+		{
+			const size_t out_idx = ((size_t)(tile_row0 + row)) * (size_t)T + (size_t)t;
+			out[out_idx] = seed + acc;
+		}
+	}
 }
 
 // 2D direct-form prep kernel: computes img_t[p * T + t] = f[p] * translatePixel(img[p], t)
@@ -590,6 +1016,439 @@ inline BundleCache2D *getBundleCache(MlDeviceBundle *bundle)
 	return (BundleCache2D *)bundle->a2_2dcache;
 }
 
+// ---------------------------------------------------------------------------
+// SPA-3: Host-Shared A2_2D Geometry + Interconnect-Guarded Verified P2P Cache
+// ---------------------------------------------------------------------------
+
+struct ScopedDevNonFatal
+{
+	int prev = -1;
+	bool switched = false;
+	bool ok = false;
+	explicit ScopedDevNonFatal(int dev)
+	{
+		if (dev < 0) return;
+		if (cudaGetDevice(&prev) != cudaSuccess) { cudaGetLastError(); prev = -1; return; }
+		if (prev != dev)
+		{
+			if (cudaSetDevice(dev) != cudaSuccess) { cudaGetLastError(); return; }
+			switched = true;
+		}
+		ok = true;
+	}
+	~ScopedDevNonFatal()
+	{
+		if (switched && prev >= 0)
+		{
+			if (cudaSetDevice(prev) != cudaSuccess)
+				cudaGetLastError();
+		}
+	}
+};
+
+// One-time live 4-byte cudaMemcpyPeerAsync probe per (devDst, devSrc) pair.
+// Catches silent P2P drops under AMD-Vi IOMMU / PCIe ACS and mixed-arch GPUs cleanly.
+struct PeerProbeEntry2D
+{
+	int devDst;
+	int devSrc;
+	bool verified;
+};
+
+inline bool canUseVerifiedP2P(int devDst, int devSrc)
+{
+	if (devDst == devSrc || devDst < 0 || devSrc < 0 || !p2pEnabled())
+		return false;
+	static const bool cuda_p2p_disabled = []() {
+		const char *e = std::getenv("RELION_CUDA_P2P");
+		return (e != nullptr && e[0] != '\0' && std::atoi(e) == 0);
+	}();
+	if (cuda_p2p_disabled)
+		return false;
+
+	static std::mutex probe_mu;
+	static std::vector<PeerProbeEntry2D> probe_cache;
+	std::lock_guard<std::mutex> lk(probe_mu);
+	for (const auto &e : probe_cache)
+		if (e.devDst == devDst && e.devSrc == devSrc)
+			return e.verified;
+
+	bool verified = false;
+	int can = 0;
+	if (cudaDeviceCanAccessPeer(&can, devDst, devSrc) == cudaSuccess && can != 0)
+	{
+		bool peer_enabled = false;
+		{
+			ScopedDevNonFatal gd(devDst);
+			if (gd.ok)
+			{
+				cudaError_t err = cudaDeviceEnablePeerAccess(devSrc, 0);
+				if (err == cudaSuccess || err == cudaErrorPeerAccessAlreadyEnabled)
+				{
+					if (err == cudaErrorPeerAccessAlreadyEnabled)
+						cudaGetLastError();
+					peer_enabled = true;
+				}
+				else
+				{
+					cudaGetLastError();
+				}
+			}
+		}
+
+		if (peer_enabled)
+		{
+			constexpr int kWords = 64; // 256 bytes, matching vdam_gpu_mstep.cu tryEnablePeerAccess
+			constexpr size_t kProbeBytes = kWords * sizeof(uint32_t);
+			uint32_t h_pat[kWords], h_poison[kWords], h_readback[kWords];
+			for (int i = 0; i < kWords; i++)
+			{
+				h_pat[i]      = 0xA55A1234u ^ (uint32_t)(i * 0x01010101u + 0x13579BDFu);
+				h_poison[i]   = ~h_pat[i];
+				h_readback[i] = 0u;
+			}
+			uint32_t *d_src = nullptr;
+			uint32_t *d_dst = nullptr;
+			cudaStream_t probe_st = nullptr;
+			bool setup_ok = false;
+
+			{
+				ScopedDevNonFatal gs(devSrc);
+				if (gs.ok &&
+				    cudaMalloc((void **)&d_src, kProbeBytes) == cudaSuccess &&
+				    cudaMemcpy(d_src, h_pat, kProbeBytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+				    cudaDeviceSynchronize() == cudaSuccess)
+				{
+					ScopedDevNonFatal gd(devDst);
+					if (gd.ok &&
+					    cudaMalloc((void **)&d_dst, kProbeBytes) == cudaSuccess &&
+					    cudaMemcpy(d_dst, h_poison, kProbeBytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+					    cudaStreamCreateWithFlags(&probe_st, cudaStreamNonBlocking) == cudaSuccess &&
+					    cudaDeviceSynchronize() == cudaSuccess)
+					{
+						setup_ok = true;
+					}
+				}
+				if (!setup_ok)
+					cudaGetLastError();
+			}
+
+			if (setup_ok)
+			{
+				ScopedDevNonFatal gd(devDst);
+				if (gd.ok &&
+				    cudaMemcpyPeerAsync(d_dst, devDst, d_src, devSrc, kProbeBytes, probe_st) == cudaSuccess &&
+				    cudaStreamSynchronize(probe_st) == cudaSuccess &&
+				    cudaMemcpy(h_readback, d_dst, kProbeBytes, cudaMemcpyDeviceToHost) == cudaSuccess)
+				{
+					bool all_ok = true;
+					for (int i = 0; i < kWords; i++)
+					{
+						if (h_readback[i] != h_pat[i]) { all_ok = false; break; }
+					}
+					verified = all_ok;
+				}
+				else
+				{
+					cudaGetLastError();
+				}
+			}
+
+			if (probe_st != nullptr)
+			{
+				ScopedDevNonFatal gd(devDst);
+				cudaStreamDestroy(probe_st);
+			}
+			if (d_dst != nullptr)
+			{
+				ScopedDevNonFatal gd(devDst);
+				cudaFree(d_dst);
+			}
+			if (d_src != nullptr)
+			{
+				ScopedDevNonFatal gs(devSrc);
+				cudaFree(d_src);
+			}
+			if (!verified)
+			{
+				ScopedDevNonFatal gd(devDst);
+				if (gd.ok)
+					cudaDeviceDisablePeerAccess(devSrc);
+				std::fprintf(stderr,
+					"RELION_A2_2D_P2P: peer DMA integrity probe failed for GPU %d <- GPU %d "
+					"(e.g. PCIe ACS / IOMMU); disabled peer access and using host-pinned fallback.\n",
+					devDst, devSrc);
+			}
+			cudaGetLastError();
+		}
+	}
+	else
+	{
+		cudaGetLastError();
+	}
+
+	probe_cache.push_back(PeerProbeEntry2D{devDst, devSrc, verified});
+	return verified;
+}
+
+// Process-wide host-shared A2_2D geometry table (invariant idx/kmap/Pk/kept across GPUs & iterations).
+struct GeomKey2D
+{
+	long O = 0, P = 0, imgX = 0, imgY = 0, maxR = 0, maxR2_padded = 0;
+	unsigned int padBits = 0;
+	unsigned long long eulerHash = 0;
+	int kcompact = 1;
+	bool operator==(const GeomKey2D &o) const
+	{
+		return O == o.O && P == o.P && imgX == o.imgX && imgY == o.imgY &&
+		       maxR == o.maxR && maxR2_padded == o.maxR2_padded &&
+		       padBits == o.padBits && eulerHash == o.eulerHash &&
+		       kcompact == o.kcompact;
+	}
+};
+
+struct HostGeom2D
+{
+	GeomKey2D key;
+	long Pk = 0;
+	long kept = 0;
+	std::vector<int> h_idx;
+	std::vector<int> h_kmap;
+};
+
+inline std::mutex &hostGeomMutex() { static std::mutex m; return m; }
+inline std::vector<std::shared_ptr<const HostGeom2D>> &hostGeomCache()
+{
+	static std::vector<std::shared_ptr<const HostGeom2D>> c;
+	return c;
+}
+
+// Process-wide shared 2D rotated-reference [proj | q] registry across GPUs within an iteration.
+struct SharedProjKey2D
+{
+	const MlOptimiser *owner = nullptr;
+	int iter = -1;
+	long O = 0, P = 0, imgX = 0, imgY = 0, maxR = 0, maxR2_padded = 0;
+	unsigned int padBits = 0;
+	unsigned long long eulerHash = 0;
+	bool layeredValid = false;
+	int layeredInitY = 0;
+	std::vector<int> activeClasses;
+	bool operator==(const SharedProjKey2D &o) const
+	{
+		return owner == o.owner && iter == o.iter &&
+		       O == o.O && P == o.P && imgX == o.imgX && imgY == o.imgY &&
+		       maxR == o.maxR && maxR2_padded == o.maxR2_padded &&
+		       padBits == o.padBits && eulerHash == o.eulerHash &&
+		       layeredValid == o.layeredValid && layeredInitY == o.layeredInitY &&
+		       activeClasses == o.activeClasses;
+	}
+};
+
+struct SharedProjRecord2D
+{
+	SharedProjKey2D key;
+	const MlDeviceBundle *src_bundle = nullptr;
+	int src_device = -1;
+	unsigned char *dev_base = nullptr; // contiguous [proj | q] on src_device
+	size_t b_proj = 0;
+	size_t b_q = 0;
+	size_t pq_bytes = 0;
+	long Pk = 0;
+	std::mutex copy_mu;
+	bool alive = true;
+	unsigned char *h_pinned_pq = nullptr;
+	size_t h_pinned_bytes = 0;
+
+	~SharedProjRecord2D()
+	{
+		if (h_pinned_pq != nullptr)
+		{
+			int tmp = 0;
+			if (cudaGetDevice(&tmp) != cudaErrorCudartUnloading)
+				cudaFreeHost(h_pinned_pq);
+			h_pinned_pq = nullptr;
+		}
+	}
+};
+
+inline std::mutex &sharedProjMutex() { static std::mutex m; return m; }
+inline std::vector<std::shared_ptr<SharedProjRecord2D>> &sharedProjRegistry()
+{
+	static std::vector<std::shared_ptr<SharedProjRecord2D>> r;
+	return r;
+}
+
+inline void invalidateSharedProjForBundle(const MlDeviceBundle *bundle)
+{
+	std::vector<std::shared_ptr<SharedProjRecord2D>> dead;
+	{
+		std::lock_guard<std::mutex> lk(sharedProjMutex());
+		auto &reg = sharedProjRegistry();
+		for (auto it = reg.begin(); it != reg.end(); )
+		{
+			if ((*it)->src_bundle == bundle)
+			{
+				dead.push_back(*it);
+				it = reg.erase(it);
+			}
+			else
+			{
+				++it;
+			}
+		}
+	}
+	// Drain any in-flight peer/pinned copy before caller frees device memory.
+	for (auto &rec : dead)
+	{
+		std::lock_guard<std::mutex> clk(rec->copy_mu);
+		rec->alive = false;
+		rec->dev_base = nullptr;
+	}
+}
+
+// Helper to build [proj | q] locally into (dst_proj, dst_q) for K classes.
+inline void buildProj2DLocal(
+	MlOptimiserCuda *inst,
+	const CacheKey2D &key,
+	const XFLOAT *d_eulers,
+	const int *d_idx,
+	float2 *dst_proj,
+	XFLOAT *dst_q,
+	int K,
+	int O,
+	long Pk,
+	float pf,
+	bool use_desc_scatter,
+	AccPtrFactory &ptrFactory,
+	cudaStream_t st)
+{
+	const int pBlocks = (int)((Pk + 127) / 128);
+#ifdef RELION_CUDA_FLOAT2_TEX
+	if (inst->bundle->layered2DValid &&
+	    key.activeClasses.back() < inst->bundle->layered2DLayers)
+	{
+		AccPtr<int> d_cls = ptrFactory.make<int>((size_t)K);
+		fine2d::uploadViaPinnedStage(d_cls, key.activeClasses.data(), (size_t)K, st);
+		const unsigned nblocks = (unsigned)((size_t)K * (size_t)O * (size_t)pBlocks);
+		build_proj_2d_layered_kernel<<<nblocks, 128, 0, st>>>(
+			inst->bundle->layered2DTex, d_eulers, ~d_cls, d_idx,
+			dst_proj, dst_q, K, O, (int)Pk, pBlocks,
+			(int)key.imgX, (int)key.imgY, inst->bundle->layered2DInitY,
+			(int)key.maxR, (int)key.maxR2_padded, pf);
+		return;
+	}
+#endif
+	if (use_desc_scatter && K > 1)
+	{
+		std::vector<Proj2DPitchedDesc> h_pdescs((size_t)K);
+		for (int ci = 0; ci < K; ci++)
+		{
+			const int ic = key.activeClasses[(size_t)ci];
+			h_pdescs[(size_t)ci].pk = AccProjectorKernel::makeKernel(
+				inst->bundle->projectors[ic],
+				(int)key.imgX, (int)key.imgY, 1, (int)key.imgX - 1);
+		}
+		AccPtr<Proj2DPitchedDesc> d_pdescs = ptrFactory.make<Proj2DPitchedDesc>((size_t)K);
+		fine2d::uploadViaPinnedStage(d_pdescs, h_pdescs.data(), (size_t)K, st);
+		const unsigned nblocks = (unsigned)((size_t)K * (size_t)O * (size_t)pBlocks);
+		k_scatterProj2DPitched<<<nblocks, 128, 0, st>>>(
+			~d_pdescs, d_eulers, d_idx, dst_proj, dst_q, K, O, (int)Pk, pBlocks);
+	}
+	else
+	{
+		for (int ci = 0; ci < K; ci++)
+		{
+			const int ic = key.activeClasses[(size_t)ci];
+			AccProjectorKernel pk = AccProjectorKernel::makeKernel(
+				inst->bundle->projectors[ic],
+				(int)key.imgX, (int)key.imgY, 1, (int)key.imgX - 1);
+			dim3 g((unsigned)pBlocks, (unsigned)O);
+			build_proj_2d_single_kernel<<<g, 128, 0, st>>>(
+				pk, d_eulers, d_idx, dst_proj, dst_q, ci * O, O, (int)Pk);
+		}
+	}
+}
+
+// RELION_A2_2D_DESC_BATCH=2 self-check for k_scatterProj2DPitched vs legacy per-class launches.
+inline void verifyScatterProj2DPitched(
+	MlOptimiserCuda *inst,
+	const CacheKey2D &key,
+	const XFLOAT *d_eulers,
+	const int *d_idx,
+	int O,
+	long Pk,
+	AccPtrFactory &ptrFactory,
+	cudaStream_t st)
+{
+	static std::atomic<int> scatter_chk_cnt{0};
+	if (scatter_chk_cnt.fetch_add(1) >= 8)
+		return;
+	const int K_chk = std::min<int>((int)key.activeClasses.size(), 8);
+	if (K_chk <= 0) return;
+
+	const int pBlocks = (int)((Pk + 127) / 128);
+	const size_t elems = (size_t)K_chk * (size_t)O * (size_t)Pk;
+	std::vector<Proj2DPitchedDesc> h_pdescs((size_t)K_chk);
+	for (int ci = 0; ci < K_chk; ci++)
+	{
+		const int ic = key.activeClasses[(size_t)ci];
+		h_pdescs[(size_t)ci].pk = AccProjectorKernel::makeKernel(
+			inst->bundle->projectors[ic],
+			(int)key.imgX, (int)key.imgY, 1, (int)key.imgX - 1);
+	}
+	AccPtr<Proj2DPitchedDesc> d_pdescs = ptrFactory.make<Proj2DPitchedDesc>((size_t)K_chk);
+	fine2d::uploadViaPinnedStage(d_pdescs, h_pdescs.data(), (size_t)K_chk, st);
+
+	AccPtr<float2> d_got_p = ptrFactory.make<float2>(elems);
+	AccPtr<XFLOAT> d_got_q = ptrFactory.make<XFLOAT>(elems);
+	AccPtr<float2> d_ref_p = ptrFactory.make<float2>(elems);
+	AccPtr<XFLOAT> d_ref_q = ptrFactory.make<XFLOAT>(elems);
+	d_got_p.deviceAlloc(); d_got_q.deviceAlloc();
+	d_ref_p.deviceAlloc(); d_ref_q.deviceAlloc();
+
+	const unsigned nblocks = (unsigned)((size_t)K_chk * (size_t)O * (size_t)pBlocks);
+	k_scatterProj2DPitched<<<nblocks, 128, 0, st>>>(
+		~d_pdescs, d_eulers, d_idx, ~d_got_p, ~d_got_q, K_chk, O, (int)Pk, pBlocks);
+	for (int ci = 0; ci < K_chk; ci++)
+	{
+		dim3 g((unsigned)pBlocks, (unsigned)O);
+		build_proj_2d_single_kernel<<<g, 128, 0, st>>>(
+			h_pdescs[(size_t)ci].pk, d_eulers, d_idx, ~d_ref_p, ~d_ref_q, ci * O, O, (int)Pk);
+	}
+	LAUNCH_HANDLE_ERROR(cudaGetLastError());
+
+	std::vector<float2> h_gp(elems), h_rp(elems);
+	std::vector<XFLOAT> h_gq(elems), h_rq(elems);
+	HANDLE_ERROR(cudaMemcpyAsync(h_gp.data(), ~d_got_p, elems * sizeof(float2), cudaMemcpyDeviceToHost, st));
+	HANDLE_ERROR(cudaMemcpyAsync(h_rp.data(), ~d_ref_p, elems * sizeof(float2), cudaMemcpyDeviceToHost, st));
+	HANDLE_ERROR(cudaMemcpyAsync(h_gq.data(), ~d_got_q, elems * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
+	HANDLE_ERROR(cudaMemcpyAsync(h_rq.data(), ~d_ref_q, elems * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
+	HANDLE_ERROR(cudaStreamSynchronize(st));
+
+	double max_rel = 0.0;
+	for (size_t i = 0; i < elems; i++)
+	{
+		if (!std::isfinite(h_gp[i].x) || !std::isfinite(h_gp[i].y) || !std::isfinite(h_gq[i]) ||
+		    !std::isfinite(h_rp[i].x) || !std::isfinite(h_rp[i].y) || !std::isfinite(h_rq[i]))
+		{
+			totals().desc_mismatches++;
+			REPORT_ERROR("RELION_A2_2D_DESC_BATCH=2 k_scatterProj2DPitched non-finite value detected");
+		}
+		const double rx = std::fabs((double)h_gp[i].x - (double)h_rp[i].x) / std::max(1.0, std::fabs((double)h_rp[i].x));
+		const double ry = std::fabs((double)h_gp[i].y - (double)h_rp[i].y) / std::max(1.0, std::fabs((double)h_rp[i].y));
+		const double rq = std::fabs((double)h_gq[i]   - (double)h_rq[i])   / std::max(1.0, std::fabs((double)h_rq[i]));
+		max_rel = std::max(max_rel, std::max(rx, std::max(ry, rq)));
+		if (max_rel > 1e-6)
+		{
+			totals().desc_mismatches++;
+			std::fprintf(stderr, "A2_2D_DESC_BATCH=2 k_scatterProj2DPitched mismatch idx=%zu max_rel=%.3e\n", i, max_rel);
+			REPORT_ERROR("RELION_A2_2D_DESC_BATCH=2 k_scatterProj2DPitched mismatch vs legacy per-class launches");
+		}
+	}
+	totals().desc_checked++;
+}
+
 inline bool keptPixels2D(int imgX, int imgY, int maxR, int maxR2_padded, float pf, long P, float lmin, float F, std::vector<int> &kept)
 {
 	kept.clear();
@@ -634,38 +1493,125 @@ inline CacheEntry2D *ensureCache(
 	float pf = 0.0f;
 	std::memcpy(&pf, &key.padBits, sizeof(pf));
 
-	std::vector<int> kept;
-	bool compact = false;
-	if (kcompactOn())
-	{
-		AccPtr<unsigned int> d_g = ptrFactory.make<unsigned int>((size_t)2);
-		d_g.allAlloc();
-		HANDLE_ERROR(cudaMemsetAsync(~d_g, 0xff, sizeof(unsigned int), st));
-		HANDLE_ERROR(cudaMemsetAsync(~d_g + 1, 0, sizeof(unsigned int), st));
-		euler_gram_2d_kernel<<<16, 128, 0, st>>>(d_eulers, key.O, ~d_g);
-		LAUNCH_HANDLE_ERROR(cudaGetLastError());
-		d_g.cpToHost();
-		d_g.streamSync();
-		float lmin = 0.0f, F = 0.0f;
-		unsigned int hg0 = d_g[0], hg1 = d_g[1];
-		std::memcpy(&lmin, &hg0, sizeof(float));
-		std::memcpy(&F, &hg1, sizeof(float));
-		compact = keptPixels2D((int)key.imgX, (int)key.imgY, (int)key.maxR, (int)key.maxR2_padded, pf, key.P, lmin, F, kept);
-	}
-	if (!compact)
-	{
-		kept.resize((size_t)P);
-		for (int p = 0; p < P; p++) kept[p] = p;
-	}
+	// Compute or reuse process-wide host-shared A2_2D geometry (idx / kmap / Pk / kept)
+	auto computeLocalGeom = [&](long &out_Pk, long &out_kept, std::vector<int> &out_idx, std::vector<int> &out_kmap) {
+		std::vector<int> kept;
+		bool compact = false;
+		if (kcompactOn())
+		{
+			AccPtr<unsigned int> d_g = ptrFactory.make<unsigned int>((size_t)2);
+			d_g.allAlloc();
+			HANDLE_ERROR(cudaMemsetAsync(~d_g, 0xff, sizeof(unsigned int), st));
+			HANDLE_ERROR(cudaMemsetAsync(~d_g + 1, 0, sizeof(unsigned int), st));
+			euler_gram_2d_kernel<<<16, 128, 0, st>>>(d_eulers, key.O, ~d_g);
+			LAUNCH_HANDLE_ERROR(cudaGetLastError());
+			d_g.cpToHost();
+			d_g.streamSync();
+			float lmin = 0.0f, F = 0.0f;
+			unsigned int hg0 = d_g[0], hg1 = d_g[1];
+			std::memcpy(&lmin, &hg0, sizeof(float));
+			std::memcpy(&F, &hg1, sizeof(float));
+			compact = keptPixels2D((int)key.imgX, (int)key.imgY, (int)key.maxR, (int)key.maxR2_padded, pf, key.P, lmin, F, kept);
+		}
+		if (!compact)
+		{
+			kept.resize((size_t)P);
+			for (int p = 0; p < P; p++) kept[p] = p;
+		}
+		out_kept = (long)kept.size();
+		out_Pk = compact ? ((out_kept + 3) / 4) * 4 : (long)P;
+		out_idx.assign((size_t)out_Pk, -1);
+		out_kmap.assign((size_t)P, -1);
+		for (long j = 0; j < out_kept; j++)
+		{
+			out_idx[j] = kept[j];
+			out_kmap[kept[j]] = (int)j;
+		}
+	};
 
-	const long nkept = (long)kept.size();
-	const long Pk = compact ? ((nkept + 3) / 4) * 4 : (long)P;
-	std::vector<int> h_idx((size_t)Pk, -1);
-	std::vector<int> h_kmap((size_t)P, -1);
-	for (long j = 0; j < nkept; j++)
+	long nkept = 0;
+	long Pk = 0;
+	std::vector<int> local_idx, local_kmap;
+	const int *h_idx_ptr = nullptr;
+	const int *h_kmap_ptr = nullptr;
+	std::shared_ptr<const HostGeom2D> shared_geom;
+
+	if (p2pEnabled())
 	{
-		h_idx[j] = kept[j];
-		h_kmap[kept[j]] = (int)j;
+		GeomKey2D gkey;
+		gkey.O = key.O;
+		gkey.P = key.P;
+		gkey.imgX = key.imgX;
+		gkey.imgY = key.imgY;
+		gkey.maxR = key.maxR;
+		gkey.maxR2_padded = key.maxR2_padded;
+		gkey.padBits = key.padBits;
+		gkey.eulerHash = key.eulerHash;
+		gkey.kcompact = kcompactOn() ? 1 : 0;
+
+		{
+			std::lock_guard<std::mutex> glk(hostGeomMutex());
+			for (const auto &ge : hostGeomCache())
+			{
+				if (ge->key == gkey)
+				{
+					shared_geom = ge;
+					break;
+				}
+			}
+		}
+
+		if (shared_geom)
+		{
+			totals().geom_hits++;
+			Pk = shared_geom->Pk;
+			nkept = shared_geom->kept;
+			h_idx_ptr = shared_geom->h_idx.data();
+			h_kmap_ptr = shared_geom->h_kmap.data();
+			if (p2pChecking())
+			{
+				long ref_Pk = 0, ref_kept = 0;
+				std::vector<int> ref_idx, ref_kmap;
+				computeLocalGeom(ref_Pk, ref_kept, ref_idx, ref_kmap);
+				if (ref_Pk != Pk || ref_kept != nkept ||
+				    ref_idx != shared_geom->h_idx || ref_kmap != shared_geom->h_kmap)
+				{
+					totals().p2p_mismatches++;
+					REPORT_ERROR("RELION_A2_2D_P2P=2 host-shared geometry mismatch vs local computation");
+				}
+				totals().p2p_checked++;
+			}
+		}
+		else
+		{
+			std::shared_ptr<HostGeom2D> ng(new HostGeom2D());
+			ng->key = gkey;
+			computeLocalGeom(ng->Pk, ng->kept, ng->h_idx, ng->h_kmap);
+			shared_geom = ng;
+			Pk = ng->Pk;
+			nkept = ng->kept;
+			h_idx_ptr = ng->h_idx.data();
+			h_kmap_ptr = ng->h_kmap.data();
+			{
+				std::lock_guard<std::mutex> glk(hostGeomMutex());
+				auto &gc = hostGeomCache();
+				bool dup = false;
+				for (const auto &ge : gc)
+					if (ge->key == gkey) { dup = true; break; }
+				if (!dup)
+				{
+					if (gc.size() >= 64u)
+						gc.erase(gc.begin());
+					gc.push_back(shared_geom);
+				}
+			}
+		}
+	}
+	else
+	{
+		computeLocalGeom(Pk, nkept, local_idx, local_kmap);
+		h_idx_ptr = local_idx.data();
+		h_kmap_ptr = local_kmap.data();
 	}
 
 	auto al = [](size_t b) { return ((b + 255) / 256) * 256; };
@@ -705,39 +1651,204 @@ inline CacheEntry2D *ensureCache(
 		bc->q    = reinterpret_cast<XFLOAT *>(bc->alloc->getPtr() + b_proj);
 		bc->idx  = reinterpret_cast<int *>(bc->alloc->getPtr() + b_proj + b_q);
 		bc->kmap = reinterpret_cast<int *>(bc->alloc->getPtr() + b_proj + b_q + b_idx);
-		HANDLE_ERROR(cudaMemcpyAsync(bc->idx,  h_idx.data(),  (size_t)Pk * sizeof(int), cudaMemcpyHostToDevice, st));
-		HANDLE_ERROR(cudaMemcpyAsync(bc->kmap, h_kmap.data(), (size_t)P * sizeof(int),  cudaMemcpyHostToDevice, st));
+		HANDLE_ERROR(cudaMemcpyAsync(bc->idx,  h_idx_ptr,  (size_t)Pk * sizeof(int), cudaMemcpyHostToDevice, st));
+		HANDLE_ERROR(cudaMemcpyAsync(bc->kmap, h_kmap_ptr, (size_t)P * sizeof(int),  cudaMemcpyHostToDevice, st));
 
-		const int pBlocks = (int)((Pk + 127) / 128);
+		const size_t pq_bytes = b_proj + b_q;
+		const int cur_dev = inst->bundle->device_id;
+		bool cur_layered = false;
+		int cur_layered_inity = 0;
 #ifdef RELION_CUDA_FLOAT2_TEX
-		if (inst->bundle->layered2DValid &&
-		    key.activeClasses.back() < inst->bundle->layered2DLayers)
-		{
-			AccPtr<int> d_cls = ptrFactory.make<int>((size_t)K);
-			fine2d::uploadViaPinnedStage(d_cls, key.activeClasses.data(), (size_t)K, st);
-			const unsigned nblocks = (unsigned)((size_t)K * (size_t)O * (size_t)pBlocks);
-			build_proj_2d_layered_kernel<<<nblocks, 128, 0, st>>>(
-				inst->bundle->layered2DTex, d_eulers, ~d_cls, bc->idx,
-				bc->proj, bc->q, K, O, (int)Pk, pBlocks,
-				(int)key.imgX, (int)key.imgY, inst->bundle->layered2DInitY,
-				(int)key.maxR, (int)key.maxR2_padded, pf);
-		}
-		else
+		cur_layered = (inst->bundle->layered2DValid &&
+		               key.activeClasses.back() < inst->bundle->layered2DLayers);
+		cur_layered_inity = cur_layered ? inst->bundle->layered2DInitY : 0;
 #endif
+		SharedProjKey2D skey;
+		skey.owner = inst->baseMLO;
+		skey.iter = key.iter;
+		skey.O = key.O;
+		skey.P = key.P;
+		skey.imgX = key.imgX;
+		skey.imgY = key.imgY;
+		skey.maxR = key.maxR;
+		skey.maxR2_padded = key.maxR2_padded;
+		skey.padBits = key.padBits;
+		skey.eulerHash = key.eulerHash;
+		skey.layeredValid = cur_layered;
+		skey.layeredInitY = cur_layered_inity;
+		skey.activeClasses = key.activeClasses;
+
+		bool filled_from_shared = false;
+		if (p2pEnabled() && cur_dev >= 0)
 		{
-			for (int ci = 0; ci < K; ci++)
+			std::shared_ptr<SharedProjRecord2D> src_rec;
 			{
-				const int ic = key.activeClasses[(size_t)ci];
-				AccProjectorKernel pk = AccProjectorKernel::makeKernel(
-					inst->bundle->projectors[ic],
-					(int)key.imgX, (int)key.imgY, 1, (int)key.imgX - 1);
-				dim3 g((unsigned)pBlocks, (unsigned)O);
-				build_proj_2d_single_kernel<<<g, 128, 0, st>>>(
-					pk, d_eulers, bc->idx, bc->proj, bc->q, ci * O, O, (int)Pk);
+				std::lock_guard<std::mutex> rlk(sharedProjMutex());
+				for (const auto &r : sharedProjRegistry())
+				{
+					if (r->src_device != cur_dev && r->Pk == Pk &&
+					    r->pq_bytes == pq_bytes && r->key == skey)
+					{
+						src_rec = r;
+						break;
+					}
+				}
+			}
+			if (src_rec)
+			{
+				std::lock_guard<std::mutex> clk(src_rec->copy_mu);
+				if (src_rec->alive && src_rec->dev_base != nullptr)
+				{
+					if (canUseVerifiedP2P(cur_dev, src_rec->src_device))
+					{
+						cudaError_t perr = cudaMemcpyPeerAsync(
+							bc->alloc->getPtr(), cur_dev,
+							src_rec->dev_base, src_rec->src_device,
+							pq_bytes, st);
+						if (perr == cudaSuccess)
+							perr = cudaStreamSynchronize(st);
+						if (perr == cudaSuccess)
+						{
+							filled_from_shared = true;
+							totals().p2p_hits++;
+						}
+						else
+						{
+							cudaGetLastError();
+						}
+					}
+					if (!filled_from_shared && pq_bytes <= (512ULL << 20))
+					{
+						// Clean host-pinned staging fallback (IOMMU/ACS or mixed-arch dual-GPU)
+						if (src_rec->h_pinned_pq == nullptr)
+						{
+							unsigned char *hp = nullptr;
+							if (cudaHostAlloc((void **)&hp, pq_bytes, cudaHostAllocPortable) == cudaSuccess)
+							{
+								bool d2h_ok = false;
+								{
+									ScopedDevNonFatal gs(src_rec->src_device);
+									if (gs.ok &&
+									    cudaMemcpy(hp, src_rec->dev_base, pq_bytes, cudaMemcpyDeviceToHost) == cudaSuccess)
+									{
+										d2h_ok = true;
+									}
+									else
+									{
+										cudaGetLastError();
+									}
+								}
+								if (d2h_ok)
+								{
+									src_rec->h_pinned_pq = hp;
+									src_rec->h_pinned_bytes = pq_bytes;
+								}
+								else
+								{
+									cudaFreeHost(hp);
+								}
+							}
+							else
+							{
+								cudaGetLastError();
+							}
+						}
+						if (src_rec->h_pinned_pq != nullptr && src_rec->h_pinned_bytes == pq_bytes)
+						{
+							cudaError_t herr = cudaMemcpyAsync(
+								bc->alloc->getPtr(), src_rec->h_pinned_pq,
+								pq_bytes, cudaMemcpyHostToDevice, st);
+							if (herr == cudaSuccess)
+								herr = cudaStreamSynchronize(st);
+							if (herr == cudaSuccess)
+							{
+								filled_from_shared = true;
+								totals().pinned_hits++;
+							}
+							else
+							{
+								cudaGetLastError();
+							}
+						}
+					}
+				}
 			}
 		}
-		LAUNCH_HANDLE_ERROR(cudaGetLastError());
-		HANDLE_ERROR(cudaStreamSynchronize(st));
+
+		if (filled_from_shared && p2pChecking())
+		{
+			// RELION_A2_2D_P2P=2: verify shared/P2P [proj | q] matches local per-device computation bit-for-bit (max_abs == 0.0)
+			CudaCustomAllocator::Alloc *ref_alloc = inst->allocator->tryAlloc(pq_bytes, (16ULL << 20));
+			if (ref_alloc == nullptr)
+			{
+				std::fprintf(stderr, "WARNING: RELION_A2_2D_P2P=2 skipped live verification (insufficient VRAM for %zu MiB reference buffer)\n",
+					(size_t)(pq_bytes >> 20));
+			}
+			if (ref_alloc != nullptr)
+			{
+				float2 *d_ref_p = reinterpret_cast<float2 *>(ref_alloc->getPtr());
+				XFLOAT *d_ref_q = reinterpret_cast<XFLOAT *>(ref_alloc->getPtr() + b_proj);
+				buildProj2DLocal(inst, key, d_eulers, bc->idx, d_ref_p, d_ref_q, K, O, Pk, pf, descBatchEnabled(), ptrFactory, st);
+				LAUNCH_HANDLE_ERROR(cudaGetLastError());
+
+				const size_t n_elems = M_tot * (size_t)Pk;
+				std::vector<float2> h_gp(n_elems), h_rp(n_elems);
+				std::vector<XFLOAT> h_gq(n_elems), h_rq(n_elems);
+				HANDLE_ERROR(cudaMemcpyAsync(h_gp.data(), bc->proj, n_elems * sizeof(float2), cudaMemcpyDeviceToHost, st));
+				HANDLE_ERROR(cudaMemcpyAsync(h_rp.data(), d_ref_p,  n_elems * sizeof(float2), cudaMemcpyDeviceToHost, st));
+				HANDLE_ERROR(cudaMemcpyAsync(h_gq.data(), bc->q,    n_elems * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
+				HANDLE_ERROR(cudaMemcpyAsync(h_rq.data(), d_ref_q,  n_elems * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
+				HANDLE_ERROR(cudaStreamSynchronize(st));
+				inst->allocator->free(ref_alloc);
+
+				double max_abs = 0.0;
+				for (size_t i = 0; i < n_elems; i++)
+				{
+					if (!std::isfinite(h_gp[i].x) || !std::isfinite(h_gp[i].y) || !std::isfinite(h_gq[i]) ||
+					    !std::isfinite(h_rp[i].x) || !std::isfinite(h_rp[i].y) || !std::isfinite(h_rq[i]))
+					{
+						totals().p2p_mismatches++;
+						REPORT_ERROR("RELION_A2_2D_P2P=2 non-finite value in shared/P2P buffer");
+					}
+					max_abs = std::max(max_abs, std::fabs((double)h_gp[i].x - (double)h_rp[i].x));
+					max_abs = std::max(max_abs, std::fabs((double)h_gp[i].y - (double)h_rp[i].y));
+					max_abs = std::max(max_abs, std::fabs((double)h_gq[i]   - (double)h_rq[i]));
+				}
+				if (!(max_abs == 0.0))
+				{
+					totals().p2p_mismatches++;
+					std::fprintf(stderr, "A2_2D_P2P=2 mismatch vs local build: max_abs=%.6e\n", max_abs);
+					REPORT_ERROR("RELION_A2_2D_P2P=2 shared/P2P buffer differs from per-device local build");
+				}
+				totals().p2p_checked++;
+			}
+		}
+
+		if (!filled_from_shared)
+		{
+			buildProj2DLocal(inst, key, d_eulers, bc->idx, bc->proj, bc->q, K, O, Pk, pf, descBatchEnabled(), ptrFactory, st);
+			LAUNCH_HANDLE_ERROR(cudaGetLastError());
+			HANDLE_ERROR(cudaStreamSynchronize(st));
+
+			if (p2pEnabled() && cur_dev >= 0)
+			{
+				std::shared_ptr<SharedProjRecord2D> rec(new SharedProjRecord2D());
+				rec->key = skey;
+				rec->src_bundle = inst->bundle;
+				rec->src_device = cur_dev;
+				rec->dev_base = bc->alloc->getPtr();
+				rec->b_proj = b_proj;
+				rec->b_q = b_q;
+				rec->pq_bytes = pq_bytes;
+				rec->Pk = Pk;
+				rec->alive = true;
+				std::lock_guard<std::mutex> rlk(sharedProjMutex());
+				sharedProjRegistry().push_back(std::move(rec));
+			}
+		}
+
+		if (descBatchChecking())
+			verifyScatterProj2DPitched(inst, key, d_eulers, bc->idx, O, Pk, ptrFactory, st);
 	}
 	else
 	{
@@ -755,8 +1866,8 @@ inline CacheEntry2D *ensureCache(
 		bc->q    = nullptr;
 		bc->idx  = reinterpret_cast<int *>(bc->alloc->getPtr());
 		bc->kmap = reinterpret_cast<int *>(bc->alloc->getPtr() + b_idx);
-		HANDLE_ERROR(cudaMemcpyAsync(bc->idx,  h_idx.data(),  (size_t)Pk * sizeof(int), cudaMemcpyHostToDevice, st));
-		HANDLE_ERROR(cudaMemcpyAsync(bc->kmap, h_kmap.data(), (size_t)P * sizeof(int),  cudaMemcpyHostToDevice, st));
+		HANDLE_ERROR(cudaMemcpyAsync(bc->idx,  h_idx_ptr,  (size_t)Pk * sizeof(int), cudaMemcpyHostToDevice, st));
+		HANDLE_ERROR(cudaMemcpyAsync(bc->kmap, h_kmap_ptr, (size_t)P * sizeof(int),  cudaMemcpyHostToDevice, st));
 		HANDLE_ERROR(cudaStreamSynchronize(st));
 	}
 
@@ -986,16 +2097,66 @@ void stageAPrepare2D(MlClass *accMLO, Member2D &m, int thread_id, AccPtrFactory 
 	m.trans_xyz.setSize((size_t)m.translation_num * 3);
 	m.corr_img.setSize((size_t)m.image_size);
 
-	std::vector<XFLOAT> h_trans_xyz((size_t)m.translation_num * 3);
-	std::vector<RFLOAT> txv, tyv, tzv;
-	for (long int it = 0; it < (long int)m.translation_num; it++)
+	if (getVdamPipeOptMode() > 0)
 	{
-		baseMLO->sampling.getTranslationsInPixel(it, 0, my_pixel_size, txv, tyv, tzv, false);
-		h_trans_xyz[it]                         = (XFLOAT)(-2.0 * PI * txv[0] / (double)baseMLO->image_full_size[optics_group]);
-		h_trans_xyz[m.translation_num + it]     = (XFLOAT)(-2.0 * PI * tyv[0] / (double)baseMLO->image_full_size[optics_group]);
-		h_trans_xyz[2 * m.translation_num + it] = (XFLOAT)0.0;
+		struct TransXyzCache
+		{
+			const MlOptimiser *owner = nullptr;
+			int iter = -1;
+			int optics_group = -1;
+			unsigned long translation_num = 0;
+			int full_size = 0;
+			RFLOAT pixel_size = 0.0;
+			RFLOAT offset_range = 0.0;
+			RFLOAT offset_step = 0.0;
+			RFLOAT random_perturbation = 0.0;
+			std::vector<XFLOAT> data;
+		};
+		static thread_local TransXyzCache tcache;
+		const int full_sz = baseMLO->image_full_size[optics_group];
+		const RFLOAT cur_off_range = baseMLO->sampling.offset_range;
+		const RFLOAT cur_off_step  = baseMLO->sampling.offset_step;
+		const RFLOAT cur_pert      = baseMLO->sampling.random_perturbation;
+		if (tcache.owner != baseMLO || tcache.iter != baseMLO->iter ||
+		    tcache.optics_group != optics_group || tcache.translation_num != m.translation_num ||
+		    tcache.full_size != full_sz || tcache.pixel_size != my_pixel_size ||
+		    tcache.offset_range != cur_off_range || tcache.offset_step != cur_off_step ||
+		    tcache.random_perturbation != cur_pert)
+		{
+			tcache.data.resize((size_t)m.translation_num * 3);
+			std::vector<RFLOAT> txv, tyv, tzv;
+			for (long int it = 0; it < (long int)m.translation_num; it++)
+			{
+				baseMLO->sampling.getTranslationsInPixel(it, 0, my_pixel_size, txv, tyv, tzv, false);
+				tcache.data[it]                         = (XFLOAT)(-2.0 * PI * txv[0] / (double)full_sz);
+				tcache.data[m.translation_num + it]     = (XFLOAT)(-2.0 * PI * tyv[0] / (double)full_sz);
+				tcache.data[2 * m.translation_num + it] = (XFLOAT)0.0;
+			}
+			tcache.owner = baseMLO;
+			tcache.iter = baseMLO->iter;
+			tcache.optics_group = optics_group;
+			tcache.translation_num = m.translation_num;
+			tcache.full_size = full_sz;
+			tcache.pixel_size = my_pixel_size;
+			tcache.offset_range = cur_off_range;
+			tcache.offset_step = cur_off_step;
+			tcache.random_perturbation = cur_pert;
+		}
+		fine2d::uploadViaPinnedStage(m.trans_xyz, tcache.data.data(), tcache.data.size(), cudaStreamPerThread);
 	}
-	fine2d::uploadViaPinnedStage(m.trans_xyz, h_trans_xyz.data(), h_trans_xyz.size(), cudaStreamPerThread);
+	else
+	{
+		std::vector<XFLOAT> h_trans_xyz((size_t)m.translation_num * 3);
+		std::vector<RFLOAT> txv, tyv, tzv;
+		for (long int it = 0; it < (long int)m.translation_num; it++)
+		{
+			baseMLO->sampling.getTranslationsInPixel(it, 0, my_pixel_size, txv, tyv, tzv, false);
+			h_trans_xyz[it]                         = (XFLOAT)(-2.0 * PI * txv[0] / (double)baseMLO->image_full_size[optics_group]);
+			h_trans_xyz[m.translation_num + it]     = (XFLOAT)(-2.0 * PI * tyv[0] / (double)baseMLO->image_full_size[optics_group]);
+			h_trans_xyz[2 * m.translation_num + it] = (XFLOAT)0.0;
+		}
+		fine2d::uploadViaPinnedStage(m.trans_xyz, h_trans_xyz.data(), h_trans_xyz.size(), cudaStreamPerThread);
+	}
 
 	const XFLOAT scale_correction = baseMLO->do_scale_correction ? (XFLOAT)baseMLO->mymodel.scale_correction[group_id] : (XFLOAT)1.0;
 	const int exp_current_image_size = (baseMLO->strict_highres_exp > 0. || baseMLO->adaptive_oversampling > 0)
@@ -1402,7 +2563,8 @@ void stageB_2d(MlClass *accMLO, std::vector<std::unique_ptr<Member2D>> &M, AccPt
 			continue;
 		}
 
-		// Allocate single transient Workspace for RHS, W, img_t, fp, I, X, R, rescore, optional tile Proj/Q
+		// Allocate single transient Workspace for RHS, W, img_t, fp, I, X, R, rescore, optional tile Proj/Q, optional StageB2DDesc
+		const bool use_desc_batch = descBatchEnabled();
 		auto al = [](size_t floats) { return ((floats + 63) / 64) * 64; };
 		const size_t f_imgt  = al(2 * (size_t)B * (size_t)P * (size_t)T);
 		const size_t f_fp    = al((size_t)B * (size_t)P);
@@ -1416,7 +2578,8 @@ void stageB_2d(MlClass *accMLO, std::vector<std::unique_ptr<Member2D>> &M, AccPt
 		const size_t f_l     = do_rescore ? al((size_t)B * (size_t)cap) : 0;
 		const size_t f_tproj = bc->tiled ? al(2 * (size_t)M_tile_max * (size_t)Pk) : 0;
 		const size_t f_tq    = bc->tiled ? al((size_t)M_tile_max * (size_t)Pk) : 0;
-		const size_t wsBytes = (f_imgt + f_fp + f_rhs + f_w + f_X + f_R + f_I + f_u + f_c + f_l + f_tproj + f_tq) * sizeof(XFLOAT);
+		const size_t f_desc  = use_desc_batch ? al(((size_t)B * sizeof(StageB2DDesc) + sizeof(XFLOAT) - 1) / sizeof(XFLOAT)) : 0;
+		const size_t wsBytes = (f_imgt + f_fp + f_rhs + f_w + f_X + f_R + f_I + f_u + f_c + f_l + f_tproj + f_tq + f_desc) * sizeof(XFLOAT);
 
 		a2::Workspace ws;
 		if (!ws.get(accMLO->allocator, wsBytes, (64ULL << 20), st))
@@ -1442,37 +2605,144 @@ void stageB_2d(MlClass *accMLO, std::vector<std::unique_ptr<Member2D>> &M, AccPt
 		unsigned int *d_list = do_rescore ? (d_cnt + f_c) : nullptr;
 		float2 *d_tproj    = bc->tiled ? reinterpret_cast<float2 *>(d_R + f_R + f_I + f_u + f_c + f_l) : nullptr;
 		XFLOAT *d_tq       = bc->tiled ? (d_R + f_R + f_I + f_u + f_c + f_l + f_tproj) : nullptr;
+		StageB2DDesc *d_descs = use_desc_batch ? reinterpret_cast<StageB2DDesc *>(d_R + f_R + f_I + f_u + f_c + f_l + f_tproj + f_tq) : nullptr;
 
-		// Upload per-member output pointers & seeds via thread-local pinned stage (0 cudaHostAlloc)
-		std::vector<XFLOAT *> h_out_ptrs((size_t)B);
-		std::vector<XFLOAT>   h_seeds((size_t)B);
-		for (int b = 0; b < B; b++)
-		{
-			h_out_ptrs[b] = ~batch[b]->allWeights;
-			h_seeds[b]    = batch[b]->seed;
-		}
-		AccPtr<XFLOAT *> d_out_ptrs = ptrFactory.make<XFLOAT *>((size_t)B);
-		AccPtr<XFLOAT>   d_seeds    = ptrFactory.make<XFLOAT>((size_t)B);
-		fine2d::uploadViaPinnedStage(d_out_ptrs, h_out_ptrs.data(), (size_t)B, st);
-		fine2d::uploadViaPinnedStage(d_seeds, h_seeds.data(), (size_t)B, st);
-
-		// Prepare shifted images, RHS, W, and FP64 image norm I for all B particles
+		AccPtr<XFLOAT *> d_out_ptrs = ptrFactory.make<XFLOAT *>((size_t)0);
+		AccPtr<XFLOAT>   d_seeds    = ptrFactory.make<XFLOAT>((size_t)0);
 		const unsigned prepGrid = (unsigned)((P + 31) / 32);
 		const unsigned rhsGrid  = (unsigned)((Pk + 127) / 128);
-		for (int b = 0; b < B; b++)
+
+		if (use_desc_batch)
 		{
-			Member2D &m = *batch[b];
-			float2 *img_t = d_imgt_all + (size_t)b * (size_t)P * (size_t)T;
-			XFLOAT *fp    = d_fp_all   + (size_t)b * (size_t)P;
-			prep_2d_kernel<<<prepGrid, 128, 0, st>>>(
-				&(~m.trans_xyz)[0], &(~m.trans_xyz)[T],
-				&(~m.Fimg_)[0], &(~m.Fimg_)[P], ~m.corr_img,
-				img_t, fp, T, P, (int)key.imgX, (int)key.imgY, (int)key.maxR);
-			a2::build_rhs_kernel<<<rhsGrid, 128, 0, st>>>(img_t, fp, bc->idx, d_rhs, d_w, T, (int)Pk, b);
+			// Single coalesced H2D upload of compact per-particle descriptors -> 3 batched kernel launches (~48 -> 3)
+			std::vector<StageB2DDesc> h_descs((size_t)B);
+			for (int b = 0; b < B; b++)
+			{
+				Member2D &m = *batch[b];
+				h_descs[(size_t)b].trans_x = &(~m.trans_xyz)[0];
+				h_descs[(size_t)b].trans_y = &(~m.trans_xyz)[T];
+				h_descs[(size_t)b].g_real  = &(~m.Fimg_)[0];
+				h_descs[(size_t)b].g_imag  = &(~m.Fimg_)[P];
+				h_descs[(size_t)b].g_corr  = ~m.corr_img;
+				h_descs[(size_t)b].out_ptr = ~m.allWeights;
+				h_descs[(size_t)b].seed    = m.seed;
+				h_descs[(size_t)b]._pad    = 0;
+			}
+			const size_t desc_bytes = (size_t)B * sizeof(StageB2DDesc);
+			if (!fine2d::tlsPinnedStage().upload(d_descs, h_descs.data(), desc_bytes, st))
+				HANDLE_ERROR(cudaMemcpyAsync(d_descs, h_descs.data(), desc_bytes, cudaMemcpyHostToDevice, st));
+
+			prep_2d_batched_kernel<<<dim3(prepGrid, (unsigned)B), 128, 0, st>>>(
+				d_descs, d_imgt_all, d_fp_all, T, P, (int)key.imgX, (int)key.imgY, (int)key.maxR);
+			build_rhs_2d_batched_kernel<<<dim3(rhsGrid, (unsigned)B), 128, 0, st>>>(
+				d_imgt_all, d_fp_all, bc->idx, d_rhs, d_w, T, P, (int)Pk);
 			if (!cc)
-				a2::image_norm_kernel<<<(unsigned)T, 256, 0, st>>>(img_t, d_I, T, P, b);
+				image_norm_2d_batched_kernel<<<dim3((unsigned)T, (unsigned)B), 256, 0, st>>>(
+					d_imgt_all, d_I, T, P);
+			LAUNCH_HANDLE_ERROR(cudaGetLastError());
+
+			// RELION_A2_2D_DESC_BATCH=2: verify batched 3-kernel prep/rhs/inorm outputs vs legacy per-member launches
+			if (descBatchChecking())
+			{
+				static std::atomic<int> stageb_chk_cnt{0};
+				if (stageb_chk_cnt.fetch_add(1) < 16)
+				{
+					const size_t n_rhs_f = 2 * (size_t)Pk * N;
+					const size_t n_w_f   = (size_t)Pk * (size_t)B;
+					std::vector<float> h_rhs_got(n_rhs_f), h_rhs_ref(n_rhs_f);
+					std::vector<float> h_w_got(n_w_f), h_w_ref(n_w_f);
+					std::vector<double> h_I_got(cc ? 0 : N), h_I_ref(cc ? 0 : N);
+					HANDLE_ERROR(cudaMemcpyAsync(h_rhs_got.data(), d_rhs, n_rhs_f * sizeof(float), cudaMemcpyDeviceToHost, st));
+					HANDLE_ERROR(cudaMemcpyAsync(h_w_got.data(),   d_w,   n_w_f * sizeof(float),   cudaMemcpyDeviceToHost, st));
+					if (!cc)
+						HANDLE_ERROR(cudaMemcpyAsync(h_I_got.data(), d_I, N * sizeof(double), cudaMemcpyDeviceToHost, st));
+					HANDLE_ERROR(cudaStreamSynchronize(st));
+
+					// Re-run legacy per-member launches into same buffers and verify bit/1e-6 parity
+					for (int b = 0; b < B; b++)
+					{
+						Member2D &m = *batch[b];
+						float2 *img_t = d_imgt_all + (size_t)b * (size_t)P * (size_t)T;
+						XFLOAT *fp    = d_fp_all   + (size_t)b * (size_t)P;
+						prep_2d_kernel<<<prepGrid, 128, 0, st>>>(
+							&(~m.trans_xyz)[0], &(~m.trans_xyz)[T],
+							&(~m.Fimg_)[0], &(~m.Fimg_)[P], ~m.corr_img,
+							img_t, fp, T, P, (int)key.imgX, (int)key.imgY, (int)key.maxR);
+						a2::build_rhs_kernel<<<rhsGrid, 128, 0, st>>>(img_t, fp, bc->idx, d_rhs, d_w, T, (int)Pk, b);
+						if (!cc)
+							a2::image_norm_kernel<<<(unsigned)T, 256, 0, st>>>(img_t, d_I, T, P, b);
+					}
+					LAUNCH_HANDLE_ERROR(cudaGetLastError());
+					HANDLE_ERROR(cudaMemcpyAsync(h_rhs_ref.data(), d_rhs, n_rhs_f * sizeof(float), cudaMemcpyDeviceToHost, st));
+					HANDLE_ERROR(cudaMemcpyAsync(h_w_ref.data(),   d_w,   n_w_f * sizeof(float),   cudaMemcpyDeviceToHost, st));
+					if (!cc)
+						HANDLE_ERROR(cudaMemcpyAsync(h_I_ref.data(), d_I, N * sizeof(double), cudaMemcpyDeviceToHost, st));
+					HANDLE_ERROR(cudaStreamSynchronize(st));
+
+					for (size_t i = 0; i < n_rhs_f; i++)
+					{
+						const double g = (double)h_rhs_got[i], r = (double)h_rhs_ref[i];
+						if (!std::isfinite(g) || !std::isfinite(r) ||
+						    std::fabs(g - r) / std::max(1.0, std::fabs(r)) > 1e-6)
+						{
+							totals().desc_mismatches++;
+							REPORT_ERROR("RELION_A2_2D_DESC_BATCH=2 stageB_2d RHS mismatch vs legacy per-member launches");
+						}
+					}
+					for (size_t i = 0; i < n_w_f; i++)
+					{
+						const double g = (double)h_w_got[i], r = (double)h_w_ref[i];
+						if (!std::isfinite(g) || !std::isfinite(r) ||
+						    std::fabs(g - r) / std::max(1.0, std::fabs(r)) > 1e-6)
+						{
+							totals().desc_mismatches++;
+							REPORT_ERROR("RELION_A2_2D_DESC_BATCH=2 stageB_2d W mismatch vs legacy per-member launches");
+						}
+					}
+					for (size_t i = 0; i < h_I_got.size(); i++)
+					{
+						const double g = h_I_got[i], r = h_I_ref[i];
+						if (!std::isfinite(g) || !std::isfinite(r) ||
+						    std::fabs(g - r) / std::max(1.0, std::fabs(r)) > 1e-6)
+						{
+							totals().desc_mismatches++;
+							REPORT_ERROR("RELION_A2_2D_DESC_BATCH=2 stageB_2d image_norm mismatch vs legacy per-member launches");
+						}
+					}
+					totals().desc_checked++;
+				}
+			}
 		}
-		LAUNCH_HANDLE_ERROR(cudaGetLastError());
+		else
+		{
+			// Legacy per-member path (RELION_A2_2D_DESC_BATCH=0 or RELION_STOCK_PARITY=1)
+			std::vector<XFLOAT *> h_out_ptrs((size_t)B);
+			std::vector<XFLOAT>   h_seeds((size_t)B);
+			for (int b = 0; b < B; b++)
+			{
+				h_out_ptrs[b] = ~batch[b]->allWeights;
+				h_seeds[b]    = batch[b]->seed;
+			}
+			d_out_ptrs = ptrFactory.make<XFLOAT *>((size_t)B);
+			d_seeds    = ptrFactory.make<XFLOAT>((size_t)B);
+			fine2d::uploadViaPinnedStage(d_out_ptrs, h_out_ptrs.data(), (size_t)B, st);
+			fine2d::uploadViaPinnedStage(d_seeds, h_seeds.data(), (size_t)B, st);
+
+			for (int b = 0; b < B; b++)
+			{
+				Member2D &m = *batch[b];
+				float2 *img_t = d_imgt_all + (size_t)b * (size_t)P * (size_t)T;
+				XFLOAT *fp    = d_fp_all   + (size_t)b * (size_t)P;
+				prep_2d_kernel<<<prepGrid, 128, 0, st>>>(
+					&(~m.trans_xyz)[0], &(~m.trans_xyz)[T],
+					&(~m.Fimg_)[0], &(~m.Fimg_)[P], ~m.corr_img,
+					img_t, fp, T, P, (int)key.imgX, (int)key.imgY, (int)key.maxR);
+				a2::build_rhs_kernel<<<rhsGrid, 128, 0, st>>>(img_t, fp, bc->idx, d_rhs, d_w, T, (int)Pk, b);
+				if (!cc)
+					a2::image_norm_kernel<<<(unsigned)T, 256, 0, st>>>(img_t, d_I, T, P, b);
+			}
+			LAUNCH_HANDLE_ERROR(cudaGetLastError());
+		}
 
 		if (do_rescore)
 			HANDLE_ERROR(cudaMemsetAsync(d_u, 0xff, sizeof(unsigned int) * (size_t)B, st));
@@ -1507,6 +2777,23 @@ void stageB_2d(MlClass *accMLO, std::vector<std::unique_ptr<Member2D>> &M, AccPt
 				}
 				else
 #endif
+				if (use_desc_batch && kc > 1)
+				{
+					std::vector<Proj2DPitchedDesc> h_pdescs((size_t)kc);
+					for (int ci = 0; ci < kc; ci++)
+					{
+						const int ic = key.activeClasses[(size_t)(c0 + ci)];
+						h_pdescs[(size_t)ci].pk = AccProjectorKernel::makeKernel(
+							accMLO->bundle->projectors[ic],
+							(int)key.imgX, (int)key.imgY, 1, (int)key.imgX - 1);
+					}
+					AccPtr<Proj2DPitchedDesc> d_pdescs = ptrFactory.make<Proj2DPitchedDesc>((size_t)kc);
+					fine2d::uploadViaPinnedStage(d_pdescs, h_pdescs.data(), (size_t)kc, st);
+					const unsigned nblocks = (unsigned)((size_t)M_tile * (size_t)pBlocks);
+					k_scatterProj2DPitched<<<nblocks, 128, 0, st>>>(
+						~d_pdescs, batch[0]->sharedEulers, bc->idx, d_tproj, d_tq, kc, O, (int)Pk, pBlocks);
+				}
+				else
 				{
 					for (int ci = 0; ci < kc; ci++)
 					{
@@ -1552,23 +2839,44 @@ void stageB_2d(MlClass *accMLO, std::vector<std::unique_ptr<Member2D>> &M, AccPt
 			const dim3 combGrid((unsigned)((MT + 255u) / 256u), (unsigned)B);
 			if (cc)
 			{
-				combine_cc_2d_batched_kernel<<<combGrid, 256, 0, st>>>(
-					d_X, d_R, ~d_out_ptrs, c0 * O, M_tile, T, B);
+				if (use_desc_batch)
+					combine_cc_2d_desc_kernel<<<combGrid, 256, 0, st>>>(
+						d_X, d_R, d_descs, c0 * O, M_tile, T, B);
+				else
+					combine_cc_2d_batched_kernel<<<combGrid, 256, 0, st>>>(
+						d_X, d_R, ~d_out_ptrs, c0 * O, M_tile, T, B);
 			}
 			else
 			{
-				combine_2d_batched_kernel<<<combGrid, 256, 0, st>>>(
-					d_X, d_R, d_I, ~d_out_ptrs, ~d_seeds, c0 * O, M_tile, T, B, (int)Pk, d_u, tf);
+				if (use_desc_batch)
+					combine_2d_desc_kernel<<<combGrid, 256, 0, st>>>(
+						d_X, d_R, d_I, d_descs, c0 * O, M_tile, T, B, (int)Pk, d_u, tf);
+				else
+					combine_2d_batched_kernel<<<combGrid, 256, 0, st>>>(
+						d_X, d_R, d_I, ~d_out_ptrs, ~d_seeds, c0 * O, M_tile, T, B, (int)Pk, d_u, tf);
 				if (do_rescore)
 				{
 					HANDLE_ERROR(cudaMemsetAsync(d_cnt, 0, sizeof(unsigned int) * (size_t)B, st));
-					rescore_select_2d_batched_kernel<<<combGrid, 256, 0, st>>>(
-						d_R, d_I, ~d_out_ptrs, ~d_seeds, c0 * O, M_tile, T, B, (int)Pk,
-						tf ? window() : 0.0f, d_u, d_cnt, d_list, cap, tf);
-					dim3 rGrid(64u, (unsigned)B);
-					rescore_2d_batched_kernel<<<rGrid, 256, 0, st>>>(
-						projPtr, bc->kmap, (int)Pk, d_imgt_all, d_fp_all,
-						~d_out_ptrs, ~d_seeds, c0 * O, M_tile, T, P, d_cnt, d_list, cap);
+					if (use_desc_batch)
+					{
+						rescore_select_2d_desc_kernel<<<combGrid, 256, 0, st>>>(
+							d_R, d_I, d_descs, c0 * O, M_tile, T, B, (int)Pk,
+							tf ? window() : 0.0f, d_u, d_cnt, d_list, cap, tf);
+						dim3 rGrid(64u, (unsigned)B);
+						rescore_2d_desc_kernel<<<rGrid, 256, 0, st>>>(
+							projPtr, bc->kmap, (int)Pk, d_imgt_all, d_fp_all,
+							d_descs, c0 * O, M_tile, T, P, d_cnt, d_list, cap);
+					}
+					else
+					{
+						rescore_select_2d_batched_kernel<<<combGrid, 256, 0, st>>>(
+							d_R, d_I, ~d_out_ptrs, ~d_seeds, c0 * O, M_tile, T, B, (int)Pk,
+							tf ? window() : 0.0f, d_u, d_cnt, d_list, cap, tf);
+						dim3 rGrid(64u, (unsigned)B);
+						rescore_2d_batched_kernel<<<rGrid, 256, 0, st>>>(
+							projPtr, bc->kmap, (int)Pk, d_imgt_all, d_fp_all,
+							~d_out_ptrs, ~d_seeds, c0 * O, M_tile, T, P, d_cnt, d_list, cap);
+					}
 					// One-shot adaptive TF32 overflow probe per iteration: if flat early/high-res
 					// posteriors trigger heavy rescore (>cap or >15% of M*T), switch iteration to FP32.
 					if (tf != 0 && tfMode == 1 && c0 == 0 && !bc->tf32_probed.exchange(true, std::memory_order_relaxed))
@@ -1762,6 +3070,72 @@ void stageCSingle2D(MlClass *accMLO, Member2D &m, int thread_id, AccPtrFactory &
 	m.FinePassWeights.dual_free_all();
 }
 
+// Thread-local pinned host staging buffer for coalesced D10/D8 metadata H2D/D2H batch transfers.
+struct PinnedBatchMeta2D
+{
+	int dev = -1;
+	uint8_t *h_in = nullptr;
+	uint8_t *h_out = nullptr;
+	size_t cap_in = 0;
+	size_t cap_out = 0;
+
+	bool ensure(int cur_dev, size_t req_in, size_t req_out)
+	{
+		if (dev != cur_dev)
+		{
+			release();
+			dev = cur_dev;
+		}
+		if (req_in > cap_in)
+		{
+			if (h_in) { cudaFreeHost(h_in); h_in = nullptr; cap_in = 0; }
+			const size_t target = std::max<size_t>(req_in, 65536u);
+			if (cudaHostAlloc((void **)&h_in, target, cudaHostAllocDefault) != cudaSuccess)
+			{
+				cudaGetLastError();
+				return false;
+			}
+			cap_in = target;
+		}
+		if (req_out > cap_out)
+		{
+			if (h_out) { cudaFreeHost(h_out); h_out = nullptr; cap_out = 0; }
+			const size_t target = std::max<size_t>(req_out, 65536u);
+			if (cudaHostAlloc((void **)&h_out, target, cudaHostAllocDefault) != cudaSuccess)
+			{
+				cudaGetLastError();
+				return false;
+			}
+			cap_out = target;
+		}
+		return (h_in != nullptr && h_out != nullptr);
+	}
+
+	void release()
+	{
+		int tmp = -1;
+		cudaError_t err = cudaGetDevice(&tmp);
+		if (err == cudaErrorCudartUnloading)
+		{
+			h_in = nullptr; h_out = nullptr; cap_in = cap_out = 0; dev = -1;
+			return;
+		}
+		if (err != cudaSuccess) { cudaGetLastError(); tmp = -1; }
+		if (h_in)  { cudaFreeHost(h_in);  h_in = nullptr; }
+		if (h_out) { cudaFreeHost(h_out); h_out = nullptr; }
+		cap_in = cap_out = 0;
+		dev = -1;
+	}
+
+	~PinnedBatchMeta2D() { release(); }
+};
+
+inline PinnedBatchMeta2D &tlsBatchMeta()
+{
+	static thread_local PinnedBatchMeta2D s;
+	return s;
+}
+
 // 2D-aware Batched Coarse D10+D8 driver: reuses e1:: kernels with dynamic full-cap sizing
 // so flat early Class2D iterations (e.g. K=100, O=60, T=81 -> 486k entries) NEVER overflow
 // the 65536 cap and NEVER fall back to dense Mweight / allweights_to_mweights!
@@ -1925,12 +3299,33 @@ inline void runBatchedCoarseD10D8_2D(
 	d10cand::CandPair *d_cands  = reinterpret_cast<d10cand::CandPair *>(cand_a.ptr());
 	float             *d_cand_w = reinterpret_cast<float *>(cand_a.ptr() + off_cand_w);
 
+	const bool coalesce_xfer = descBatchEnabled();
+	const size_t h2d_meta_bytes     = off_min;
+	const size_t d2h_pass1_bytes    = off_sub_tasks - off_min;
+	const size_t d2h_sigmeta_bytes  = meta_bytes - off_sig_cnt;
+	PinnedBatchMeta2D &pmeta = tlsBatchMeta();
+	const bool have_pmeta = coalesce_xfer &&
+		pmeta.ensure(cur_dev, h2d_meta_bytes, std::max(d2h_pass1_bytes, d2h_sigmeta_bytes));
+
 	cudaError_t ce = cudaSuccess;
-	if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_slices,     h_slices_ptr,     sizeof(d10cand::ClassSlice) * total_slices, cudaMemcpyHostToDevice, stream);
-	if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_slice_offs, h_slice_offs_ptr, sizeof(size_t) * total_slices,              cudaMemcpyHostToDevice, stream);
-	if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_descs,      sc.h_d10_descs,   sizeof(e1::BatchedD10Desc) * (size_t)B,     cudaMemcpyHostToDevice, stream);
-	if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_cand_offs,  sc.h_cand_offs,   sizeof(size_t) * (size_t)B,                 cudaMemcpyHostToDevice, stream);
-	if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_cand_caps,  sc.h_cand_caps,   sizeof(uint32_t) * (size_t)B,               cudaMemcpyHostToDevice, stream);
+	if (have_pmeta)
+	{
+		// Coalesce 5 metadata H2D transfers into 1 pinned batch H2D transfer
+		std::memcpy(pmeta.h_in + off_slices,     h_slices_ptr,     sizeof(d10cand::ClassSlice) * total_slices);
+		std::memcpy(pmeta.h_in + off_slice_offs, h_slice_offs_ptr, sizeof(size_t) * total_slices);
+		std::memcpy(pmeta.h_in + off_descs,      sc.h_d10_descs,   sizeof(e1::BatchedD10Desc) * (size_t)B);
+		std::memcpy(pmeta.h_in + off_cand_offs,  sc.h_cand_offs,   sizeof(size_t) * (size_t)B);
+		std::memcpy(pmeta.h_in + off_cand_caps,  sc.h_cand_caps,   sizeof(uint32_t) * (size_t)B);
+		ce = cudaMemcpyAsync(mb + off_slices, pmeta.h_in, h2d_meta_bytes, cudaMemcpyHostToDevice, stream);
+	}
+	else
+	{
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_slices,     h_slices_ptr,     sizeof(d10cand::ClassSlice) * total_slices, cudaMemcpyHostToDevice, stream);
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_slice_offs, h_slice_offs_ptr, sizeof(size_t) * total_slices,              cudaMemcpyHostToDevice, stream);
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_descs,      sc.h_d10_descs,   sizeof(e1::BatchedD10Desc) * (size_t)B,     cudaMemcpyHostToDevice, stream);
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_cand_offs,  sc.h_cand_offs,   sizeof(size_t) * (size_t)B,                 cudaMemcpyHostToDevice, stream);
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(d_cand_caps,  sc.h_cand_caps,   sizeof(uint32_t) * (size_t)B,               cudaMemcpyHostToDevice, stream);
+	}
 	if (ce != cudaSuccess) { cudaStreamSynchronize(stream); cudaGetLastError(); return; }
 
 	const float win_W = d10cand::window();
@@ -1946,11 +3341,24 @@ inline void runBatchedCoarseD10D8_2D(
 		nullptr, d_cand_w, d_cand_offs, d_cand_cnt, d_cand_caps, nullptr, d_p1);
 
 	ce = cudaGetLastError();
-	if (ce == cudaSuccess) ce = cudaMemcpyAsync(sc.h_min,      d_min,      sizeof(d10cand::D10MinState) * (size_t)B,  cudaMemcpyDeviceToHost, stream);
-	if (ce == cudaSuccess) ce = cudaMemcpyAsync(sc.h_cand_cnt, d_cand_cnt, sizeof(uint32_t) * (size_t)B,              cudaMemcpyDeviceToHost, stream);
-	if (ce == cudaSuccess) ce = cudaMemcpyAsync(sc.h_p1,       d_p1,       sizeof(d8hist::D8Pass1Global) * (size_t)B, cudaMemcpyDeviceToHost, stream);
-	if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
-	if (ce != cudaSuccess) { cudaStreamSynchronize(stream); cudaGetLastError(); return; }
+	if (have_pmeta)
+	{
+		// Coalesce 3 Pass-1 metadata D2H transfers into 1 pinned batch D2H transfer
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(pmeta.h_out, mb + off_min, d2h_pass1_bytes, cudaMemcpyDeviceToHost, stream);
+		if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+		if (ce != cudaSuccess) { cudaStreamSynchronize(stream); cudaGetLastError(); return; }
+		std::memcpy(sc.h_min,      pmeta.h_out + (off_min - off_min),      sizeof(d10cand::D10MinState) * (size_t)B);
+		std::memcpy(sc.h_cand_cnt, pmeta.h_out + (off_cand_cnt - off_min), sizeof(uint32_t) * (size_t)B);
+		std::memcpy(sc.h_p1,       pmeta.h_out + (off_p1 - off_min),       sizeof(d8hist::D8Pass1Global) * (size_t)B);
+	}
+	else
+	{
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(sc.h_min,      d_min,      sizeof(d10cand::D10MinState) * (size_t)B,  cudaMemcpyDeviceToHost, stream);
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(sc.h_cand_cnt, d_cand_cnt, sizeof(uint32_t) * (size_t)B,              cudaMemcpyDeviceToHost, stream);
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(sc.h_p1,       d_p1,       sizeof(d8hist::D8Pass1Global) * (size_t)B, cudaMemcpyDeviceToHost, stream);
+		if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+		if (ce != cudaSuccess) { cudaStreamSynchronize(stream); cudaGetLastError(); return; }
+	}
 
 	std::vector<d8hist::D8Result> d8_res((size_t)B);
 	std::vector<e1::detail::D8MemberState> d8_st((size_t)B);
@@ -2043,11 +3451,24 @@ inline void runBatchedCoarseD10D8_2D(
 		d_cands, d_cand_w, d_compact_descs, d_sig_cnt, d_sig_out, d_best_pair);
 
 	ce = cudaGetLastError();
-	if (ce == cudaSuccess) ce = cudaMemcpyAsync(sc.h_sig_cnt,   d_sig_cnt,   sizeof(uint32_t) * (size_t)B,              cudaMemcpyDeviceToHost, stream);
-	if (ce == cudaSuccess) ce = cudaMemcpyAsync(sc.h_best_pair, d_best_pair, sizeof(d10cand::CandPair) * (size_t)B,     cudaMemcpyDeviceToHost, stream);
-	if (ce == cudaSuccess) ce = cudaMemcpyAsync(h_sig_dst,      d_sig_out,   sizeof(d10cand::CandPair) * total_sig_cap, cudaMemcpyDeviceToHost, stream);
-	if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
-	if (ce != cudaSuccess) { cudaStreamSynchronize(stream); cudaGetLastError(); return; }
+	if (have_pmeta)
+	{
+		// Coalesce sig_cnt + best_pair D2H transfers into 1 pinned batch D2H transfer
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(pmeta.h_out, mb + off_sig_cnt, d2h_sigmeta_bytes, cudaMemcpyDeviceToHost, stream);
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(h_sig_dst,   d_sig_out,        sizeof(d10cand::CandPair) * total_sig_cap, cudaMemcpyDeviceToHost, stream);
+		if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+		if (ce != cudaSuccess) { cudaStreamSynchronize(stream); cudaGetLastError(); return; }
+		std::memcpy(sc.h_sig_cnt,   pmeta.h_out,                                sizeof(uint32_t) * (size_t)B);
+		std::memcpy(sc.h_best_pair, pmeta.h_out + (off_best_pair - off_sig_cnt), sizeof(d10cand::CandPair) * (size_t)B);
+	}
+	else
+	{
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(sc.h_sig_cnt,   d_sig_cnt,   sizeof(uint32_t) * (size_t)B,              cudaMemcpyDeviceToHost, stream);
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(sc.h_best_pair, d_best_pair, sizeof(d10cand::CandPair) * (size_t)B,     cudaMemcpyDeviceToHost, stream);
+		if (ce == cudaSuccess) ce = cudaMemcpyAsync(h_sig_dst,      d_sig_out,   sizeof(d10cand::CandPair) * total_sig_cap, cudaMemcpyDeviceToHost, stream);
+		if (ce == cudaSuccess) ce = cudaStreamSynchronize(stream);
+		if (ce != cudaSuccess) { cudaStreamSynchronize(stream); cudaGetLastError(); return; }
+	}
 
 	for (int b = 0; b < B; b++)
 	{
@@ -2098,34 +3519,393 @@ void stageCBatchedE1_2D(MlClass *accMLO, std::vector<std::unique_ptr<Member2D>> 
 	std::vector<std::unique_ptr<CoarsePriorHold>> prior_holds;
 	prior_holds.reserve((size_t)B);
 	std::vector<e1::BatchedCoarseInput> c_in((size_t)B);
+	std::vector<size_t> n_ori_per_b((size_t)B, 0);
+	std::vector<size_t> n_off_per_b((size_t)B, 0);
 
-	for (int b = 0; b < B; b++)
+	// SPA-3: Share NOPRIOR orientation prior directly across all matching particles in the batch
+	// (0 per-particle allocs / D2D copies) and coalesce all unique 2D offset priors into 1 H2D copy.
+	const bool use_shared_priors = descBatchEnabled() && !e1Checking() && A2PriorCache::enabled() &&
+	                               !(baseMLO->do_skip_align || baseMLO->do_skip_rotate) &&
+	                               baseMLO->mymodel.orientational_prior_mode == NOPRIOR &&
+	                               baseMLO->mymodel.nr_bodies == 1 && baseMLO->mymodel.ref_dim == 2 &&
+	                               !baseMLO->do_helical_refine && !accMLO->shiftsIs3D;
+
+	std::unique_ptr<e1::ScopedAlloc> d_off_blob;
+	std::vector<std::unique_ptr<CoarsePriorHold>> shared_ori_holds;
+
+	if (use_shared_priors)
 	{
-		Member2D &m = *M[(size_t)b];
-		prior_holds.emplace_back(new CoarsePriorHold(ptrFactory));
-		if (!d10Eligible(baseMLO, accMLO, m.op, m.sp, ibody))
-			continue;
-		e1::BatchedCoarseInput &in = c_in[(size_t)b];
-		for (int ic : m.activeClasses)
+		cudaStream_t st = cudaStreamPerThread;
+		struct OriKey2D
 		{
-			in.slices.push_back({
-				~m.projectorPlans[ic].iorientclasses,
-				&(~m.allWeights)[m.classPos[ic]],
-				(size_t)m.projectorPlans[ic].orientation_num,
-				(uint32_t)ic
-			});
+			unsigned long k[6];
+			bool operator==(const OriKey2D &o) const { return std::memcmp(k, o.k, sizeof(k)) == 0; }
+		};
+		struct OffKey2D
+		{
+			unsigned long icmin, icmax, itmin, itmax, ntr;
+			double pix, ox, oy;
+			bool operator==(const OffKey2D &o) const
+			{
+				return icmin == o.icmin && icmax == o.icmax && itmin == o.itmin && itmax == o.itmax &&
+				       ntr == o.ntr && pix == o.pix && ox == o.ox && oy == o.oy;
+			}
+		};
+
+		std::vector<int> elig_b;
+		std::vector<OriKey2D> uniq_ori;
+		std::vector<int> b_to_ori((size_t)B, -1);
+		std::vector<OffKey2D> uniq_off;
+		std::vector<int> b_to_off((size_t)B, -1);
+
+		for (int b = 0; b < B; b++)
+		{
+			Member2D &m = *M[(size_t)b];
+			if (!d10Eligible(baseMLO, accMLO, m.op, m.sp, ibody))
+				continue;
+			e1::BatchedCoarseInput &in = c_in[(size_t)b];
+			for (int ic : m.activeClasses)
+			{
+				in.slices.push_back({
+					~m.projectorPlans[ic].iorientclasses,
+					&(~m.allWeights)[m.classPos[ic]],
+					(size_t)m.projectorPlans[ic].orientation_num,
+					(uint32_t)ic
+				});
+			}
+			if (in.slices.empty()) continue;
+			elig_b.push_back(b);
+
+			OriKey2D ok{{m.sp.iclass_min, m.sp.iclass_max, m.sp.idir_min, m.sp.idir_max, m.sp.ipsi_min, m.sp.ipsi_max}};
+			int os = -1;
+			for (size_t u = 0; u < uniq_ori.size(); u++)
+				if (uniq_ori[u] == ok) { os = (int)u; break; }
+			if (os < 0) { os = (int)uniq_ori.size(); uniq_ori.push_back(ok); }
+			b_to_ori[(size_t)b] = os;
+
+			const RFLOAT my_pix = baseMLO->mydata.getImagePixelSize(m.op.part_id);
+			OffKey2D fk{m.sp.iclass_min, m.sp.iclass_max, m.sp.itrans_min, m.sp.itrans_max, m.sp.nr_trans,
+			            (double)my_pix, (double)XX(m.op.old_offset), (double)YY(m.op.old_offset)};
+			int fs = -1;
+			for (size_t u = 0; u < uniq_off.size(); u++)
+				if (uniq_off[u] == fk) { fs = (int)u; break; }
+			if (fs < 0) { fs = (int)uniq_off.size(); uniq_off.push_back(fk); }
+			b_to_off[(size_t)b] = fs;
 		}
-		if (in.slices.empty()) continue;
-		CoarsePriorHold &ph = *prior_holds[(size_t)b];
-		d10BuildCoarsePriors(m.op, m.sp, baseMLO, accMLO, ptrFactory, ph.pdf_ori, ph.pdf_ori_z, ph.pdf_off, ph.pdf_off_z);
-		in.nr_dir         = (size_t)m.sp.nr_dir;
-		in.nr_psi         = (size_t)m.sp.nr_psi;
-		in.nr_trans       = (size_t)m.sp.nr_trans;
-		in.iclass_min     = (uint32_t)m.sp.iclass_min;
-		in.d_pdf_ori      = ~ph.pdf_ori;
-		in.d_pdf_ori_zero = ~ph.pdf_ori_z;
-		in.d_pdf_off      = ~ph.pdf_off;
-		in.d_pdf_off_zero = ~ph.pdf_off_z;
+
+		// 1. Build/reuse shared NOPRIOR orientation priors (1 per unique key; 0 allocs/D2D when single key hits priorCache)
+		std::vector<const XFLOAT *> ori_ptrs(uniq_ori.size(), nullptr);
+		std::vector<const bool *>   ori_zptrs(uniq_ori.size(), nullptr);
+		std::vector<size_t>         ori_sizes(uniq_ori.size(), 0);
+
+		if (uniq_ori.size() == 1u && !elig_b.empty())
+		{
+			Member2D &m0 = *M[(size_t)elig_b[0]];
+			const SamplingParameters &sp = m0.sp;
+			const size_t n_ori = (size_t)(sp.iclass_max - sp.iclass_min + 1) * (size_t)sp.nr_dir * (size_t)sp.nr_psi;
+			A2PriorCache &pc = accMLO->priorCache;
+			const size_t ndir = sp.idir_max - sp.idir_min + 1;
+			bool same = pc.valid && pc.device == accMLO->device_id &&
+			            std::memcmp(uniq_ori[0].k, pc.key, sizeof(uniq_ori[0].k)) == 0 && pc.n == n_ori &&
+			            pc.pdfdir.size() == (sp.iclass_max - sp.iclass_min + 1) * ndir;
+			for (unsigned long c = sp.iclass_min; same && c <= sp.iclass_max; c++)
+			{
+				const size_t base_d = (c - sp.iclass_min) * ndir;
+				for (size_t d = 0; d < ndir; d++)
+				{
+					if (pc.pdfdir[base_d + d] != (double)DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[c], sp.idir_min + d))
+					{
+						same = false;
+						break;
+					}
+				}
+			}
+			if (!same)
+			{
+				AccPtr<RFLOAT> pdfs = ptrFactory.make<RFLOAT>(n_ori);
+				AccPtr<XFLOAT> tmp_o = ptrFactory.make<XFLOAT>(n_ori);
+				AccPtr<bool>   tmp_z = ptrFactory.make<bool>(n_ori);
+				pdfs.allAlloc(); tmp_o.accAlloc(); tmp_z.accAlloc();
+				for (unsigned long ic = sp.iclass_min; ic <= sp.iclass_max; ic++)
+					for (unsigned long id = sp.idir_min, ioc = (ic - sp.iclass_min) * sp.nr_dir * sp.nr_psi; id <= sp.idir_max; id++)
+						for (unsigned long ip = sp.ipsi_min; ip <= sp.ipsi_max; ip++, ioc++)
+							pdfs[ioc] = DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[ic], id);
+				pdfs.cpToDevice();
+				AccUtilities::initOrientations(pdfs, tmp_o, tmp_z);
+				if (n_ori > pc.cap || pc.device != accMLO->device_id)
+				{
+					pc.release();
+					HANDLE_ERROR(cudaMalloc((void **)&pc.d_orient, n_ori * sizeof(float)));
+					HANDLE_ERROR(cudaMalloc((void **)&pc.d_zeros,  n_ori * sizeof(bool)));
+					pc.cap = n_ori;
+					pc.device = accMLO->device_id;
+				}
+				HANDLE_ERROR(cudaMemcpyAsync(pc.d_orient, ~tmp_o, n_ori * sizeof(float), cudaMemcpyDeviceToDevice, st));
+				HANDLE_ERROR(cudaMemcpyAsync(pc.d_zeros,  ~tmp_z, n_ori * sizeof(bool),  cudaMemcpyDeviceToDevice, st));
+				std::memcpy(pc.key, uniq_ori[0].k, sizeof(pc.key));
+				pc.n = n_ori;
+				pc.pdfdir.resize((sp.iclass_max - sp.iclass_min + 1) * ndir);
+				for (unsigned long c = sp.iclass_min; c <= sp.iclass_max; c++)
+				{
+					const size_t base_d = (c - sp.iclass_min) * ndir;
+					for (size_t d = 0; d < ndir; d++)
+						pc.pdfdir[base_d + d] = (double)DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[c], sp.idir_min + d);
+				}
+				pc.valid = true;
+				pc.builds++;
+			}
+			else
+			{
+				pc.hits += (unsigned long long)elig_b.size();
+				totals().prior_hits += (unsigned long long)elig_b.size();
+			}
+			ori_ptrs[0]  = pc.d_orient;
+			ori_zptrs[0] = pc.d_zeros;
+			ori_sizes[0] = n_ori;
+		}
+		else
+		{
+			shared_ori_holds.reserve(uniq_ori.size());
+			for (size_t u = 0; u < uniq_ori.size(); u++)
+			{
+				int rep_b = -1;
+				for (int b : elig_b)
+					if (b_to_ori[(size_t)b] == (int)u) { rep_b = b; break; }
+				const SamplingParameters &sp = M[(size_t)rep_b]->sp;
+				const size_t n_ori = (size_t)(sp.iclass_max - sp.iclass_min + 1) * (size_t)sp.nr_dir * (size_t)sp.nr_psi;
+				shared_ori_holds.emplace_back(new CoarsePriorHold(ptrFactory));
+				CoarsePriorHold &sh = *shared_ori_holds.back();
+				sh.pdf_ori = ptrFactory.make<XFLOAT>(n_ori);
+				sh.pdf_ori_z = ptrFactory.make<bool>(n_ori);
+				sh.pdf_ori.accAlloc();
+				sh.pdf_ori_z.accAlloc();
+				AccPtr<RFLOAT> pdfs = ptrFactory.make<RFLOAT>(n_ori);
+				pdfs.allAlloc();
+				for (unsigned long ic = sp.iclass_min; ic <= sp.iclass_max; ic++)
+					for (unsigned long id = sp.idir_min, ioc = (ic - sp.iclass_min) * sp.nr_dir * sp.nr_psi; id <= sp.idir_max; id++)
+						for (unsigned long ip = sp.ipsi_min; ip <= sp.ipsi_max; ip++, ioc++)
+							pdfs[ioc] = DIRECT_MULTIDIM_ELEM(baseMLO->mymodel.pdf_direction[ic], id);
+				pdfs.cpToDevice();
+				AccUtilities::initOrientations(pdfs, sh.pdf_ori, sh.pdf_ori_z);
+				ori_ptrs[u]  = ~sh.pdf_ori;
+				ori_zptrs[u] = ~sh.pdf_ori_z;
+				ori_sizes[u] = n_ori;
+			}
+		}
+
+		// 2. Pack all unique 2D offset priors into 1 contiguous host+device blob -> 1 coalesced pinned H2D upload
+		RFLOAT sig2_x, sig2_y;
+		if (baseMLO->offset_range_x > 0.)
+		{
+			sig2_x = (baseMLO->offset_range_x * baseMLO->offset_range_x) / 9.;
+			sig2_y = (baseMLO->offset_range_y * baseMLO->offset_range_y) / 9.;
+		}
+		else
+		{
+			sig2_x = sig2_y = baseMLO->mymodel.sigma2_offset;
+		}
+		std::vector<size_t> off_val_byte(uniq_off.size(), 0);
+		std::vector<size_t> off_z_byte(uniq_off.size(), 0);
+		std::vector<size_t> off_counts(uniq_off.size(), 0);
+		size_t total_off_bytes = 0;
+		for (size_t u = 0; u < uniq_off.size(); u++)
+		{
+			const size_t n_off = (size_t)(uniq_off[u].icmax - uniq_off[u].icmin + 1) * (size_t)uniq_off[u].ntr;
+			off_counts[u] = n_off;
+			off_val_byte[u] = total_off_bytes;
+			total_off_bytes += e1::align16(n_off * sizeof(XFLOAT));
+			off_z_byte[u] = total_off_bytes;
+			total_off_bytes += e1::align16(n_off * sizeof(bool));
+		}
+
+		bool off_ok = (total_off_bytes == 0);
+		if (total_off_bytes > 0)
+		{
+			std::vector<uint8_t> h_off_blob(total_off_bytes, 0u);
+			for (size_t u = 0; u < uniq_off.size(); u++)
+			{
+				const OffKey2D &fk = uniq_off[u];
+				XFLOAT *dst_v = reinterpret_cast<XFLOAT *>(h_off_blob.data() + off_val_byte[u]);
+				bool   *dst_z = reinterpret_cast<bool   *>(h_off_blob.data() + off_z_byte[u]);
+				const RFLOAT pix2 = (RFLOAT)(fk.pix * fk.pix);
+				for (unsigned long ic = fk.icmin; ic <= fk.icmax; ic++)
+				{
+					const RFLOAT px = XX(baseMLO->mymodel.prior_offset_class[ic]);
+					const RFLOAT py = YY(baseMLO->mymodel.prior_offset_class[ic]);
+					const size_t row_base = (size_t)(ic - fk.icmin) * (size_t)fk.ntr;
+					for (unsigned long it = fk.itmin; it <= fk.itmax; it++)
+					{
+						const RFLOAT ox = (RFLOAT)fk.ox + baseMLO->sampling.translations_x[it];
+						const RFLOAT oy = (RFLOAT)fk.oy + baseMLO->sampling.translations_y[it];
+						double tdiff2 = (double)((ox - px) * (ox - px) / (-2. * sig2_x) +
+						                         (oy - py) * (oy - py) / (-2. * sig2_y)) * (double)pix2;
+						double pdf = 0., pdf_zeros = 0.;
+						if (sig2_x < 0.0001)
+						{
+							pdf_zeros = tdiff2 > 0.;
+							pdf = pdf_zeros ? 0. : 1.;
+						}
+						else
+						{
+							pdf_zeros = false;
+							pdf = tdiff2;
+						}
+						dst_z[row_base + it] = (bool)pdf_zeros;
+						dst_v[row_base + it] = (XFLOAT)pdf;
+					}
+				}
+			}
+
+			d_off_blob.reset(new e1::ScopedAlloc((CudaCustomAllocator *)accMLO->getAllocator(), total_off_bytes, st));
+			if (d_off_blob && d_off_blob->valid())
+			{
+				if (!fine2d::tlsPinnedStage().upload(d_off_blob->ptr(), h_off_blob.data(), total_off_bytes, st))
+					HANDLE_ERROR(cudaMemcpyAsync(d_off_blob->ptr(), h_off_blob.data(), total_off_bytes, cudaMemcpyHostToDevice, st));
+				off_ok = true;
+			}
+		}
+
+		if (off_ok)
+		{
+			for (int b : elig_b)
+			{
+				Member2D &m = *M[(size_t)b];
+				e1::BatchedCoarseInput &in = c_in[(size_t)b];
+				const int os = b_to_ori[(size_t)b];
+				const int fs = b_to_off[(size_t)b];
+				in.nr_dir         = (size_t)m.sp.nr_dir;
+				in.nr_psi         = (size_t)m.sp.nr_psi;
+				in.nr_trans       = (size_t)m.sp.nr_trans;
+				in.iclass_min     = (uint32_t)m.sp.iclass_min;
+				in.d_pdf_ori      = ori_ptrs[(size_t)os];
+				in.d_pdf_ori_zero = ori_zptrs[(size_t)os];
+				in.d_pdf_off      = d_off_blob ? reinterpret_cast<const XFLOAT *>(d_off_blob->ptr() + off_val_byte[(size_t)fs]) : nullptr;
+				in.d_pdf_off_zero = d_off_blob ? reinterpret_cast<const bool   *>(d_off_blob->ptr() + off_z_byte[(size_t)fs]) : nullptr;
+				n_ori_per_b[(size_t)b] = ori_sizes[(size_t)os];
+				n_off_per_b[(size_t)b] = off_counts[(size_t)fs];
+			}
+
+			// RELION_A2_2D_DESC_BATCH=2: verify shared NOPRIOR & coalesced offset priors bit-for-bit vs d10BuildCoarsePriors
+			if (descBatchChecking() && !elig_b.empty())
+			{
+				static std::atomic<int> prior_chk_cnt{0};
+				if (prior_chk_cnt.fetch_add(1) < 16)
+				{
+					const int b0 = elig_b[0];
+					Member2D &m0 = *M[(size_t)b0];
+					AccPtr<XFLOAT> ref_po, ref_pf;
+					AccPtr<bool>   ref_poz, ref_pfz;
+					d10BuildCoarsePriors(m0.op, m0.sp, baseMLO, accMLO, ptrFactory, ref_po, ref_poz, ref_pf, ref_pfz);
+					const size_t no = n_ori_per_b[(size_t)b0];
+					const size_t nf = n_off_per_b[(size_t)b0];
+					std::vector<XFLOAT> g_po(no), r_po(no), g_pf(nf), r_pf(nf);
+					std::vector<uint8_t> g_poz(no), r_poz(no), g_pfz(nf), r_pfz(nf);
+					HANDLE_ERROR(cudaMemcpyAsync(g_po.data(),  c_in[(size_t)b0].d_pdf_ori,      no * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
+					HANDLE_ERROR(cudaMemcpyAsync(r_po.data(),  ~ref_po,                         no * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
+					HANDLE_ERROR(cudaMemcpyAsync(g_poz.data(), c_in[(size_t)b0].d_pdf_ori_zero, no * sizeof(bool),   cudaMemcpyDeviceToHost, st));
+					HANDLE_ERROR(cudaMemcpyAsync(r_poz.data(), ~ref_poz,                        no * sizeof(bool),   cudaMemcpyDeviceToHost, st));
+					HANDLE_ERROR(cudaMemcpyAsync(g_pf.data(),  c_in[(size_t)b0].d_pdf_off,      nf * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
+					HANDLE_ERROR(cudaMemcpyAsync(r_pf.data(),  ~ref_pf,                         nf * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
+					HANDLE_ERROR(cudaMemcpyAsync(g_pfz.data(), c_in[(size_t)b0].d_pdf_off_zero, nf * sizeof(bool),   cudaMemcpyDeviceToHost, st));
+					HANDLE_ERROR(cudaMemcpyAsync(r_pfz.data(), ~ref_pfz,                        nf * sizeof(bool),   cudaMemcpyDeviceToHost, st));
+					HANDLE_ERROR(cudaStreamSynchronize(st));
+
+					if (g_poz != r_poz || g_pfz != r_pfz)
+					{
+						totals().desc_mismatches++;
+						REPORT_ERROR("RELION_A2_2D_DESC_BATCH=2 shared prior zero-mask mismatch vs d10BuildCoarsePriors");
+					}
+					for (size_t i = 0; i < no; i++)
+					{
+						if (!std::isfinite(g_po[i]) || !std::isfinite(r_po[i]) ||
+						    std::fabs((double)g_po[i] - (double)r_po[i]) / std::max(1.0, std::fabs((double)r_po[i])) > 1e-6)
+						{
+							totals().desc_mismatches++;
+							REPORT_ERROR("RELION_A2_2D_DESC_BATCH=2 shared orientation prior mismatch vs d10BuildCoarsePriors");
+						}
+					}
+					for (size_t i = 0; i < nf; i++)
+					{
+						if (!std::isfinite(g_pf[i]) || !std::isfinite(r_pf[i]) ||
+						    std::fabs((double)g_pf[i] - (double)r_pf[i]) / std::max(1.0, std::fabs((double)r_pf[i])) > 1e-6)
+						{
+							totals().desc_mismatches++;
+							REPORT_ERROR("RELION_A2_2D_DESC_BATCH=2 coalesced offset prior mismatch vs d10BuildCoarsePriors");
+						}
+					}
+					totals().desc_checked++;
+				}
+			}
+		}
+		else
+		{
+			// Fallback to per-particle prior build if offset blob allocation failed
+			for (int b : elig_b)
+				c_in[(size_t)b] = e1::BatchedCoarseInput();
+			for (int b = 0; b < B; b++)
+			{
+				Member2D &m = *M[(size_t)b];
+				prior_holds.emplace_back(new CoarsePriorHold(ptrFactory));
+				if (!d10Eligible(baseMLO, accMLO, m.op, m.sp, ibody))
+					continue;
+				e1::BatchedCoarseInput &in = c_in[(size_t)b];
+				for (int ic : m.activeClasses)
+				{
+					in.slices.push_back({
+						~m.projectorPlans[ic].iorientclasses,
+						&(~m.allWeights)[m.classPos[ic]],
+						(size_t)m.projectorPlans[ic].orientation_num,
+						(uint32_t)ic
+					});
+				}
+				if (in.slices.empty()) continue;
+				CoarsePriorHold &ph = *prior_holds[(size_t)b];
+				d10BuildCoarsePriors(m.op, m.sp, baseMLO, accMLO, ptrFactory, ph.pdf_ori, ph.pdf_ori_z, ph.pdf_off, ph.pdf_off_z);
+				in.nr_dir         = (size_t)m.sp.nr_dir;
+				in.nr_psi         = (size_t)m.sp.nr_psi;
+				in.nr_trans       = (size_t)m.sp.nr_trans;
+				in.iclass_min     = (uint32_t)m.sp.iclass_min;
+				in.d_pdf_ori      = ~ph.pdf_ori;
+				in.d_pdf_ori_zero = ~ph.pdf_ori_z;
+				in.d_pdf_off      = ~ph.pdf_off;
+				in.d_pdf_off_zero = ~ph.pdf_off_z;
+				n_ori_per_b[(size_t)b] = ph.pdf_ori.getSize();
+				n_off_per_b[(size_t)b] = ph.pdf_off.getSize();
+			}
+		}
+	}
+	else
+	{
+		for (int b = 0; b < B; b++)
+		{
+			Member2D &m = *M[(size_t)b];
+			prior_holds.emplace_back(new CoarsePriorHold(ptrFactory));
+			if (!d10Eligible(baseMLO, accMLO, m.op, m.sp, ibody))
+				continue;
+			e1::BatchedCoarseInput &in = c_in[(size_t)b];
+			for (int ic : m.activeClasses)
+			{
+				in.slices.push_back({
+					~m.projectorPlans[ic].iorientclasses,
+					&(~m.allWeights)[m.classPos[ic]],
+					(size_t)m.projectorPlans[ic].orientation_num,
+					(uint32_t)ic
+				});
+			}
+			if (in.slices.empty()) continue;
+			CoarsePriorHold &ph = *prior_holds[(size_t)b];
+			d10BuildCoarsePriors(m.op, m.sp, baseMLO, accMLO, ptrFactory, ph.pdf_ori, ph.pdf_ori_z, ph.pdf_off, ph.pdf_off_z);
+			in.nr_dir         = (size_t)m.sp.nr_dir;
+			in.nr_psi         = (size_t)m.sp.nr_psi;
+			in.nr_trans       = (size_t)m.sp.nr_trans;
+			in.iclass_min     = (uint32_t)m.sp.iclass_min;
+			in.d_pdf_ori      = ~ph.pdf_ori;
+			in.d_pdf_ori_zero = ~ph.pdf_ori_z;
+			in.d_pdf_off      = ~ph.pdf_off;
+			in.d_pdf_off_zero = ~ph.pdf_off_z;
+			n_ori_per_b[(size_t)b] = ph.pdf_ori.getSize();
+			n_off_per_b[(size_t)b] = ph.pdf_off.getSize();
+		}
 	}
 
 	std::vector<d10cand::SparseCoarseResult> d10_results;
@@ -2167,18 +3947,18 @@ void stageCBatchedE1_2D(MlClass *accMLO, std::vector<std::unique_ptr<Member2D>> 
 			if (!d10_results[(size_t)b].ok) continue;
 			if (d10_chk_cnt.fetch_add(1) >= 32) break;
 			Member2D &m = *M[(size_t)b];
-			CoarsePriorHold &ph = *prior_holds[(size_t)b];
+			const e1::BatchedCoarseInput &cin = c_in[(size_t)b];
 			const size_t n_aw = m.allWeights_size;
-			const size_t n_ori_tot = ph.pdf_ori.getSize();
-			const size_t n_off_tot = ph.pdf_off.getSize();
+			const size_t n_ori_tot = n_ori_per_b[(size_t)b];
+			const size_t n_off_tot = n_off_per_b[(size_t)b];
 			std::vector<XFLOAT> h_aw(n_aw), h_po(n_ori_tot), h_pf(n_off_tot);
 			std::vector<uint8_t> h_poz(n_ori_tot), h_pfz(n_off_tot);
 			cudaStream_t st = cudaStreamPerThread;
 			HANDLE_ERROR(cudaMemcpyAsync(h_aw.data(), ~m.allWeights, n_aw * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
-			HANDLE_ERROR(cudaMemcpyAsync(h_po.data(), ~ph.pdf_ori, n_ori_tot * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
-			HANDLE_ERROR(cudaMemcpyAsync(h_pf.data(), ~ph.pdf_off, n_off_tot * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
-			HANDLE_ERROR(cudaMemcpyAsync(h_poz.data(), ~ph.pdf_ori_z, n_ori_tot * sizeof(bool), cudaMemcpyDeviceToHost, st));
-			HANDLE_ERROR(cudaMemcpyAsync(h_pfz.data(), ~ph.pdf_off_z, n_off_tot * sizeof(bool), cudaMemcpyDeviceToHost, st));
+			HANDLE_ERROR(cudaMemcpyAsync(h_po.data(), cin.d_pdf_ori, n_ori_tot * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
+			HANDLE_ERROR(cudaMemcpyAsync(h_pf.data(), cin.d_pdf_off, n_off_tot * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
+			HANDLE_ERROR(cudaMemcpyAsync(h_poz.data(), cin.d_pdf_ori_zero, n_ori_tot * sizeof(bool), cudaMemcpyDeviceToHost, st));
+			HANDLE_ERROR(cudaMemcpyAsync(h_pfz.data(), cin.d_pdf_off_zero, n_off_tot * sizeof(bool), cudaMemcpyDeviceToHost, st));
 			HANDLE_ERROR(cudaStreamSynchronize(st));
 
 			const size_t ori_base = (size_t)m.sp.iclass_min * (size_t)m.sp.nr_dir * (size_t)m.sp.nr_psi;
@@ -2283,6 +4063,8 @@ void stageCBatchedE1_2D(MlClass *accMLO, std::vector<std::unique_ptr<Member2D>> 
 	}
 
 	prior_holds.clear();
+	shared_ori_holds.clear();
+	d_off_blob.reset();
 	std::vector<int> e1_idx;
 	e1_idx.reserve((size_t)B);
 	for (int b = 0; b < B; b++)
@@ -2612,6 +4394,7 @@ void doBlock(MlClass *inst, size_t first_ipart, size_t last_ipart, int thread_id
 
 void MlDeviceBundle::a2_2dReleaseCache()
 {
+	a2_2d::invalidateSharedProjForBundle(this);
 	a2_2d::BundleCache2D *bcache = (a2_2d::BundleCache2D *)a2_2dcache;
 	if (bcache == NULL) return;
 	const int prev = a2::selectDevice(device_id);

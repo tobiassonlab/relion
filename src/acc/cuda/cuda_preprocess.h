@@ -95,7 +95,7 @@ struct CudaPreprocess2DContext;
 /**
  * Create a persistent exact-FP64 GPU preprocessing session for 2D --extract
  * or --operate_on. Acquires CudaDeviceSemGuard ('PREP') ONLY during VRAM check
- * and fixed allocations inside Create() — NEVER held across micrographs or MPI!
+ * and fixed allocations inside Create() - NEVER held across micrographs or MPI!
  * Returns NULL (with fail_reason set) on VRAM shortage, disabled env, or error.
  */
 CudaPreprocess2DContext *cudaPreprocess2DCreate(

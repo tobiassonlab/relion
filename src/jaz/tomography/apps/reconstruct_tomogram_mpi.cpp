@@ -37,6 +37,8 @@ int main(int argc, char *argv[])
 		TomoBackprojectProgram program;
 
 		program.readParameters(argc, argv);
+		program.mpi_rank = rank;
+		program.mpi_size = size;
         program.initialise(rank==0);
 		program.run(rank, size);
         MPI_Barrier(MPI_COMM_WORLD);

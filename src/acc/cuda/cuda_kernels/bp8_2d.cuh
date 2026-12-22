@@ -233,11 +233,9 @@ cuda_kernel_bp8_2d_multi(
 		__syncthreads();
 
 		const int nsig = s_nsig;
-		if (nsig == 0)
-			continue;
 		const XFLOAT sum_w = s_sum_w;
 
-		if (pix_active)
+		if (nsig > 0 && pix_active)
 		{
 			XFLOAT xp = s_eul[0] * x + s_eul[1] * y;
 			XFLOAT yp = s_eul[2] * x + s_eul[3] * y;
@@ -501,11 +499,9 @@ cuda_kernel_bp8_2d_single(
 		__syncthreads();
 
 		const int nsig = s_nsig;
-		if (nsig == 0)
-			continue;
 		const XFLOAT sum_w = s_sum_w;
 
-		if (pix_active)
+		if (nsig > 0 && pix_active)
 		{
 			XFLOAT xp = s_eul[0] * x + s_eul[1] * y;
 			XFLOAT yp = s_eul[2] * x + s_eul[3] * y;

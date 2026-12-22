@@ -3,6 +3,8 @@
 
 #include "raw_image.h"
 #include "stack_helper.h"
+#include <omp.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
 #include <src/jaz/util/zio.h>
 
 class Normalization
@@ -33,7 +35,7 @@ class Normalization
 		static T computeVariance(const RawImage<T>& img, T mean);
 		
 		template <class T>
-		static void zeroDC_stack(RawImage<T>& img);
+		static void zeroDC_stack(RawImage<T>& img, int num_threads = -1);
 };
 
 template <class T>
@@ -186,13 +188,16 @@ T Normalization::computeVariance(const RawImage<T>& img, T mean)
 }
 
 template <class T>
-void Normalization::zeroDC_stack(RawImage<T>& img)
+void Normalization::zeroDC_stack(RawImage<T>& img, int num_threads)
 {
 	const size_t w = img.xdim;
 	const size_t h = img.ydim;
-	const size_t fc = img.zdim;
+	const long int fc = static_cast<long int>(img.zdim);
+	const int eff_threads = (num_threads > 0) ? num_threads : omp_get_max_threads();
+	const bool use_omp = (eff_threads > 1 && fc > 1 && !omp_in_parallel() && relion_tomo::cpuOptMode() > 0);
 	
-	for (size_t f = 0; f < fc; f++)
+	#pragma omp parallel for num_threads(eff_threads) schedule(static) if(use_omp)
+	for (long int f = 0; f < fc; f++)
 	{
 		double sum = 0.0;
 		

@@ -21,6 +21,8 @@
 #include "src/postprocessing.h"
 #ifdef _CUDA_ENABLED
 #include "src/acc/cuda/cuda_postprocess.h"
+#include "src/acc/cuda/cuda_mask_create.h"
+#include "src/acc/cuda/cuda_reconstruct.h"
 #endif
 #include <algorithm>
 #include <cmath>
@@ -289,10 +291,14 @@ void Postprocessing::read(int argc, char **argv)
 	molweight = textToFloat(parser.getOption("--molweight", "Molecular weight (in kDa) of ordered protein mass", "-1"));
 
 	int mask_section = parser.addSection("Masking options");
-	do_auto_mask = parser.checkOption("--auto_mask", "Perform automated masking, based on a density threshold");
-	ini_mask_density_threshold = textToFloat(parser.getOption("--inimask_threshold", "Density at which to threshold the map for the initial seed mask", "0.02"));
-	extend_ini_mask = textToFloat(parser.getOption("--extend_inimask", "Number of pixels to extend the initial seed mask", "3."));
-	width_soft_mask_edge  = textToFloat(parser.getOption("--width_mask_edge", "Width for the raised cosine soft mask edge (in pixels)", "6."));
+	do_auto_mask = parser.checkOption("--auto_mask", "Perform Neon automated solvent masking directly from the half-maps");
+	auto_mask_lowpass = textToFloat(parser.getOption("--automask_lowpass", "Low-pass filter (A) for Neon automated solvent masking", "15."));
+	auto_mask_extend_A = textToFloat(parser.getOption("--automask_extend", "Extend binary auto-mask by this many Angstroms", "6."));
+	auto_mask_edge_A = textToFloat(parser.getOption("--automask_edge", "Width of raised-cosine soft mask edge for auto-mask (in Angstroms)", "12."));
+	auto_mask_thresh = textToFloat(parser.getOption("--automask_threshold", "Optional manual density threshold on low-pass map for auto-mask (<0: automatic)", "-1."));
+	ini_mask_density_threshold = textToFloat(parser.getOption("--inimask_threshold", "Legacy density threshold option (prefer --automask_threshold)", "-1."));
+	extend_ini_mask = textToFloat(parser.getOption("--extend_inimask", "Legacy extend in pixels (prefer --automask_extend in Angstroms)", "-1."));
+	width_soft_mask_edge  = textToFloat(parser.getOption("--width_mask_edge", "Legacy soft edge in pixels (prefer --automask_edge in Angstroms)", "-1."));
 	fn_mask = parser.getOption("--mask", "Filename of a user-provided mask (1=protein, 0=solvent, all values in range [0,1])", "");
 	force_mask = parser.checkOption("--force_mask", "Use the mask even when the masked resolution is worse than the unmasked resolution");
 
@@ -355,10 +361,14 @@ void Postprocessing::clear()
 	angpix = 1.;
 	mtf_angpix = 1.;
 	do_auto_mask = false;
+	auto_mask_lowpass = 15.;
+	auto_mask_extend_A = 6.;
+	auto_mask_edge_A = 12.;
+	auto_mask_thresh = -1.;
 	write_halfmaps = false;
-	ini_mask_density_threshold = 0.02;
-	extend_ini_mask = 3.;
-	width_soft_mask_edge = 6.;
+	ini_mask_density_threshold = -1.;
+	extend_ini_mask = -1.;
+	width_soft_mask_edge = -1.;
 	fn_mask = "";
 	frac_solvent_mask = 0.;
 	frac_molweight = 0.;
@@ -499,7 +509,16 @@ void Postprocessing::initialise()
 	}
 
 	if (do_auto_mask)
-		REPORT_ERROR("Postprocessing:: --auto_mask has been removed. Please make a mask with relion_mask_create beforehand.");
+	{
+		if (do_locres)
+			REPORT_ERROR("Postprocessing::initialise ERROR: --auto_mask is not supported with --locres (supply an explicit --mask for local-resolution histograms).");
+		if (fn_mask != "")
+			REPORT_ERROR("Postprocessing::initialise ERROR: provide either --mask OR --auto_mask, not both!");
+		if (box_x != box_y || box_y != box_z)
+			REPORT_ERROR("Postprocessing::initialise ERROR: --auto_mask requires cubic 3D half-maps (box_x == box_y == box_z). Supply a manual --mask for non-cubic maps.");
+		if (auto_mask_lowpass <= 0. || auto_mask_extend_A < 0. || auto_mask_edge_A < 0.)
+			REPORT_ERROR("Postprocessing::initialise ERROR: --automask_lowpass must be > 0 and --automask_extend / --automask_edge >= 0.");
+	}
 
 	if (do_auto_bfac && ABS(adhoc_bfac) > 0.)
 		REPORT_ERROR("Postprocessing::initialise ERROR: provide either --auto_bfac OR --adhoc_bfac, but not both!");
@@ -553,6 +572,261 @@ bool Postprocessing::getMask()
 			REPORT_ERROR("Postprocessing::mask ERROR: mask and input maps do not have the same size!");
 		}
 
+	}
+	else if (do_auto_mask)
+	{
+		if (verb > 0)
+		{
+			std::cout << "== Generating Neon automated solvent mask from half-maps ... " << std::endl;
+			std::cout.width(35); std::cout << std::left << "  + low-pass filter (A): "; std::cout << auto_mask_lowpass << std::endl;
+		}
+
+		// Step 1: Average half-maps and low-pass filter to auto_mask_lowpass (default 15 A)
+		const long int n_total = (long int)NZYXSIZE(I1());
+		MultidimArray<RFLOAT> avg_lp;
+		avg_lp.reshape(I1());
+		avg_lp.setXmippOrigin();
+		{
+			const RFLOAT *p1 = MULTIDIM_ARRAY(I1());
+			const RFLOAT *p2 = MULTIDIM_ARRAY(I2());
+			RFLOAT *pa = MULTIDIM_ARRAY(avg_lp);
+			#pragma omp parallel for schedule(static) num_threads(nr_threads) if(n_total > 65536)
+			for (long int n = 0; n < n_total; n++)
+				pa[n] = (RFLOAT)0.5 * (p1[n] + p2[n]);
+		}
+		lowPassFilterMap(avg_lp, auto_mask_lowpass, angpix);
+
+		// Step 2: Estimate solvent background (outer corners r > 0.45 * min_dim) and 99.9th percentile inside
+		const long int z0 = STARTINGZ(avg_lp), z1 = FINISHINGZ(avg_lp);
+		const long int y0 = STARTINGY(avg_lp), y1 = FINISHINGY(avg_lp);
+		const long int x0 = STARTINGX(avg_lp), x1 = FINISHINGX(avg_lp);
+		const double min_dim = (double)std::min(box_x, std::min(box_y, box_z));
+		const double r_bg = 0.45 * min_dim;
+		const double r_bg2 = r_bg * r_bg;
+		const double r_cap = 0.48 * min_dim;
+		const double r_cap2 = r_cap * r_cap;
+
+		double bg_sum = 0.0;
+		long int n_bg = 0;
+		std::vector<double> inside_vals;
+		inside_vals.reserve((size_t)(n_total / 2 + 1));
+		for (long int k = z0; k <= z1; k++)
+		{
+			const double k2 = (double)(k * k);
+			for (long int i = y0; i <= y1; i++)
+			{
+				const double ki2 = k2 + (double)(i * i);
+				const RFLOAT *row = &A3D_ELEM(avg_lp, k, i, 0);
+				for (long int j = x0; j <= x1; j++)
+				{
+					const double r2 = ki2 + (double)(j * j);
+					const double v = (double)row[j];
+					if (r2 > r_bg2)
+					{
+						bg_sum += v;
+						n_bg++;
+					}
+					else
+					{
+						inside_vals.push_back(v);
+					}
+				}
+			}
+		}
+		const double mu_bg = (n_bg > 0) ? (bg_sum / (double)n_bg) : 0.0;
+		double bg_var_sum = 0.0;
+		if (n_bg > 1)
+		{
+			for (long int k = z0; k <= z1; k++)
+			{
+				const double k2 = (double)(k * k);
+				for (long int i = y0; i <= y1; i++)
+				{
+					const double ki2 = k2 + (double)(i * i);
+					const RFLOAT *row = &A3D_ELEM(avg_lp, k, i, 0);
+					for (long int j = x0; j <= x1; j++)
+					{
+						if (ki2 + (double)(j * j) > r_bg2)
+						{
+							const double d = (double)row[j] - mu_bg;
+							bg_var_sum += d * d;
+						}
+					}
+				}
+			}
+		}
+		const double sigma_bg = (n_bg > 1) ? std::sqrt(bg_var_sum / (double)(n_bg - 1)) : 0.0;
+
+		double v_999 = 0.0;
+		if (!inside_vals.empty())
+		{
+			const size_t idx_999 = std::min<size_t>(
+				inside_vals.size() - 1,
+				(size_t)std::floor(0.999 * (double)(inside_vals.size() - 1)));
+			std::nth_element(inside_vals.begin(), inside_vals.begin() + idx_999, inside_vals.end());
+			v_999 = inside_vals[idx_999];
+		}
+		inside_vals.clear();
+		inside_vals.shrink_to_fit();
+
+		const RFLOAT user_thresh = (auto_mask_thresh >= (RFLOAT)0.) ? auto_mask_thresh : ini_mask_density_threshold;
+		const double thresh = (user_thresh >= (RFLOAT)0.)
+			? (double)user_thresh
+			: std::max(mu_bg + 5.0 * sigma_bg, 0.15 * v_999);
+
+		// Step 3: Binarize inside r <= 0.48 * min_dim
+		MultidimArray<RFLOAT> bin_mask;
+		bin_mask.reshape(avg_lp);
+		bin_mask.setXmippOrigin();
+		long int n_bin_ones = 0;
+		#pragma omp parallel for schedule(static) num_threads(nr_threads) reduction(+:n_bin_ones) if(n_total > 65536)
+		for (long int k = z0; k <= z1; k++)
+		{
+			const double k2 = (double)(k * k);
+			for (long int i = y0; i <= y1; i++)
+			{
+				const double ki2 = k2 + (double)(i * i);
+				const RFLOAT *src_row = &A3D_ELEM(avg_lp, k, i, 0);
+				RFLOAT *dst_row = &A3D_ELEM(bin_mask, k, i, 0);
+				for (long int j = x0; j <= x1; j++)
+				{
+					if (ki2 + (double)(j * j) <= r_cap2 && (double)src_row[j] >= thresh)
+					{
+						dst_row[j] = (RFLOAT)1.0;
+						n_bin_ones++;
+					}
+					else
+					{
+						dst_row[j] = (RFLOAT)0.0;
+					}
+				}
+			}
+		}
+		avg_lp.clear();
+
+		const double bin_frac = (n_total > 0) ? ((double)n_bin_ones / (double)n_total) : 0.0;
+		if (!std::isfinite(thresh) || (user_thresh < (RFLOAT)0. && thresh <= 0.0) || bin_frac < 0.0005 || bin_frac > 0.50)
+		{
+			REPORT_ERROR_STR("Postprocessing::getMask ERROR: automated mask threshold (" << thresh
+				<< ") yielded degenerate binary volume fraction (" << (100.0 * bin_frac)
+				<< "%). Pass --automask_threshold explicitly or supply a manual --mask.");
+		}
+
+		// Step 4: Extend + raised-cosine soft edge (GPU if --gpu enabled, else multi-threaded CPU)
+		const double extend_pix = (extend_ini_mask >= (RFLOAT)0.)
+			? (double)extend_ini_mask
+			: ((double)auto_mask_extend_A / (double)angpix);
+		const double edge_pix = (width_soft_mask_edge >= (RFLOAT)0.)
+			? (double)width_soft_mask_edge
+			: ((double)auto_mask_edge_A / (double)angpix);
+
+		bool used_gpu_mask = false;
+#ifdef _CUDA_ENABLED
+		if (do_gpu)
+		{
+			std::vector<int> devs;
+			if (cudaResolveGpuDevices(gpu_ids, devs) && !devs.empty())
+			{
+				CudaMaskCreateConfig cfg;
+				cfg.Z = (int)ZSIZE(bin_mask);
+				cfg.Y = (int)YSIZE(bin_mask);
+				cfg.X = (int)XSIZE(bin_mask);
+				cfg.lowpass = -1.0;
+				cfg.angpix = (double)angpix;
+				cfg.filter_edge_width = 2;
+				cfg.bool_op = CUDA_MASK_BOOL_NONE;
+				cfg.ini_threshold = 0.5;
+				cfg.extend_ini_mask = extend_pix;
+				cfg.width_soft_edge = edge_pix;
+				cfg.do_helix = false;
+				cfg.helical_z_percentage = 0.0;
+				cfg.do_invert = false;
+				cfg.gpu_dev_id = devs[0];
+				cfg.min_free_bytes = min_free_gpu_bytes;
+				used_gpu_mask = cudaMaskCreateFromVolume3D(MULTIDIM_ARRAY(bin_mask), NULL, cfg);
+			}
+		}
+#endif
+		if (used_gpu_mask)
+		{
+			Im().moveFrom(bin_mask);
+			Im().setXmippOrigin();
+		}
+		else
+		{
+			autoMask(bin_mask, Im(), (RFLOAT)0.5, (RFLOAT)extend_pix, (RFLOAT)edge_pix, false, nr_threads);
+			Im().setXmippOrigin();
+		}
+
+		long summask = 0;
+		double soft_sum = 0.0;
+		RFLOAT *mp = MULTIDIM_ARRAY(Im());
+		#pragma omp parallel for schedule(static) num_threads(nr_threads) reduction(+:summask, soft_sum) if(n_total > 65536)
+		for (long int n = 0; n < n_total; n++)
+		{
+			RFLOAT v = mp[n];
+			if (!std::isfinite((double)v) || v < (RFLOAT)0.) v = (RFLOAT)0.;
+			else if (v > (RFLOAT)1.) v = (RFLOAT)1.;
+			mp[n] = v;
+			soft_sum += (double)v;
+			if (v > (RFLOAT)0.5) summask++;
+		}
+		const double soft_frac = (n_total > 0) ? (soft_sum / (double)n_total) : 0.0;
+		if (summask <= 0 || soft_frac < 0.001 || soft_frac > 0.85)
+		{
+			REPORT_ERROR_STR("Postprocessing::getMask ERROR: automated soft mask fraction ("
+				<< (100.0 * soft_frac) << "%) is outside valid range [0.1%, 85%]. Supply a manual --mask.");
+		}
+
+		const FileName fn_automask = fn_out + "_automask.mrc";
+		Im.setSamplingRateInHeader(angpix);
+		Im.setStatisticsInHeader();
+		Im.write(fn_automask);
+		fn_mask = fn_automask;
+
+		// Register automask in RELION_OUTPUT_NODES.star when invoked via CLI under --pipeline_control
+		if (pipeline_control_outputname != "")
+		{
+			const FileName fn_outnodes = pipeline_control_outputname + "RELION_OUTPUT_NODES.star";
+			MetaDataTable MDnodes;
+			bool already_present = false;
+			if (exists(fn_outnodes))
+			{
+				MDnodes.read(fn_outnodes, "output_nodes");
+				FOR_ALL_OBJECTS_IN_METADATA_TABLE(MDnodes)
+				{
+					FileName existing_name;
+					if (MDnodes.getValue(EMDL_PIPELINE_NODE_NAME, existing_name) && existing_name == fn_automask)
+					{
+						already_present = true;
+						break;
+					}
+				}
+			}
+			if (!already_present)
+			{
+				MDnodes.setName("output_nodes");
+				MDnodes.addObject();
+				MDnodes.setValue(EMDL_PIPELINE_NODE_NAME, fn_automask);
+				MDnodes.setValue(EMDL_PIPELINE_NODE_TYPE_LABEL, std::string("Mask3D.mrc.relion"));
+				MDnodes.write(fn_outnodes);
+			}
+		}
+
+		const RFLOAT avg_frac = (RFLOAT)summask / (RFLOAT)n_total;
+		frac_solvent_mask = (RFLOAT)0.476 / avg_frac;
+		molweight_frommask = avg_frac * std::pow(XSIZE(Im()) * angpix, 3) * 0.81;
+
+		if (verb > 0)
+		{
+			std::cout.width(35); std::cout << std::left << "  + auto-mask threshold: "; std::cout << thresh << std::endl;
+			std::cout.width(35); std::cout << std::left << "  + extend / soft edge (px): "; std::cout << extend_pix << " / " << edge_pix << std::endl;
+			std::cout.width(35); std::cout << std::left << "  + binary / soft fraction (%): "; std::cout << (100.0 * bin_frac) << " / " << (100.0 * soft_frac) << std::endl;
+			std::cout.width(35); std::cout << std::left << "  + mask backend: "; std::cout << (used_gpu_mask ? "GPU" : "CPU") << std::endl;
+			std::cout.width(35); std::cout << std::left << "  + saved auto-mask: "; std::cout << fn_automask << std::endl;
+			std::cout.width(35); std::cout << std::left << "  + fraction f (solvent mask based): "; std::cout << frac_solvent_mask << std::endl;
+			std::cout.width(35); std::cout << std::left << "  + molecular weight inside protein mask: "; std::cout << molweight_frommask << std::endl;
+		}
 	}
 	else
 	{
@@ -1694,13 +1968,16 @@ void Postprocessing::run_locres(int rank, int size)
 		}
 	};
 
+	const long int locres_barstep = XMIPP_MAX(1L, nr_samplings / 60);
 	long int max_progress_shown = 0;
 	auto reportProgress = [&](long int global_nn)
 	{
 		if (verb > 0)
 		{
-			long int target = std::min<long int>(global_nn + 1, nr_samplings);
-			if (target > max_progress_shown)
+			const long int cap = (nr_samplings > 1) ? (nr_samplings - 1) : nr_samplings;
+			const long int target = std::min<long int>(global_nn + 1, cap);
+			if (target > max_progress_shown &&
+			    (target - max_progress_shown >= locres_barstep || max_progress_shown == 0))
 			{
 				max_progress_shown = target;
 				progress_bar(max_progress_shown);
@@ -1767,15 +2044,29 @@ void Postprocessing::run_locres(int rank, int size)
 						RFLOAT *fil_row    = &DIRECT_A3D_ELEM(Ifil,    z, y, x0);
 						RFLOAT *locres_row = &DIRECT_A3D_ELEM(Ilocres, z, y, x0);
 						RFLOAT *sumw_row   = &DIRECT_A3D_ELEM(Isumw,   z, y, x0);
-						for (int dx = 0; dx < Lx; dx++)
+						if (fil_in)
 						{
-							const double w = tpl_row[dx];
-							if (w > 0.0)
+							for (int dx = 0; dx < Lx; dx++)
 							{
-								if (fil_in)
-									fil_row[dx] += static_cast<RFLOAT>(w * fil_in[dx]);
-								locres_row[dx] += static_cast<RFLOAT>(w) / static_cast<RFLOAT>(res.local_resol);
-								sumw_row[dx]   += static_cast<RFLOAT>(w);
+								const double w = tpl_row[dx];
+								if (w > 0.0)
+								{
+									fil_row[dx]    += static_cast<RFLOAT>(w * fil_in[dx]);
+									locres_row[dx] += static_cast<RFLOAT>(w) / static_cast<RFLOAT>(res.local_resol);
+									sumw_row[dx]   += static_cast<RFLOAT>(w);
+								}
+							}
+						}
+						else
+						{
+							for (int dx = 0; dx < Lx; dx++)
+							{
+								const double w = tpl_row[dx];
+								if (w > 0.0)
+								{
+									locres_row[dx] += static_cast<RFLOAT>(w) / static_cast<RFLOAT>(res.local_resol);
+									sumw_row[dx]   += static_cast<RFLOAT>(w);
+								}
 							}
 						}
 					}

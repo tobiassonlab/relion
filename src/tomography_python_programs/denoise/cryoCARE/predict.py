@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Optional, Tuple, List
 from rich.console import Console
@@ -77,11 +78,13 @@ def cryoCARE_predict(
         console.log(f'ERROR: {e}')
         raise RuntimeError(e)
 
-    cryocare_path = str(cryocare_path)
-    if cryocare_path != "":
-        predict_executable = os.path.join(cryocare_path,  "cryoCARE_predict.py")
+    cryocare_path_str = "" if cryocare_path is None else str(cryocare_path)
+    if cryocare_path_str == "." and not os.path.isfile(str(Path(cryocare_path_str) / "cryoCARE_predict.py")):
+        cryocare_path_str = ""
+    if cryocare_path_str != "":
+        predict_executable = str(Path(cryocare_path_str) / "cryoCARE_predict.py")
         if not os.path.isfile(predict_executable):
-            e = 'Could not find cryoCARE_predict.py executable in the input path: ' + cryocare_path
+            e = 'Could not find cryoCARE_predict.py executable in the input path: ' + cryocare_path_str
             console.log(f'ERROR: {e}')
             raise RuntimeError(e)
     else:
@@ -104,24 +107,73 @@ def cryoCARE_predict(
             training_job=False,
         )
     even_tomos, odd_tomos = find_tomogram_halves(global_star, tomogram_name)
-    predict_json = generate_predict_json(
-        even_tomos=even_tomos,
-        odd_tomos=odd_tomos,
-        training_dir=training_dir,
-        model_name=model_file,
-        output_directory=output_directory,
-        n_tiles=n_tiles,
-        gpu=gpu,
-    )
-    save_json(
-        training_dir=training_dir,
-        output_json=predict_json,
-        json_prefix=PREDICT_CONFIG_PREFIX,
-    )
+    unique_gpus = list(dict.fromkeys(gpu)) if gpu else []
 
-    console.log('Generating denoised tomograms')
-    cmd = f"{predict_executable} --conf {training_dir}/{PREDICT_CONFIG_PREFIX}.json"
-    subprocess.run(cmd, shell=True, stderr=subprocess.STDOUT)
+    if len(unique_gpus) > 1 and len(even_tomos) > 1:
+        n_workers = min(len(unique_gpus), len(even_tomos))
+        active_gpus = unique_gpus[:n_workers]
+        shard_cmds: List[List[str]] = []
+        for idx, gpu_id in enumerate(active_gpus):
+            shard_even = even_tomos[idx::n_workers]
+            shard_odd = odd_tomos[idx::n_workers]
+            shard_prefix = f"{PREDICT_CONFIG_PREFIX}_gpu{gpu_id}"
+            predict_json = generate_predict_json(
+                even_tomos=shard_even,
+                odd_tomos=shard_odd,
+                training_dir=training_dir,
+                model_name=model_file,
+                output_directory=output_directory,
+                n_tiles=n_tiles,
+                gpu=gpu_id,
+            )
+            save_json(
+                training_dir=training_dir,
+                output_json=predict_json,
+                json_prefix=shard_prefix,
+            )
+            shard_conf = training_dir / f"{shard_prefix}.json"
+            shard_cmds.append([predict_executable, "--conf", str(shard_conf)])
+
+        console.log(
+            f'Generating {len(even_tomos)} denoised tomograms in parallel across {n_workers} GPUs ({active_gpus})'
+        )
+
+        def _run_predict_shard(cmd_list: List[str]) -> None:
+            subprocess.run(cmd_list, check=True, stderr=subprocess.STDOUT)
+
+        with ThreadPoolExecutor(max_workers=len(shard_cmds)) as executor:
+            futures = [executor.submit(_run_predict_shard, cmd_list) for cmd_list in shard_cmds]
+            errors = []
+            for fut in futures:
+                try:
+                    fut.result()
+                except Exception as exc:
+                    errors.append(exc)
+            if errors:
+                raise errors[0]
+    else:
+        predict_json = generate_predict_json(
+            even_tomos=even_tomos,
+            odd_tomos=odd_tomos,
+            training_dir=training_dir,
+            model_name=model_file,
+            output_directory=output_directory,
+            n_tiles=n_tiles,
+            gpu=gpu,
+        )
+        save_json(
+            training_dir=training_dir,
+            output_json=predict_json,
+            json_prefix=PREDICT_CONFIG_PREFIX,
+        )
+
+        console.log('Generating denoised tomograms')
+        predict_conf = training_dir / f"{PREDICT_CONFIG_PREFIX}.json"
+        subprocess.run(
+            [predict_executable, "--conf", str(predict_conf)],
+            check=True,
+            stderr=subprocess.STDOUT,
+        )
     rename_predicted_tomograms(
         even_tomos=even_tomos,
         tomogram_dir=tomogram_dir,

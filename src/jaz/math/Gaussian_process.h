@@ -37,6 +37,8 @@ class GaussianProcess
 class GpKernel
 {
 	public:
+
+		virtual ~GpKernel() = default;
 			
 		virtual double covariance(gravis::d3Vector a, gravis::d3Vector b) = 0;
 		

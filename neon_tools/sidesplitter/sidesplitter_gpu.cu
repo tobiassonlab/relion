@@ -908,9 +908,13 @@ extern "C" int run_sidesplitter_gpu(
     CHECK_CUDA_FALLBACK(cudaMemset(res.d_ro1, 0, r_bytes));
     CHECK_CUDA_FALLBACK(cudaMemset(res.d_ro2, 0, r_bytes));
 
-    // Initialise resolution linked list
+    // Initialise resolution linked list with RAII guard so fallback returns never leak nodes
     list head;
     memset(&head, 0, sizeof(head));
+    struct ListGuard {
+        list *h;
+        ~ListGuard() { free_list(h); }
+    } head_guard{&head};
     head.res = 0.000L;
     head.stp = 0.025L;
     head.prv = nullptr;
@@ -1027,7 +1031,6 @@ extern "C" int run_sidesplitter_gpu(
 
             double count = 0.0, noise = 0.0;
             if (!compute_max_noise_gpu(res, nvox, count, noise, h_block_max)) {
-                free_list(&head);
                 return 1;
             }
 
@@ -1073,7 +1076,6 @@ extern "C" int run_sidesplitter_gpu(
         CHECK_CUDA_FALLBACK(cudaMemcpy(h_out.data(), res.d_ro2, r_bytes, cudaMemcpyDeviceToHost));
         write_mrc_float(vol2, h_out.data(), name2, N);
 
-        free_list(&head);
         return 0;
     }
 
@@ -1092,7 +1094,6 @@ extern "C" int run_sidesplitter_gpu(
 
         double count = 0.0, noise = 0.0;
         if (!compute_max_noise_gpu(res, nvox, count, noise, h_block_max)) {
-            free_list(&head);
             return 1;
         }
 
@@ -1234,6 +1235,5 @@ extern "C" int run_sidesplitter_gpu(
     #undef CHECK_CUDA_FALLBACK
     #undef CHECK_CUFFT_FALLBACK
 
-    free_list(&head);
     return 0;
 }

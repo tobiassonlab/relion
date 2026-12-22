@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # Copyright (C) 2026 RELION-5 Neon contributors (LabBMH).
 #
-# RELION-5 Neon Version B — Unified GUI External / PostProcess Helper (`relion_neon_gui_tool`).
+# RELION-5 Neon Version B - Unified GUI External / PostProcess Helper (`relion_neon_gui_tool`).
 #
 # Bridges RELION GUI jobs (PostProcess Neon tab & External job presets) cleanly to:
 #   - posthoc_spisonet : 3DFSC + spIsoNet AMP anisotropy restoration + PostProcess
@@ -10,6 +10,7 @@
 #   - rebalance        : relion_neon_diag orient --rebalance (smart orientation rebalancing)
 #   - diag_class3d     : relion_neon_diag class3d (switching / entropy / P_max)
 #   - diag_scale       : relion_neon_diag scale (per-particle scale audit)
+#   - diag_ctf         : relion_neon_diag ctf (defocus, astigmatism & tilted-ice plane audit)
 #   - recovar          : relion_recovar pipeline (isolated JAX/CUDA env, zdim >= 4 guard)
 #   - csparc2star      : relion_csparc2star (accelerated pyem v0.69)
 #
@@ -35,22 +36,86 @@ fi
 script_dir="$(cd "$(dirname "$script_path")" && pwd)"
 export PATH="${script_dir}${PATH:+:$PATH}"
 export MPLBACKEND=Agg
+export PYTHONUNBUFFERED=1
 
-exec "$python_executable" - "$script_dir" "$@" <<'PYEOF'
+exec "$python_executable" -u - "$script_dir" "$@" <<'PYEOF'
 import argparse
+import math
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
+class JobAbortedError(RuntimeError):
+    pass
+
+
+_ABORT_CHECK_DIR = None
+
+
+def check_aborted():
+    if _ABORT_CHECK_DIR and (_ABORT_CHECK_DIR / "RELION_JOB_ABORT_NOW").exists():
+        raise JobAbortedError("Job aborted by user (RELION_JOB_ABORT_NOW detected).")
+
+
+def parse_positive_float(raw, field_name):
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        val = float(s)
+    except ValueError:
+        raise ValueError(f"Invalid numeric value for {field_name}: {raw!r}")
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite value for {field_name}: {raw!r}")
+    return val if val > 0.0 else None
+
+
+def parse_int_or_default(raw, default_val, field_name):
+    s = str(raw if raw is not None else "").strip()
+    if not s:
+        return default_val
+    try:
+        return int(s)
+    except ValueError:
+        raise ValueError(f"Invalid integer value for {field_name}: {raw!r}")
+
+
 def run_cmd(cmd, env=None):
+    check_aborted()
     print("+", " ".join(str(c) for c in cmd), flush=True)
-    res = subprocess.run([str(c) for c in cmd], env=env)
-    if res.returncode != 0:
-        raise RuntimeError(f"Command failed with exit code {res.returncode}: {' '.join(str(c) for c in cmd)}")
+    proc = subprocess.Popen([str(c) for c in cmd], env=env, start_new_session=True)
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            break
+        if _ABORT_CHECK_DIR and (_ABORT_CHECK_DIR / "RELION_JOB_ABORT_NOW").exists():
+            print("[relion_neon_gui_tool] Abort requested (RELION_JOB_ABORT_NOW); terminating child process group...", flush=True)
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            deadline = time.monotonic() + 5.0
+            while proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.2)
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            raise JobAbortedError("Job aborted by user (RELION_JOB_ABORT_NOW detected).")
+        time.sleep(0.5)
+    if rc != 0:
+        raise RuntimeError(f"Command failed with exit code {rc}: {' '.join(str(c) for c in cmd)}")
 
 
 def write_output_nodes(out_dir: Path, nodes):
@@ -118,7 +183,8 @@ def main():
     ap = argparse.ArgumentParser(description="RELION-5 Neon GUI Tool Dispatcher", allow_abbrev=False)
     ap.add_argument("--tool", required=True,
                     choices=["posthoc_spisonet", "diag_orient", "rebalance",
-                             "diag_class3d", "diag_scale", "recovar", "csparc2star"])
+                             "diag_class3d", "diag_scale", "diag_ctf", "recovar", "csparc2star",
+                             "warp_mask_micrographs", "warp_import_polish", "warp_boxnet2_import"])
     ap.add_argument("--o", "--output", dest="out_dir", required=True)
     ap.add_argument("--j", "--threads", dest="threads", type=int, default=4)
     ap.add_argument("--pipeline_control", "--pipeline-control", dest="pipeline_control", nargs="?", const="", default="")
@@ -149,7 +215,30 @@ def main():
     ap.add_argument("--passthrough", nargs="?", const="", default="")
     ap.add_argument("--copy_alpha", nargs="?", const="No", default="No")
     ap.add_argument("--copy_anisomag", nargs="?", const="No", default="No")
+    ap.add_argument("--fit_planes", nargs="?", const="Yes", default="Yes")
+    ap.add_argument("--min_particles_per_mic", nargs="?", const="15", default="15")
+    ap.add_argument("--apix", nargs="?", const="-1", default="-1")
     ap.add_argument("--extra_args", nargs="?", const="", default="")
+    # Warp External preset options
+    ap.add_argument("--masks_star", nargs="?", const="", default="")
+    ap.add_argument("--mask_engine", nargs="?", const="boxnet3", default="boxnet3")
+    ap.add_argument("--feather_angst", nargs="?", const="40", default="40")
+    ap.add_argument("--fill_mode", nargs="?", const="mean", default="mean")
+    ap.add_argument("--max_mask_pct", nargs="?", const="95", default="95")
+    ap.add_argument("--warp_dir", nargs="?", const="", default="")
+    ap.add_argument("--movies_dir", nargs="?", const="", default="")
+    ap.add_argument("--dose_per_frame", nargs="?", const="1.0", default="1.0")
+    ap.add_argument("--bin_factor", nargs="?", const="1.0", default="1.0")
+    ap.add_argument("--pre_exposure", nargs="?", const="0.0", default="0.0")
+    ap.add_argument("--voltage", nargs="?", const="300", default="300")
+    ap.add_argument("--cs", nargs="?", const="2.7", default="2.7")
+    ap.add_argument("--gainref", nargs="?", const="", default="")
+    ap.add_argument("--import_dir", nargs="?", const="", default="")
+    ap.add_argument("--msi", nargs="?", const="", default="")
+    ap.add_argument("--url", nargs="?", const="", default="")
+    ap.add_argument("--target_dir", nargs="?", const="", default="")
+    ap.add_argument("--model_name", nargs="?", const="BoxNet2Mask_20180918", default="BoxNet2Mask_20180918")
+    ap.add_argument("--overwrite", nargs="?", const="No", default="No")
 
     try:
         args, unknown = ap.parse_known_args(argv)
@@ -169,6 +258,11 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     is_external = args.external_job or (len(out_dir.parts) >= 2 and out_dir.parts[-2] == "External")
+    global _ABORT_CHECK_DIR
+    abort_src = args.pipeline_control or os.environ.get("RELION_ABORT_CHECK_DIR", "") or (str(out_dir) if is_external else "")
+    _ABORT_CHECK_DIR = Path(abort_src) if abort_src else None
+    if _ABORT_CHECK_DIR:
+        os.environ["RELION_ABORT_CHECK_DIR"] = str(_ABORT_CHECK_DIR)
     extra = shlex.split(args.extra_args) if (args.extra_args and args.extra_args.strip()) else []
     extra.extend(unknown)
 
@@ -231,8 +325,9 @@ def main():
 
             pp_cmd = [pp_bin, "--i", dst_h1, "--i2", dst_h2, "--mask", mask,
                       "--o", out_dir / "spisonet_postprocess", "--auto_bfac", "--autob_lowres", "10"]
-            if args.angpix and float(args.angpix) > 0:
-                pp_cmd += ["--angpix", str(args.angpix)]
+            angpix_val = parse_positive_float(args.angpix, "--angpix")
+            if angpix_val is not None:
+                pp_cmd += ["--angpix", str(angpix_val)]
             run_cmd(pp_cmd, env=env)
             out_nodes = [
                 (str(dst_h1), "DensityMap.mrc.relion.halfmap"),
@@ -253,8 +348,9 @@ def main():
                 cmd += ["--mask", args.in_mask]
             if args.in_parts:
                 cmd += ["--particles", args.in_parts]
-            if args.angpix and float(args.angpix) > 0:
-                cmd += ["--apix", str(args.angpix)]
+            angpix_val = parse_positive_float(args.angpix, "--angpix")
+            if angpix_val is not None:
+                cmd += ["--apix", str(angpix_val)]
             if args.threads > 0:
                 cmd += ["--threads", str(args.threads)]
             cmd += extra
@@ -297,6 +393,26 @@ def main():
                 "--json", out_dir / "scale_diag.json", "--plot", out_dir / "scale_diag.png", *extra
             ])
 
+        elif args.tool == "diag_ctf":
+            if not args.in_parts:
+                raise ValueError("diag_ctf requires Input particles STAR (--in_parts).")
+            cmd = [
+                bin_dir / "relion_neon_diag", "ctf", "-i", args.in_parts,
+                "--json", out_dir / "ctf_diag.json", "--plot", out_dir / "ctf_diag.png",
+            ]
+            if str(args.fit_planes).strip().lower() in ("yes", "true", "1"):
+                min_ppm = max(3, parse_int_or_default(args.min_particles_per_mic, 15, "--min_particles_per_mic"))
+                cmd += ["--fit-planes", "--min-particles-per-mic", str(min_ppm)]
+            eff_apix = parse_positive_float(args.apix, "--apix")
+            if eff_apix is None:
+                eff_apix = parse_positive_float(args.angpix, "--angpix")
+            if eff_apix is not None:
+                cmd += ["--apix", str(eff_apix)]
+            if args.threads > 0:
+                cmd += ["--threads", str(args.threads)]
+            cmd += extra
+            run_cmd(cmd)
+
         elif args.tool == "recovar":
             if not args.in_parts:
                 raise ValueError("recovar requires Input particles STAR (--in_parts).")
@@ -332,10 +448,105 @@ def main():
             run_cmd(cmd)
             out_nodes = [(str(out_star), "ParticleGroupMetadata.star.relion")]
 
+        elif args.tool == "warp_mask_micrographs":
+            if not args.in_mics:
+                raise ValueError("warp_mask_micrographs requires Input micrographs STAR (--in_mics).")
+            cmd = [
+                bin_dir / "relion_warp", "mask-micrographs",
+                "--i", args.in_mics,
+                "--o", out_dir,
+                "--generate-if-missing",
+                "--mask-engine", args.mask_engine or "boxnet3",
+                "--feather_angst", str(args.feather_angst or "40"),
+                "--fill_mode", str(args.fill_mode or "mean"),
+                "--max_mask_pct", str(args.max_mask_pct or "95"),
+                "--workers", str(max(1, int(args.threads or 4))),
+            ]
+            if args.masks_star:
+                if str(args.masks_star).endswith(".star"):
+                    cmd += ["--masks_star", args.masks_star]
+                else:
+                    cmd += ["--mask_dir", args.masks_star]
+            if args.gpu:
+                cmd += ["--gpu", args.gpu]
+            cmd += extra
+            run_cmd(cmd)
+            out_nodes = [(str(out_dir / "masked_micrographs.star"), "MicrographGroupMetadata.star.relion")]
+
+        elif args.tool == "warp_import_polish":
+            if not args.warp_dir or not args.movies_dir:
+                raise ValueError("warp_import_polish requires --warp_dir and --movies_dir.")
+            angpix_val = parse_positive_float(args.angpix, "--angpix")
+            if angpix_val is None:
+                raise ValueError("warp_import_polish requires a positive --angpix (raw movie pixel size in A/px).")
+            dose_val = parse_positive_float(args.dose_per_frame, "--dose_per_frame")
+            if dose_val is None:
+                raise ValueError("warp_import_polish requires a positive --dose_per_frame (e-/A^2/frame).")
+            cmd = [
+                bin_dir / "relion_warp", "import-polish",
+                "--warp-dir", args.warp_dir,
+                "--movies-dir", args.movies_dir,
+                "--o", out_dir,
+                "--angpix", str(angpix_val),
+                "--dose-per-frame", str(dose_val),
+                "--bin-factor", str(args.bin_factor or "1.0"),
+                "--pre-exposure", str(args.pre_exposure or "0.0"),
+                "--voltage", str(args.voltage or "300"),
+                "--cs", str(args.cs or "2.7"),
+            ]
+            if args.gainref:
+                cmd += ["--gainref", args.gainref]
+            if args.in_parts:
+                cmd += ["--in-particles", args.in_parts]
+            cmd += extra
+            run_cmd(cmd)
+            out_nodes = [
+                (str(out_dir / "corrected_micrographs.star"), "MicrographGroupMetadata.star.relion.motioncorr"),
+                (str(out_dir / "micrographs_ctf.star"), "MicrographGroupMetadata.star.relion.ctf"),
+                (str(out_dir / "logfile.pdf"), "LogFile.pdf.relion.motioncorr"),
+            ]
+            if args.in_parts and (out_dir / "particles.star").is_file():
+                out_nodes.append((str(out_dir / "particles.star"), "ParticleGroupMetadata.star.relion"))
+
+        elif args.tool == "warp_boxnet2_import":
+            cmd = [
+                bin_dir / "relion_warp", "boxnet2-import",
+                "--model-name", str(args.model_name or "BoxNet2Mask_20180918"),
+            ]
+            if args.import_dir:
+                cmd += ["--import-dir", args.import_dir]
+            if args.msi:
+                cmd += ["--msi", args.msi]
+            if args.url:
+                cmd += ["--url", args.url]
+            if args.target_dir:
+                cmd += ["--target-dir", args.target_dir]
+            if str(args.overwrite).strip().lower() in ("yes", "true", "1"):
+                cmd.append("--overwrite")
+            cmd += extra
+            run_cmd(cmd)
+            out_nodes = []
+
         if is_external:
             write_output_nodes(out_dir, out_nodes)
             (out_dir / "RELION_JOB_EXIT_SUCCESS").write_text("SUCCESS\n")
+        elif args.pipeline_control:
+            pc_dir = Path(args.pipeline_control)
+            pc_dir.mkdir(parents=True, exist_ok=True)
+            (pc_dir / "RELION_JOB_EXIT_SUCCESS").write_text("SUCCESS\n")
         print(f"relion_neon_gui_tool ({args.tool}) completed cleanly -> {out_dir}", flush=True)
+    except JobAbortedError as exc:
+        print(f"[relion_neon_gui_tool] ({args.tool}) aborted: {exc}", flush=True)
+        abort_dir = Path(args.pipeline_control) if args.pipeline_control else (_ABORT_CHECK_DIR or out_dir)
+        if is_external or args.pipeline_control or _ABORT_CHECK_DIR:
+            abort_dir.mkdir(parents=True, exist_ok=True)
+            for stale in ("RELION_JOB_EXIT_SUCCESS", "RELION_JOB_EXIT_FAILURE"):
+                try:
+                    (abort_dir / stale).unlink()
+                except OSError:
+                    pass
+            (abort_dir / "RELION_JOB_EXIT_ABORTED").write_text("ABORTED\n")
+        sys.exit(2)
     except Exception as exc:
         print(f"ERROR in relion_neon_gui_tool ({args.tool}): {exc}", file=sys.stderr, flush=True)
         fail_dir = Path(args.pipeline_control) if args.pipeline_control else out_dir

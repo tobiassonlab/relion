@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits.h>
+#include <locale>
 #include <regex>
 #include <signal.h>
 #include <spawn.h>
@@ -156,12 +158,30 @@ bool hasShmSpace(const std::string &dir, uint64_t required_bytes)
 
 bool writeFloatBinaryFile(const std::string &path, const float *buf, size_t count)
 {
-	FILE *fp = std::fopen(path.c_str(), "wb");
-	if (fp == NULL)
+	int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+	if (fd < 0)
 		return false;
-	const size_t written = std::fwrite(buf, sizeof(float), count, fp);
-	const int close_rc = std::fclose(fp);
-	return (written == count && close_rc == 0);
+	const unsigned char *p = reinterpret_cast<const unsigned char*>(buf);
+	size_t remaining = count * sizeof(float);
+	while (remaining > 0)
+	{
+		ssize_t n = write(fd, p, remaining);
+		if (n < 0)
+		{
+			if (errno == EINTR) continue;
+			close(fd);
+			unlink(path.c_str());
+			return false;
+		}
+		p += (size_t)n;
+		remaining -= (size_t)n;
+	}
+	if (close(fd) != 0)
+	{
+		unlink(path.c_str());
+		return false;
+	}
+	return true;
 }
 
 bool readFloatBinaryFile(const std::string &path, float *buf, size_t count)
@@ -210,17 +230,107 @@ bool preallocateFile(const std::string &path, size_t bytes)
 	return ok;
 }
 
+// Async-signal-safe registry of active /dev/shm temp files so SIGTERM/SIGINT does not leak blobs.
+static const int kMaxActiveShmSlots = 32;
+static char g_active_shm_paths[kMaxActiveShmSlots][PATH_MAX];
+static std::atomic<int> g_active_shm_state[kMaxActiveShmSlots]; // 0=free, 1=writing, 2=active
+static_assert(std::atomic<int>::is_always_lock_free, "atomic<int> must be lock-free for signal safety");
+static std::atomic<bool> g_blush_sig_installed{false};
+static struct sigaction g_blush_prev_sigterm;
+static struct sigaction g_blush_prev_sigint;
+static std::atomic<bool> g_blush_has_prev_sigterm{false};
+static std::atomic<bool> g_blush_has_prev_sigint{false};
+
+void blushShmSignalHandler(int sig)
+{
+	for (int i = 0; i < kMaxActiveShmSlots; i++)
+	{
+		if (g_active_shm_state[i].load(std::memory_order_acquire) == 2 && g_active_shm_paths[i][0] != '\0')
+			unlink(g_active_shm_paths[i]);
+	}
+	const struct sigaction *prev = NULL;
+	if (sig == SIGTERM && g_blush_has_prev_sigterm.load(std::memory_order_acquire))
+		prev = &g_blush_prev_sigterm;
+	else if (sig == SIGINT && g_blush_has_prev_sigint.load(std::memory_order_acquire))
+		prev = &g_blush_prev_sigint;
+
+	if (prev != NULL && !(!(prev->sa_flags & SA_SIGINFO) && prev->sa_handler == blushShmSignalHandler))
+		sigaction(sig, prev, NULL);
+	else
+		std::signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+void installBlushShmSignalHandlers()
+{
+	if (!g_blush_sig_installed.exchange(true, std::memory_order_acq_rel))
+	{
+		auto installOne = [](int sig, struct sigaction &prev_out, std::atomic<bool> &has_prev) {
+			struct sigaction prev;
+			std::memset(&prev, 0, sizeof(prev));
+			if (sigaction(sig, NULL, &prev) == 0)
+			{
+				if (!(prev.sa_flags & SA_SIGINFO) && prev.sa_handler == SIG_IGN)
+					return; // Preserve SIG_IGN (e.g. nohup)
+				prev_out = prev;
+				has_prev.store(true, std::memory_order_release);
+			}
+			struct sigaction sa;
+			std::memset(&sa, 0, sizeof(sa));
+			sa.sa_handler = blushShmSignalHandler;
+			sigemptyset(&sa.sa_mask);
+			sa.sa_flags = SA_RESETHAND;
+			sigaction(sig, &sa, NULL);
+		};
+		installOne(SIGTERM, g_blush_prev_sigterm, g_blush_has_prev_sigterm);
+		installOne(SIGINT, g_blush_prev_sigint, g_blush_has_prev_sigint);
+	}
+}
+
 struct ShmFileCleanupGuard
 {
 	std::vector<std::string> paths;
-	~ShmFileCleanupGuard()
+	std::vector<int> slots;
+
+	void registerPath(const std::string &p)
 	{
+		if (p.empty()) return;
+		paths.push_back(p);
+		installBlushShmSignalHandlers();
+		if (p.size() < PATH_MAX)
+		{
+			for (int i = 0; i < kMaxActiveShmSlots; i++)
+			{
+				int expected = 0;
+				if (g_active_shm_state[i].compare_exchange_strong(expected, 1, std::memory_order_acq_rel))
+				{
+					std::memcpy(g_active_shm_paths[i], p.c_str(), p.size() + 1);
+					g_active_shm_state[i].store(2, std::memory_order_release);
+					slots.push_back(i);
+					break;
+				}
+			}
+		}
+	}
+
+	void clearAll()
+	{
+		// Unlink files before releasing signal-handler slots so SIGTERM cannot leak paths in between.
 		for (size_t i = 0; i < paths.size(); i++)
 		{
 			if (!paths[i].empty())
 				unlink(paths[i].c_str());
 		}
+		paths.clear();
+		for (size_t i = 0; i < slots.size(); i++)
+		{
+			int idx = slots[i];
+			g_active_shm_state[idx].store(0, std::memory_order_release);
+		}
+		slots.clear();
 	}
+
+	~ShmFileCleanupGuard() { clearAll(); }
 };
 
 } // anonymous namespace
@@ -232,7 +342,7 @@ BlushDaemonClient& BlushDaemonClient::instance()
 }
 
 BlushDaemonClient::BlushDaemonClient()
-	: active(false), is_owner(false), child_pid(-1)
+	: active(false), is_owner(false), child_pid(-1), num_workers(1)
 {}
 
 BlushDaemonClient::~BlushDaemonClient()
@@ -482,7 +592,22 @@ bool BlushDaemonClient::ping()
 	std::string resp, err;
 	if (!sendRequest("{\"cmd\":\"ping\"}\n", resp, err))
 		return false;
-	return responseIsOk(resp, err);
+	if (!responseIsOk(resp, err))
+		return false;
+	num_workers = 1;
+	const size_t pos = resp.find("\"num_workers\"");
+	if (pos != std::string::npos)
+	{
+		const size_t colon = resp.find(':', pos);
+		if (colon != std::string::npos)
+		{
+			char *endp = NULL;
+			long v = std::strtol(resp.c_str() + colon + 1, &endp, 10);
+			if (endp != resp.c_str() + colon + 1 && v >= 1 && v <= 64)
+				num_workers = (int)v;
+		}
+	}
+	return true;
 }
 
 bool BlushDaemonClient::runStarFile(const std::string &star_file, const std::string &blush_args, std::string &err_out)
@@ -531,17 +656,17 @@ bool BlushDaemonClient::runStarFileWithShmOut(
 			std::ostringstream prefix;
 			prefix << shm_dir << "/rblush_so_" << (unsigned long)getuid() << "_" << (long)getpid() << "_" << id << ".bin";
 			p_out = prefix.str();
-			cleanup.paths.push_back(p_out);
+			cleanup.registerPath(p_out);
 			if (!preallocateFile(p_out, out_bytes))
 			{
-				unlink(p_out.c_str());
-				cleanup.paths.clear();
+				cleanup.clearAll();
 				p_out.clear();
 			}
 		}
 	}
 
 	std::ostringstream oss;
+	oss.imbue(std::locale::classic());
 	oss << "{\"cmd\":\"run\""
 	    << ",\"star_file\":\"" << jsonEscape(star_file) << "\""
 	    << ",\"cwd\":\"" << jsonEscape(getCurrentWorkingDir()) << "\""
@@ -679,7 +804,10 @@ bool BlushDaemonClient::runCompactShm(
 	const std::string p_out = prefix.str() + "_o.bin";
 
 	ShmFileCleanupGuard cleanup;
-	cleanup.paths = { p_real, p_imag, p_weight, p_out };
+	cleanup.registerPath(p_real);
+	cleanup.registerPath(p_imag);
+	cleanup.registerPath(p_weight);
+	cleanup.registerPath(p_out);
 
 	if (!writeFloatBinaryFile(p_real, buf_real.data(), compact_elems) ||
 	    !writeFloatBinaryFile(p_imag, buf_imag.data(), compact_elems) ||
@@ -744,7 +872,12 @@ bool BlushDaemonClient::runCompactShm(
 		mode = "classification";
 
 	std::ostringstream req;
+	req.imbue(std::locale::classic());
 	req << std::setprecision(15);
+	const double safe_pad = std::isfinite((double)padding_factor) ? (double)padding_factor : 2.0;
+	const double safe_px  = std::isfinite((double)pixel_size) ? (double)pixel_size : 1.0;
+	const double safe_dia = std::isfinite((double)particle_diameter) ? (double)particle_diameter : 0.0;
+	const double safe_fud = std::isfinite((double)tau2_fudge) ? (double)tau2_fudge : 1.0;
 	req << "{\"cmd\":\"run\""
 	    << ",\"cwd\":\"" << jsonEscape(getCurrentWorkingDir()) << "\""
 	    << ",\"args\":\"" << jsonEscape(blush_args) << "\""
@@ -757,10 +890,10 @@ bool BlushDaemonClient::runCompactShm(
 	    << ",\"padded_dim\":" << padoridim
 	    << ",\"original_size\":" << ori_size
 	    << ",\"current_size\":" << (2 * r_max)
-	    << ",\"padding\":" << padding_factor
-	    << ",\"pixel_size\":" << pixel_size
-	    << ",\"particle_diameter\":" << particle_diameter
-	    << ",\"fudge\":" << tau2_fudge
+	    << ",\"padding\":" << safe_pad
+	    << ",\"pixel_size\":" << safe_px
+	    << ",\"particle_diameter\":" << safe_dia
+	    << ",\"fudge\":" << safe_fud
 	    << ",\"output_path\":\"" << jsonEscape(fn_recons) << "\""
 	    << ",\"log_path\":\"" << jsonEscape(log_path) << "\""
 	    << ",\"volume_id\":" << volume_id

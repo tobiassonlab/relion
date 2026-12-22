@@ -31,6 +31,7 @@ fi
 if [ -n "$topaz_source_dir" ] && [ -d "$topaz_source_dir" ]; then
     export PYTHONPATH="${topaz_source_dir}${PYTHONPATH:+:$PYTHONPATH}"
 fi
+export PYTHONUNBUFFERED=1
 
 # Support persistent daemon mode via --daemon: MUST exec Python directly so PR_SET_PDEATHSIG,
 # ppid watchdog, child_pid ownership, and SIGTERM/SIGKILL target the Python daemon (not bash).

@@ -6,6 +6,7 @@
 #include <ctime>
 #include <vector>
 #include <memory>
+#include <atomic>
 #include <iostream>
 #include <atomic>
 #include <cstdlib>
@@ -93,6 +94,102 @@ size_t MlDeviceBundle::checkFixedSizedObjects(int shares)
 	//size_t BytesNeeded = ((float)shares)*margin*2.5*sizeof(XFLOAT)*pow((baseMLO->mymodel.ori_size*baseMLO->mymodel.padding_factor),3);
 
 	return(BoxLimit);
+}
+
+static unsigned computeDesiredProjectorCount(
+		MlOptimiser *baseMLO,
+		const std::vector<AccProjector> &projectors,
+		const std::vector<AccBackprojector> *backprojectors,
+		bool use_direct_size,
+		int direct_current_size)
+{
+	const unsigned total_ppref = (unsigned)baseMLO->mymodel.PPref.size();
+	if (baseMLO->mymodel.nr_bodies <= 1)
+		return total_ppref;
+	const unsigned base_bodies = std::min((unsigned)baseMLO->mymodel.nr_bodies, total_ppref);
+#ifndef RELION_CUDA_FLOAT2_TEX
+	(void)projectors;
+	(void)backprojectors;
+	(void)use_direct_size;
+	(void)direct_current_size;
+	return base_bodies;
+#else
+	if (total_ppref <= base_bodies || getMultibodyGpuOptMode() <= 0)
+		return base_bodies;
+
+	// Upload overlap-masked projectors too (enabling 100% GPU I72_GPU subtraction) when VRAM allows
+	// >= 1 GiB headroom after ALL incremental projector (base + overlap) and backprojector growth.
+	size_t extra_bytes = 0;
+	for (unsigned imodel = 0; imodel < total_ppref; imodel++)
+	{
+		size_t need_vox = 0;
+		if (use_direct_size)
+		{
+			const int ori_size = baseMLO->mymodel.PPref[imodel].ori_size;
+			const float pf_in = baseMLO->mymodel.PPref[imodel].padding_factor;
+			int padoridim = ROUND(pf_in * ori_size);
+			padoridim += padoridim % 2;
+			const float eff_pf = (float)padoridim / (float)ori_size;
+			int r_max = (direct_current_size < 0) ? (ori_size / 2) : (direct_current_size / 2);
+			r_max = XMIPP_MIN(r_max, ori_size / 2);
+			const int pad_size = 2 * (ROUND(eff_pf * r_max) + 1) + 1;
+			need_vox = (size_t)(pad_size / 2 + 1) * (size_t)pad_size * (size_t)pad_size;
+		}
+		else
+		{
+			need_vox = (size_t)baseMLO->mymodel.PPref[imodel].data.xdim *
+			           (size_t)baseMLO->mymodel.PPref[imodel].data.ydim *
+			           (size_t)baseMLO->mymodel.PPref[imodel].data.zdim;
+		}
+		const size_t cur_vox = (imodel < projectors.size()) ? projectors[imodel].getMdlXYZ() : 0;
+		if (need_vox > cur_vox)
+			extra_bytes += (need_vox - cur_vox) * sizeof(float2);
+	}
+	if (backprojectors != NULL)
+	{
+		const unsigned nr_bproj = (unsigned)baseMLO->wsum_model.BPref.size();
+#ifndef ACC_DOUBLE_PRECISION
+		const bool allow_compact = (bpCompactMode() >= 1 &&
+		                            baseMLO->mymodel.data_dim != 3 &&
+		                            baseMLO->mymodel.ref_dim == 3);
+#endif
+		for (unsigned ib = 0; ib < nr_bproj; ib++)
+		{
+			const auto &bpr = baseMLO->wsum_model.BPref[ib];
+			const int bpr_z = std::max(1, (int)bpr.data.zdim);
+			size_t need_bp = (size_t)bpr.data.xdim *
+			                 (size_t)bpr.data.ydim *
+			                 (size_t)bpr_z;
+#ifndef ACC_DOUBLE_PRECISION
+			if (allow_compact)
+			{
+				const bpcompact::BpCompactPlan plan = bpcompact::buildBpCompactPlan(
+						(int)bpr.data.xdim, (int)bpr.data.ydim, bpr_z,
+						(int)bpr.data.yinit, (int)bpr.data.zinit,
+						(int)bpr.r_max, (double)bpr.padding_factor);
+				if (plan.eligible)
+					need_bp = plan.compact_xyz;
+			}
+#endif
+			const size_t cur_bp = (ib < backprojectors->size() && (*backprojectors)[ib].d_mdlReal != NULL)
+			                      ? (*backprojectors)[ib].deviceVoxelCount() : 0;
+			if (need_bp > cur_bp)
+				extra_bytes += (need_bp - cur_bp) * (size_t)(3 * sizeof(XFLOAT));
+		}
+	}
+	size_t free_mem = 0, total_mem = 0;
+	if (cudaMemGetInfo(&free_mem, &total_mem) == cudaSuccess)
+	{
+		const size_t reserve_bytes = (size_t)1024 * 1024 * 1024; // keep >= 1 GiB VRAM headroom
+		if (free_mem > reserve_bytes && (free_mem - reserve_bytes) > extra_bytes)
+			return total_ppref;
+	}
+	else
+	{
+		cudaGetLastError();
+	}
+	return base_bodies;
+#endif
 }
 #ifdef RELION_CUDA_FLOAT2_TEX
 void MlDeviceBundle::clearLayered2DProjector()
@@ -239,9 +336,11 @@ void MlDeviceBundle::prepareProjectorTexturesForDirectUpload(int current_size, s
 {
 	HANDLE_ERROR(cudaSetDevice(device_id));
 	a2ReleaseCache();
-	unsigned nr_proj = (baseMLO->mymodel.nr_bodies > 1)
+	// I103 on (default): body projectors only; the overlap variants go to the device as I103 compact copies
+	// (i103UploadOverlap). RELION_I103_OVERLAP_UPLOAD=0: Neon's choice (overlap textures too when VRAM allows).
+	unsigned nr_proj = (i103Mode() != 0 && baseMLO->mymodel.nr_bodies > 1)
 			? std::min((unsigned)baseMLO->mymodel.nr_bodies, (unsigned)baseMLO->mymodel.PPref.size())
-			: (unsigned)baseMLO->mymodel.PPref.size();
+			: computeDesiredProjectorCount(baseMLO, projectors, &backprojectors, true, current_size);
 
 	if (projectors.size() != nr_proj)
 		projectors.resize(nr_proj);
@@ -733,8 +832,13 @@ void MlDeviceBundle::i103UploadOverlap(int threads)
 
 void MlDeviceBundle::uploadProjectors(const std::vector<bool> *skip_direct_uploaded)
 {
+	HANDLE_ERROR(cudaSetDevice(device_id));
 	a2_2dReleaseCache();
-	unsigned nr_proj = i103ProjectorCount();
+	// One mechanism puts the multi-body overlap projectors on the device: I103 (RELION_I103_OVERLAP_UPLOAD=1, default:
+	// compact copies after the post-setup barrier; 2/3: full textures sized by i103ProjectorCount) or, with
+	// RELION_I103_OVERLAP_UPLOAD=0, Neon's full-texture upload when VRAM allows (computeDesiredProjectorCount).
+	unsigned nr_proj = (i103Mode() != 0) ? i103ProjectorCount()
+	                                     : computeDesiredProjectorCount(baseMLO, projectors, &backprojectors, false, -1);
 
 	if (projectors.size() != nr_proj)
 		projectors.resize(nr_proj);
@@ -848,9 +952,12 @@ void MlDeviceBundle::setupFixedSizedObjects()
 
 	uploadProjectors(NULL);
 
+	const bool allow_compact = (baseMLO->mymodel.data_dim != 3 &&
+	                            baseMLO->mymodel.ref_dim == 3);
 	for (unsigned imodel = 0; imodel < nr_bproj; imodel++)
 	{
 		backprojectors[imodel].setInnerBprojCountHint((int)nr_bproj);
+		backprojectors[imodel].setCompactAllowed(allow_compact);
 		backprojectors[imodel].setMdlDim(
 				baseMLO->wsum_model.BPref[imodel].data.xdim,
 				baseMLO->wsum_model.BPref[imodel].data.ydim,
@@ -1027,7 +1134,8 @@ void MlDeviceBundle::prepareForNextIteration(const std::vector<bool> *uploaded_g
 			{
 				if (backprojectors[imodel].mdlX != baseMLO->wsum_model.BPref[imodel].data.xdim ||
 				    backprojectors[imodel].mdlY != baseMLO->wsum_model.BPref[imodel].data.ydim ||
-				    backprojectors[imodel].mdlZ != std::max(1, (int)baseMLO->wsum_model.BPref[imodel].data.zdim))
+				    backprojectors[imodel].mdlZ != std::max(1, (int)baseMLO->wsum_model.BPref[imodel].data.zdim) ||
+				    backprojectors[imodel].maxR != baseMLO->wsum_model.BPref[imodel].r_max)
 				{
 					any_dim_changed = true;
 					break;
@@ -1044,11 +1152,18 @@ void MlDeviceBundle::prepareForNextIteration(const std::vector<bool> *uploaded_g
 	if (backprojectors.size() != nr_bproj)
 		backprojectors.resize(nr_bproj);
 
+	const bool allow_compact = (baseMLO->mymodel.data_dim != 3 &&
+	                            baseMLO->mymodel.ref_dim == 3);
 	for (unsigned imodel = 0; imodel < nr_bproj; imodel++)
 	{
 		const XFLOAT *prev_mdl_real = backprojectors[imodel].d_mdlReal;
 		const size_t prev_xyz = backprojectors[imodel].mdlXYZ;
+		const int prev_maxR = backprojectors[imodel].maxR;
+#ifndef ACC_DOUBLE_PRECISION
+		const size_t prev_compact_xyz = backprojectors[imodel].compactXYZ;
+#endif
 		backprojectors[imodel].setInnerBprojCountHint((int)nr_bproj);
+		backprojectors[imodel].setCompactAllowed(allow_compact);
 		backprojectors[imodel].setMdlDim(
 				baseMLO->wsum_model.BPref[imodel].data.xdim,
 				baseMLO->wsum_model.BPref[imodel].data.ydim,
@@ -1057,7 +1172,14 @@ void MlDeviceBundle::prepareForNextIteration(const std::vector<bool> *uploaded_g
 				baseMLO->wsum_model.BPref[imodel].data.zinit,
 				baseMLO->wsum_model.BPref[imodel].r_max,
 				baseMLO->wsum_model.BPref[imodel].padding_factor);
-		const bool dim_changed = (prev_mdl_real == NULL) || (prev_mdl_real != backprojectors[imodel].d_mdlReal) || (prev_xyz != backprojectors[imodel].mdlXYZ);
+		const bool dim_changed = (prev_mdl_real == NULL) ||
+		                         (prev_mdl_real != backprojectors[imodel].d_mdlReal) ||
+		                         (prev_xyz != backprojectors[imodel].mdlXYZ) ||
+		                         (prev_maxR != backprojectors[imodel].maxR)
+#ifndef ACC_DOUBLE_PRECISION
+		                         || (prev_compact_xyz != backprojectors[imodel].compactXYZ)
+#endif
+		                         ;
 		if (dim_changed || backprojectors[imodel].d_mdlReal == NULL)
 			backprojectors[imodel].initMdl();
 		else
@@ -1144,7 +1266,7 @@ void MlOptimiserCuda::refreshForNextIteration()
 	{
 		resetData();
 	}
-	else
+	else if (getVdamPipeOptMode() == 0 || !baseMLO->persist_gpu_bundles)
 	{
 		transformer1.clear();
 		transformer2.clear();
@@ -1320,44 +1442,267 @@ struct SkipAlignOgCache
 	}
 };
 
+struct SkipAlignChunkSlot
+{
+	AccPtr<XFLOAT> b_Fimg_r;
+	AccPtr<XFLOAT> b_Fimg_i;
+	AccPtr<XFLOAT> b_Fimg_nm_r;
+	AccPtr<XFLOAT> b_Fimg_nm_i;
+	AccPtr<XFLOAT> b_Fctf;
+	AccPtr<XFLOAT> b_eulers;
+	AccPtr<XFLOAT> b_shift_x;
+	AccPtr<XFLOAT> b_shift_y;
+	AccPtr<int> b_iclass_min;
+	AccPtr<int> b_iclass_max;
+	AccPtr<XFLOAT> b_scale_raw;
+	AccPtr<XFLOAT> b_scale_clamped;
+	AccPtr<double> b_diff2;
+	AccPtr<XFLOAT> b_norm_weights;
+	AccPtr<double> b_wsum_sigma2;
+	AccPtr<double> b_norm_corr;
+	AccPtr<double> b_XA;
+	AccPtr<double> b_AA;
+
+	// GPU 2D prep staging buffers
+	AccPtr<XFLOAT> b_raw_in;
+	AccPtr<XFLOAT> d_work_real;
+	AccPtr<ACCCOMPLEX> d_work_fft;
+	AccPtr<SkipAlignPrepMeta> b_prep_meta;
+	AccPtr<double> b_highres_Xi2;
+	AccPtr<double> b_highres_sigma2;
+	AccPtr<double> b_wsum_ctf2;
+
+	void allocate(
+			CudaCustomAllocator *allocator,
+			cudaStream_t stream,
+			int B_max,
+			int K,
+			int imgSize,
+			int nr_shells,
+			int fullY,
+			int imgY,
+			size_t full_pix,
+			size_t full_fft_sz,
+			int full_shells,
+			bool chunk_gpu_prep,
+			bool do_ctf,
+			bool do_scale,
+			bool need_xa_aa,
+			bool ctf_premultiplied)
+	{
+		AccPtrFactory pf(allocator, stream);
+		b_Fimg_r = pf.make<XFLOAT>((size_t)B_max * (size_t)imgSize);
+		b_Fimg_i = pf.make<XFLOAT>((size_t)B_max * (size_t)imgSize);
+		b_Fimg_nm_r = pf.make<XFLOAT>((size_t)B_max * (size_t)imgSize);
+		b_Fimg_nm_i = pf.make<XFLOAT>((size_t)B_max * (size_t)imgSize);
+		b_Fctf = pf.make<XFLOAT>(do_ctf ? ((size_t)B_max * (size_t)imgSize) : (size_t)1);
+		b_eulers = pf.make<XFLOAT>((size_t)B_max * 6ULL);
+		b_shift_x = pf.make<XFLOAT>((size_t)B_max);
+		b_shift_y = pf.make<XFLOAT>((size_t)B_max);
+		b_iclass_min = pf.make<int>((size_t)B_max);
+		b_iclass_max = pf.make<int>((size_t)B_max);
+		b_scale_raw = pf.make<XFLOAT>(do_scale ? (size_t)B_max : (size_t)1);
+		b_scale_clamped = pf.make<XFLOAT>(do_scale ? (size_t)B_max : (size_t)1);
+		b_diff2 = pf.make<double>((size_t)B_max * (size_t)K);
+		b_norm_weights = pf.make<XFLOAT>((size_t)B_max * (size_t)K);
+		b_wsum_sigma2 = pf.make<double>((size_t)nr_shells);
+		b_norm_corr = pf.make<double>((size_t)B_max);
+		b_XA = pf.make<double>(need_xa_aa ? (size_t)B_max : (size_t)1);
+		b_AA = pf.make<double>(need_xa_aa ? (size_t)B_max : (size_t)1);
+
+		b_raw_in = pf.make<XFLOAT>(chunk_gpu_prep ? ((size_t)B_max * full_pix) : (size_t)1);
+		d_work_real = pf.make<XFLOAT>(chunk_gpu_prep ? ((size_t)B_max * full_pix) : (size_t)1);
+		d_work_fft = pf.make<ACCCOMPLEX>(chunk_gpu_prep ? ((size_t)B_max * full_fft_sz) : (size_t)1);
+		b_prep_meta = pf.make<SkipAlignPrepMeta>(chunk_gpu_prep ? (size_t)B_max : (size_t)1);
+		b_highres_Xi2 = pf.make<double>((chunk_gpu_prep && imgY < fullY) ? (size_t)B_max : (size_t)1);
+		b_highres_sigma2 = pf.make<double>((chunk_gpu_prep && imgY < fullY) ? (size_t)full_shells : (size_t)1);
+		b_wsum_ctf2 = pf.make<double>((chunk_gpu_prep && do_ctf && ctf_premultiplied) ? (size_t)nr_shells : (size_t)1);
+
+		if (chunk_gpu_prep)
+		{
+			b_Fimg_r.deviceAlloc();
+			b_Fimg_i.deviceAlloc();
+			b_Fimg_nm_r.deviceAlloc();
+			b_Fimg_nm_i.deviceAlloc();
+			if (do_ctf) b_Fctf.deviceAlloc();
+			b_raw_in.allAlloc();
+			d_work_real.deviceAlloc();
+			d_work_fft.deviceAlloc();
+			b_prep_meta.allAlloc();
+			DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_work_real.getDevicePtr(), 0, (size_t)B_max * full_pix * sizeof(XFLOAT), stream));
+			if (imgY < fullY)
+			{
+				b_highres_Xi2.allAlloc();
+				b_highres_sigma2.allAlloc();
+			}
+			if (do_ctf && ctf_premultiplied)
+				b_wsum_ctf2.allAlloc();
+		}
+		else
+		{
+			b_Fimg_r.allAlloc();
+			b_Fimg_i.allAlloc();
+			b_Fimg_nm_r.allAlloc();
+			b_Fimg_nm_i.allAlloc();
+			if (do_ctf) b_Fctf.allAlloc();
+			b_shift_x.allAlloc();
+			b_shift_y.allAlloc();
+		}
+		b_eulers.allAlloc();
+		b_iclass_min.allAlloc();
+		b_iclass_max.allAlloc();
+		if (do_scale) { b_scale_raw.allAlloc(); b_scale_clamped.allAlloc(); }
+		b_diff2.allAlloc();
+		b_norm_weights.allAlloc();
+		b_wsum_sigma2.allAlloc();
+		b_norm_corr.allAlloc();
+		if (need_xa_aa) { b_XA.allAlloc(); b_AA.allAlloc(); }
+	}
+
+	void clear()
+	{
+		b_Fimg_r.freeIfSet();
+		b_Fimg_i.freeIfSet();
+		b_Fimg_nm_r.freeIfSet();
+		b_Fimg_nm_i.freeIfSet();
+		b_Fctf.freeIfSet();
+		b_eulers.freeIfSet();
+		b_shift_x.freeIfSet();
+		b_shift_y.freeIfSet();
+		b_iclass_min.freeIfSet();
+		b_iclass_max.freeIfSet();
+		b_scale_raw.freeIfSet();
+		b_scale_clamped.freeIfSet();
+		b_diff2.freeIfSet();
+		b_norm_weights.freeIfSet();
+		b_wsum_sigma2.freeIfSet();
+		b_norm_corr.freeIfSet();
+		b_XA.freeIfSet();
+		b_AA.freeIfSet();
+		b_raw_in.freeIfSet();
+		d_work_real.freeIfSet();
+		d_work_fft.freeIfSet();
+		b_prep_meta.freeIfSet();
+		b_highres_Xi2.freeIfSet();
+		b_highres_sigma2.freeIfSet();
+		b_wsum_ctf2.freeIfSet();
+	}
+};
+
 struct SkipAlignGpuCache
 {
+	static constexpr int kMaxSlots = 2;
 	int device_id = -1;
 	std::map<int, std::unique_ptr<SkipAlignOgCache> > og_caches;
 
-	bool has_fft_plan = false;
-	cufftHandle fft_plan = 0;
-	int fft_fullY = 0;
-	int fft_B = 0;
-	cudaStream_t fft_stream = NULL;
-	AccPtr<char> fft_work;
+	cudaStream_t streams[kMaxSlots] = {NULL, NULL};
+	cudaEvent_t ev_diff2[kMaxSlots] = {NULL, NULL};
+	cudaEvent_t ev_bp_done[kMaxSlots] = {NULL, NULL};
+	cudaEvent_t ev_done[kMaxSlots] = {NULL, NULL};
 
-	void destroyFftPlan()
+	bool has_fft_plan[kMaxSlots] = {false, false};
+	cufftHandle fft_plan[kMaxSlots] = {0, 0};
+	int fft_fullY[kMaxSlots] = {0, 0};
+	int fft_B[kMaxSlots] = {0, 0};
+	cudaStream_t fft_stream[kMaxSlots] = {NULL, NULL};
+	AccPtr<char> fft_work[kMaxSlots];
+
+	bool ensureSlotSyncObjects(int s)
 	{
-		if (has_fft_plan)
+		if (s < 0 || s >= kMaxSlots)
+			return false;
+		if (streams[s] == NULL)
 		{
-			if (fft_stream != NULL && fft_stream != cudaStreamPerThread && fft_stream != cudaStreamLegacy)
-				cudaStreamSynchronize(fft_stream);
-			else
-				cudaDeviceSynchronize();
-			cufftDestroy(fft_plan);
-			has_fft_plan = false;
+			if (cudaStreamCreateWithFlags(&streams[s], cudaStreamNonBlocking) != cudaSuccess)
+			{
+				cudaGetLastError();
+				streams[s] = NULL;
+				return false;
+			}
 		}
-		fft_work.freeIfSet();
-		fft_fullY = 0;
-		fft_B = 0;
-		fft_stream = NULL;
+		if (ev_diff2[s] == NULL)
+		{
+			if (cudaEventCreateWithFlags(&ev_diff2[s], cudaEventDisableTiming) != cudaSuccess)
+			{
+				cudaGetLastError();
+				ev_diff2[s] = NULL;
+				return false;
+			}
+		}
+		if (ev_bp_done[s] == NULL)
+		{
+			if (cudaEventCreateWithFlags(&ev_bp_done[s], cudaEventDisableTiming) != cudaSuccess)
+			{
+				cudaGetLastError();
+				ev_bp_done[s] = NULL;
+				return false;
+			}
+		}
+		if (ev_done[s] == NULL)
+		{
+			if (cudaEventCreateWithFlags(&ev_done[s], cudaEventDisableTiming) != cudaSuccess)
+			{
+				cudaGetLastError();
+				ev_done[s] = NULL;
+				return false;
+			}
+		}
+		return true;
 	}
 
-	bool ensureFftPlan(int fullY, int B_batch, CudaCustomAllocator *allocator, cudaStream_t stream)
+	void destroySlotSyncObjects(int s)
 	{
-		if (has_fft_plan && fft_fullY == fullY && fft_B == B_batch)
+		if (s < 0 || s >= kMaxSlots)
+			return;
+		if (streams[s] != NULL)
 		{
-			cufftSetStream(fft_plan, stream);
-			fft_stream = stream;
+			cudaStreamSynchronize(streams[s]);
+			cudaStreamDestroy(streams[s]);
+			streams[s] = NULL;
+		}
+		if (ev_diff2[s] != NULL) { cudaEventDestroy(ev_diff2[s]); ev_diff2[s] = NULL; }
+		if (ev_bp_done[s] != NULL) { cudaEventDestroy(ev_bp_done[s]); ev_bp_done[s] = NULL; }
+		if (ev_done[s] != NULL) { cudaEventDestroy(ev_done[s]); ev_done[s] = NULL; }
+		cudaGetLastError();
+	}
+
+	void destroyFftPlan(int s)
+	{
+		if (s < 0 || s >= kMaxSlots)
+			return;
+		if (has_fft_plan[s])
+		{
+			if (fft_stream[s] != NULL && fft_stream[s] != cudaStreamPerThread && fft_stream[s] != cudaStreamLegacy)
+				cudaStreamSynchronize(fft_stream[s]);
+			else
+				cudaDeviceSynchronize();
+			cufftDestroy(fft_plan[s]);
+			has_fft_plan[s] = false;
+		}
+		fft_work[s].freeIfSet();
+		fft_fullY[s] = 0;
+		fft_B[s] = 0;
+		fft_stream[s] = NULL;
+	}
+
+	bool ensureFftPlan(
+			int s,
+			int fullY,
+			int B_batch,
+			CudaCustomAllocator *allocator,
+			cudaStream_t stream,
+			size_t max_ws_bytes = 0,
+			size_t min_free_reserve = 0)
+	{
+		if (s < 0 || s >= kMaxSlots)
+			return false;
+		if (has_fft_plan[s] && fft_fullY[s] == fullY && fft_B[s] == B_batch)
+		{
+			cufftSetStream(fft_plan[s], stream);
+			fft_stream[s] = stream;
 			return true;
 		}
-		destroyFftPlan();
+		destroyFftPlan(s);
 
 		int n[2] = {fullY, fullY};
 		const int fullX = fullY / 2 + 1;
@@ -1369,33 +1714,59 @@ struct SkipAlignGpuCache
 #else
 		const cufftType fft_type = CUFFT_R2C;
 #endif
-		if (cufftCreate(&fft_plan) != CUFFT_SUCCESS)
+		if (cufftCreate(&fft_plan[s]) != CUFFT_SUCCESS)
 			return false;
-		has_fft_plan = true;
-		if (cufftSetAutoAllocation(fft_plan, 0) != CUFFT_SUCCESS ||
-			cufftMakePlanMany(fft_plan, 2, n,
+		has_fft_plan[s] = true;
+		if (cufftSetAutoAllocation(fft_plan[s], 0) != CUFFT_SUCCESS ||
+			cufftMakePlanMany(fft_plan[s], 2, n,
 			                  inembed, 1, fullY * fullY,
 			                  onembed, 1, fullY * fullX,
 			                  fft_type, B_batch, &ws_sz) != CUFFT_SUCCESS)
 		{
-			destroyFftPlan();
+			destroyFftPlan(s);
 			return false;
 		}
 		if (ws_sz > 0)
 		{
-			AccPtrFactory pf(allocator, stream);
-			fft_work = pf.make<char>(ws_sz);
-			fft_work.deviceAlloc();
-			if (cufftSetWorkArea(fft_plan, fft_work.getDevicePtr()) != CUFFT_SUCCESS)
+			if (max_ws_bytes > 0 && ws_sz > max_ws_bytes)
 			{
-				destroyFftPlan();
+				destroyFftPlan(s);
+				return false;
+			}
+			if (min_free_reserve > 0)
+			{
+				size_t free_b = 0, total_b = 0;
+				if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < ws_sz + min_free_reserve)
+				{
+					cudaGetLastError();
+					destroyFftPlan(s);
+					return false;
+				}
+			}
+			try
+			{
+				// Use cudaStreamPerThread so H8TCache never retains a SkipAlignGpuCache stream
+				// handle past destroySlotSyncObjects(); destroyFftPlan() syncs fft_stream[s] first.
+				AccPtrFactory pf(allocator, cudaStreamPerThread);
+				fft_work[s] = pf.make<char>(ws_sz);
+				fft_work[s].deviceAlloc();
+			}
+			catch (...)
+			{
+				cudaGetLastError();
+				destroyFftPlan(s);
+				return false;
+			}
+			if (cufftSetWorkArea(fft_plan[s], fft_work[s].getDevicePtr()) != CUFFT_SUCCESS)
+			{
+				destroyFftPlan(s);
 				return false;
 			}
 		}
-		cufftSetStream(fft_plan, stream);
-		fft_stream = stream;
-		fft_fullY = fullY;
-		fft_B = B_batch;
+		cufftSetStream(fft_plan[s], stream);
+		fft_stream[s] = stream;
+		fft_fullY[s] = fullY;
+		fft_B[s] = B_batch;
 		return true;
 	}
 
@@ -1403,7 +1774,10 @@ struct SkipAlignGpuCache
 	{
 		if (device_id >= 0)
 			cudaSetDevice(device_id);
-		destroyFftPlan();
+		for (int s = 0; s < kMaxSlots; s++)
+			destroyFftPlan(s);
+		for (int s = 0; s < kMaxSlots; s++)
+			destroySlotSyncObjects(s);
 		og_caches.clear();
 	}
 };
@@ -1791,6 +2165,9 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 						pbp.d_mdlReal = bp.d_mdlReal;
 						pbp.d_mdlImag = bp.d_mdlImag;
 						pbp.d_mdlWeight = bp.d_mdlWeight;
+#ifndef ACC_DOUBLE_PRECISION
+						pbp.d_compactPlanes = bp.d_compactPlanes;
+#endif
 						pbp.mdlX = bp.mdlX;
 						pbp.mdlY = bp.mdlY;
 						pbp.mdlZ = bp.mdlZ;
@@ -1904,22 +2281,66 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 						og_cache.M00 = (double)M(0, 0); og_cache.M01 = (double)M(0, 1);
 						og_cache.M10 = (double)M(1, 0); og_cache.M11 = (double)M(1, 1);
 					}
+					// Ensure all per-OG read-only tables finish H2D before non-blocking slot streams read them
+					DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream));
 				}
 
 				// Choose sub-batch size capped at 64 particles and bounded GPU staging memory
+				// (<= 128 MiB per slot when double-buffered; cleanly falls back to 1 slot if VRAM is tight)
+				const int dbuf_mode = skipAlignDbufMode();
+				static std::atomic<int> dbuf_verify_ctr(0);
 				const size_t full_pix = (size_t)fullY * (size_t)fullY;
 				const size_t full_fft_sz = (size_t)fullY * (size_t)fullX;
 				const size_t bytes_per_part = (size_t)imgSize * sizeof(XFLOAT) * (do_ctf ? 5ULL : 4ULL)
 				                            + (use_gpu_2d_prep ? (full_pix * sizeof(XFLOAT) * 2ULL + full_fft_sz * sizeof(ACCCOMPLEX)) : 0ULL)
 				                            + (size_t)K * 16ULL + 512ULL;
-				const int B_max = std::min(g_count, std::min(64, std::max(1, (int)((256ULL * 1024ULL * 1024ULL) / std::max<size_t>(1, bytes_per_part)))));
+				const size_t slot_cap_bytes = (dbuf_mode >= 1) ? (128ULL * 1024ULL * 1024ULL) : (256ULL * 1024ULL * 1024ULL);
+				int B_max = std::min(g_count, std::min(64, std::max(1, (int)(slot_cap_bytes / std::max<size_t>(1, bytes_per_part)))));
+				if (dbuf_mode == 2 && g_count >= 2 && B_max >= g_count &&
+				    dbuf_verify_ctr.load(std::memory_order_relaxed) < 2)
+				{
+					B_max = std::max(1, g_count / 2);
+				}
 
-				// Ensure batched 2D cuFFT plan when using GPU 2D prep
-				bool chunk_gpu_prep = use_gpu_2d_prep;
+				const int num_chunks = (g_count + B_max - 1) / B_max;
+				const bool chunk_gpu_prep = use_gpu_2d_prep;
+				const size_t reserve_vram = std::max<size_t>(256ULL * 1024ULL * 1024ULL, baseMLO->requested_free_gpu_memory);
+				const size_t est_slot_bytes = (size_t)B_max * bytes_per_part
+				                            + (chunk_gpu_prep ? ((size_t)B_max * full_fft_sz * sizeof(ACCCOMPLEX)) : 0ULL);
+
+				int num_slots = (dbuf_mode >= 1 && num_chunks >= 2) ? 2 : 1;
+				if (num_slots == 2)
+				{
+					size_t free_mem = 0, total_mem = 0;
+					if (cudaMemGetInfo(&free_mem, &total_mem) != cudaSuccess ||
+					    free_mem < 2ULL * est_slot_bytes + reserve_vram)
+					{
+						cudaGetLastError();
+						num_slots = 1;
+					}
+				}
+
+				if (!gpu_cache->ensureSlotSyncObjects(0))
+					REPORT_ERROR("ERROR: Failed to create CUDA stream/events for GPU --skip_align.");
+				if (num_slots == 2 && !gpu_cache->ensureSlotSyncObjects(1))
+					num_slots = 1;
+
+				cudaStream_t slot_streams[2] = { gpu_cache->streams[0], (num_slots == 2) ? gpu_cache->streams[1] : NULL };
+
+				// Ensure batched 2D cuFFT plan(s) when using GPU 2D prep
 				if (chunk_gpu_prep)
 				{
-					if (!gpu_cache->ensureFftPlan(fullY, B_max, bundle->allocator, stream))
+					if (!gpu_cache->ensureFftPlan(0, fullY, B_max, bundle->allocator, slot_streams[0]))
 						REPORT_ERROR("ERROR: Failed to initialize cuFFT 2D plan for GPU --skip_align prep.");
+					if (num_slots == 2)
+					{
+						if (!gpu_cache->ensureFftPlan(1, fullY, B_max, bundle->allocator, slot_streams[1],
+						                              128ULL * 1024ULL * 1024ULL, reserve_vram))
+						{
+							num_slots = 1;
+							slot_streams[1] = NULL;
+						}
+					}
 				}
 
 				// Per-GPU-thread host accumulators
@@ -1935,84 +2356,85 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 				RFLOAT thr_sum_dLL = 0.;
 				RFLOAT thr_sum_Pmax = 0.;
 
-				// Allocate reusable batch buffers sized to B_max
-				AccPtr<XFLOAT> b_Fimg_r = ptrFactory.make<XFLOAT>((size_t)B_max * (size_t)imgSize);
-				AccPtr<XFLOAT> b_Fimg_i = ptrFactory.make<XFLOAT>((size_t)B_max * (size_t)imgSize);
-				AccPtr<XFLOAT> b_Fimg_nm_r = ptrFactory.make<XFLOAT>((size_t)B_max * (size_t)imgSize);
-				AccPtr<XFLOAT> b_Fimg_nm_i = ptrFactory.make<XFLOAT>((size_t)B_max * (size_t)imgSize);
-				AccPtr<XFLOAT> b_Fctf = ptrFactory.make<XFLOAT>(do_ctf ? ((size_t)B_max * (size_t)imgSize) : (size_t)1);
-				AccPtr<XFLOAT> b_eulers = ptrFactory.make<XFLOAT>((size_t)B_max * 6ULL);
-				AccPtr<XFLOAT> b_shift_x = ptrFactory.make<XFLOAT>((size_t)B_max);
-				AccPtr<XFLOAT> b_shift_y = ptrFactory.make<XFLOAT>((size_t)B_max);
-				AccPtr<int> b_iclass_min = ptrFactory.make<int>((size_t)B_max);
-				AccPtr<int> b_iclass_max = ptrFactory.make<int>((size_t)B_max);
-				AccPtr<XFLOAT> b_scale_raw = ptrFactory.make<XFLOAT>(do_scale ? (size_t)B_max : (size_t)1);
-				AccPtr<XFLOAT> b_scale_clamped = ptrFactory.make<XFLOAT>(do_scale ? (size_t)B_max : (size_t)1);
-				AccPtr<double> b_diff2 = ptrFactory.make<double>((size_t)B_max * (size_t)K);
-				AccPtr<XFLOAT> b_norm_weights = ptrFactory.make<XFLOAT>((size_t)B_max * (size_t)K);
-				AccPtr<double> b_wsum_sigma2 = ptrFactory.make<double>((size_t)nr_shells);
-				AccPtr<double> b_norm_corr = ptrFactory.make<double>((size_t)B_max);
-				AccPtr<double> b_XA = ptrFactory.make<double>(need_xa_aa ? (size_t)B_max : (size_t)1);
-				AccPtr<double> b_AA = ptrFactory.make<double>(need_xa_aa ? (size_t)B_max : (size_t)1);
-
-				// GPU 2D prep staging buffers
-				AccPtr<XFLOAT> b_raw_in = ptrFactory.make<XFLOAT>(chunk_gpu_prep ? ((size_t)B_max * full_pix) : (size_t)1);
-				AccPtr<XFLOAT> d_work_real = ptrFactory.make<XFLOAT>(chunk_gpu_prep ? ((size_t)B_max * full_pix) : (size_t)1);
-				AccPtr<ACCCOMPLEX> d_work_fft = ptrFactory.make<ACCCOMPLEX>(chunk_gpu_prep ? ((size_t)B_max * full_fft_sz) : (size_t)1);
-				AccPtr<SkipAlignPrepMeta> b_prep_meta = ptrFactory.make<SkipAlignPrepMeta>(chunk_gpu_prep ? (size_t)B_max : (size_t)1);
-				AccPtr<double> b_highres_Xi2 = ptrFactory.make<double>((chunk_gpu_prep && imgY < fullY) ? (size_t)B_max : (size_t)1);
-				AccPtr<double> b_highres_sigma2 = ptrFactory.make<double>((chunk_gpu_prep && imgY < fullY) ? (size_t)full_shells : (size_t)1);
-				AccPtr<double> b_wsum_ctf2 = ptrFactory.make<double>((chunk_gpu_prep && do_ctf && ctf_premultiplied) ? (size_t)nr_shells : (size_t)1);
-
-				if (chunk_gpu_prep)
+				// Flush H8TCache on this thread AFTER slots[0..1] destructors return their AccPtrs
+				// so no cached allocator entry retains a SkipAlignGpuCache stream past stream destruction.
+				struct AllocFlushGuard
 				{
-					b_Fimg_r.deviceAlloc();
-					b_Fimg_i.deviceAlloc();
-					b_Fimg_nm_r.deviceAlloc();
-					b_Fimg_nm_i.deviceAlloc();
-					if (do_ctf) b_Fctf.deviceAlloc();
-					b_raw_in.allAlloc();
-					d_work_real.deviceAlloc();
-					d_work_fft.deviceAlloc();
-					b_prep_meta.allAlloc();
-					DEBUG_HANDLE_ERROR(cudaMemsetAsync(d_work_real.getDevicePtr(), 0, (size_t)B_max * full_pix * sizeof(XFLOAT), stream));
-					if (imgY < fullY)
+					CudaCustomAllocator *alloc;
+					~AllocFlushGuard()
 					{
-						b_highres_Xi2.allAlloc();
-						b_highres_sigma2.allAlloc();
+						if (alloc != NULL) alloc->syncReadyEvents();
 					}
-					if (do_ctf && ctf_premultiplied)
-						b_wsum_ctf2.allAlloc();
-				}
-				else
+				} alloc_flush_guard{ bundle->allocator };
+
+				// Allocate 1 or 2 alternating chunk staging slots (with clean VRAM fallback to 1 slot)
+				SkipAlignChunkSlot slots[2];
+				slots[0].allocate(
+						bundle->allocator, slot_streams[0],
+						B_max, K, imgSize, nr_shells, fullY, imgY, full_pix, full_fft_sz, full_shells,
+						chunk_gpu_prep, do_ctf, do_scale, need_xa_aa, ctf_premultiplied);
+				if (num_slots == 2)
 				{
-					b_Fimg_r.allAlloc();
-					b_Fimg_i.allAlloc();
-					b_Fimg_nm_r.allAlloc();
-					b_Fimg_nm_i.allAlloc();
-					if (do_ctf) b_Fctf.allAlloc();
-					b_shift_x.allAlloc();
-					b_shift_y.allAlloc();
+					try
+					{
+						slots[1].allocate(
+								bundle->allocator, slot_streams[1],
+								B_max, K, imgSize, nr_shells, fullY, imgY, full_pix, full_fft_sz, full_shells,
+								chunk_gpu_prep, do_ctf, do_scale, need_xa_aa, ctf_premultiplied);
+					}
+					catch (...)
+					{
+						cudaGetLastError();
+						slots[1].clear();
+						gpu_cache->destroyFftPlan(1);
+						num_slots = 1;
+						slot_streams[1] = NULL;
+					}
 				}
-				b_eulers.allAlloc();
-				b_iclass_min.allAlloc();
-				b_iclass_max.allAlloc();
-				if (do_scale) { b_scale_raw.allAlloc(); b_scale_clamped.allAlloc(); }
-				b_diff2.allAlloc();
-				b_norm_weights.allAlloc();
-				b_wsum_sigma2.allAlloc();
-				b_norm_corr.allAlloc();
-				if (need_xa_aa) { b_XA.allAlloc(); b_AA.allAlloc(); }
+
+				// Guarantee streams synchronize before slot AccPtr destructors run on any normal/exception exit
+				struct SlotStreamSyncGuard
+				{
+					cudaStream_t s0, s1;
+					~SlotStreamSyncGuard()
+					{
+						if (s0 != NULL) cudaStreamSynchronize(s0);
+						if (s1 != NULL) cudaStreamSynchronize(s1);
+						cudaGetLastError();
+					}
+				} slot_sync_guard{ slot_streams[0], (num_slots == 2) ? slot_streams[1] : NULL };
 
 				std::vector<double> weights_buf((size_t)K);
 				std::vector<double> pdf_offset_buf(ref_is_3d ? (size_t)0 : (size_t)K, 0.);
 				std::vector<double> sorted_weights;
 				sorted_weights.reserve((size_t)K);
 
-				for (int chunk_start = 0; chunk_start < g_count; chunk_start += B_max)
+				const bool do_dbuf_verify = (dbuf_mode == 2 && num_slots == 2 && num_chunks >= 2 &&
+				                             dbuf_verify_ctr.fetch_add(1, std::memory_order_relaxed) < 2);
+				struct DbufChunkSnapshot
 				{
+					int B = 0;
+					std::vector<double> diff2;
+					std::vector<XFLOAT> norm_weights;
+					std::vector<double> wsum_sigma2;
+					std::vector<double> norm_corr;
+					std::vector<double> XA;
+					std::vector<double> AA;
+					std::vector<double> highres_Xi2;
+					std::vector<double> highres_sigma2;
+					std::vector<double> wsum_ctf2;
+					std::vector<XFLOAT> Fimg_nm_r;
+					std::vector<XFLOAT> Fimg_nm_i;
+				};
+				DbufChunkSnapshot dbuf_snaps[2];
+
+				auto launchPhaseA = [&](int chunk_idx, int s)
+				{
+					const int chunk_start = chunk_idx * B_max;
 					const int B = std::min(B_max, g_count - chunk_start);
 					const size_t chunk_pix = (size_t)B * (size_t)imgSize;
+					SkipAlignChunkSlot &slot = slots[s];
+					cudaStream_t st = slot_streams[s];
 
 					const int pack_threads = (active_gpus == 1 && B >= 4 && baseMLO->nr_threads > 1)
 							? std::min(baseMLO->nr_threads, B) : 1;
@@ -2024,7 +2446,7 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 						for (int b = 0; b < B; b++)
 						{
 							const SkipAlignPreparedPart &part = prepared[(size_t)indices[(size_t)(g_begin + chunk_start + b)]];
-							XFLOAT *dst_img = b_raw_in.getHostPtr() + (size_t)b * full_pix;
+							XFLOAT *dst_img = slot.b_raw_in.getHostPtr() + (size_t)b * full_pix;
 							if (baseMLO->do_parallel_disc_io)
 							{
 								if (baseMLO->do_preread_images)
@@ -2051,52 +2473,52 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 									dst_img[px] = (XFLOAT)src_r[px];
 							}
 
-							b_prep_meta[b] = part.prep_meta;
-							XFLOAT *eu = b_eulers.getHostPtr() + (size_t)b * 6ULL;
+							slot.b_prep_meta[b] = part.prep_meta;
+							XFLOAT *eu = slot.b_eulers.getHostPtr() + (size_t)b * 6ULL;
 							for (int k = 0; k < 6; k++)
 								eu[k] = part.eulers_inv[k];
-							b_iclass_min[b] = part.iclass_min;
-							b_iclass_max[b] = part.iclass_max;
+							slot.b_iclass_min[b] = part.iclass_min;
+							slot.b_iclass_max[b] = part.iclass_max;
 							if (do_scale)
 							{
-								b_scale_raw[b] = (XFLOAT)part.raw_scale;
-								b_scale_clamped[b] = (XFLOAT)part.clamped_scale;
+								slot.b_scale_raw[b] = (XFLOAT)part.raw_scale;
+								slot.b_scale_clamped[b] = (XFLOAT)part.clamped_scale;
 							}
 						}
 
-						// Async H2D uploads
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_raw_in.getDevicePtr(), b_raw_in.getHostPtr(), (size_t)B * full_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_prep_meta.getDevicePtr(), b_prep_meta.getHostPtr(), (size_t)B * sizeof(SkipAlignPrepMeta), cudaMemcpyHostToDevice, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_eulers.getDevicePtr(), b_eulers.getHostPtr(), (size_t)B * 6ULL * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_iclass_min.getDevicePtr(), b_iclass_min.getHostPtr(), (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_iclass_max.getDevicePtr(), b_iclass_max.getHostPtr(), (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
+						// Async H2D uploads on slot stream st
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_raw_in.getDevicePtr(), slot.b_raw_in.getHostPtr(), (size_t)B * full_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_prep_meta.getDevicePtr(), slot.b_prep_meta.getHostPtr(), (size_t)B * sizeof(SkipAlignPrepMeta), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_eulers.getDevicePtr(), slot.b_eulers.getHostPtr(), (size_t)B * 6ULL * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_iclass_min.getDevicePtr(), slot.b_iclass_min.getHostPtr(), (size_t)B * sizeof(int), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_iclass_max.getDevicePtr(), slot.b_iclass_max.getHostPtr(), (size_t)B * sizeof(int), cudaMemcpyHostToDevice, st));
 						if (do_scale)
 						{
-							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_scale_raw.getDevicePtr(), b_scale_raw.getHostPtr(), (size_t)B * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
-							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_scale_clamped.getDevicePtr(), b_scale_clamped.getHostPtr(), (size_t)B * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
+							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_scale_raw.getDevicePtr(), slot.b_scale_raw.getHostPtr(), (size_t)B * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_scale_clamped.getDevicePtr(), slot.b_scale_clamped.getHostPtr(), (size_t)B * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
 						}
 
 						// Step 1: norm_correction + integer translation
 						dim3 sn_grid((unsigned)((full_pix + 255ULL) / 256ULL), (unsigned)B);
-						cuda_kernel_skip_align_shift_norm_2d<<<sn_grid, 256, 0, stream>>>(
-							b_raw_in.getDevicePtr(), d_work_real.getDevicePtr(), b_prep_meta.getDevicePtr(), fullY);
+						cuda_kernel_skip_align_shift_norm_2d<<<sn_grid, 256, 0, st>>>(
+							slot.b_raw_in.getDevicePtr(), slot.d_work_real.getDevicePtr(), slot.b_prep_meta.getDevicePtr(), fullY);
 						LAUNCH_HANDLE_ERROR(cudaGetLastError());
 
 						// Step 2: Batched 2D R2C/D2Z FFT #1 (unmasked)
 #ifdef ACC_DOUBLE_PRECISION
-						if (cufftExecD2Z(gpu_cache->fft_plan, (cufftDoubleReal*)d_work_real.getDevicePtr(), (cufftDoubleComplex*)d_work_fft.getDevicePtr()) != CUFFT_SUCCESS)
+						if (cufftExecD2Z(gpu_cache->fft_plan[s], (cufftDoubleReal*)slot.d_work_real.getDevicePtr(), (cufftDoubleComplex*)slot.d_work_fft.getDevicePtr()) != CUFFT_SUCCESS)
 							REPORT_ERROR("ERROR: cufftExecD2Z #1 failed in GPU --skip_align prep.");
 #else
-						if (cufftExecR2C(gpu_cache->fft_plan, (cufftReal*)d_work_real.getDevicePtr(), (cufftComplex*)d_work_fft.getDevicePtr()) != CUFFT_SUCCESS)
+						if (cufftExecR2C(gpu_cache->fft_plan[s], (cufftReal*)slot.d_work_real.getDevicePtr(), (cufftComplex*)slot.d_work_fft.getDevicePtr()) != CUFFT_SUCCESS)
 							REPORT_ERROR("ERROR: cufftExecR2C #1 failed in GPU --skip_align prep.");
 #endif
 
 						// Step 3: Window + CenterFFTbySign + aberration + MTF + fractional shift -> Fimg_nomask
 						dim3 post_grid((unsigned)((imgSize + 255) / 256), (unsigned)B);
-						cuda_kernel_skip_align_post_fft_window_shift_2d<<<post_grid, 256, 0, stream>>>(
-							d_work_fft.getDevicePtr(),
-							b_Fimg_nm_r.getDevicePtr(), b_Fimg_nm_i.getDevicePtr(),
-							b_prep_meta.getDevicePtr(),
+						cuda_kernel_skip_align_post_fft_window_shift_2d<<<post_grid, 256, 0, st>>>(
+							slot.d_work_fft.getDevicePtr(),
+							slot.b_Fimg_nm_r.getDevicePtr(), slot.b_Fimg_nm_i.getDevicePtr(),
+							slot.b_prep_meta.getDevicePtr(),
 							og_cache.has_phase_corr ? og_cache.d_phase_corr_r.getDevicePtr() : NULL,
 							og_cache.has_phase_corr ? og_cache.d_phase_corr_i.getDevicePtr() : NULL,
 							og_cache.has_mtf_scale ? og_cache.d_mtf_scale.getDevicePtr() : NULL,
@@ -2104,34 +2526,34 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 						LAUNCH_HANDLE_ERROR(cudaGetLastError());
 
 						// Step 4: In-place exact FP64 2D softMaskOutsideMap
-						cuda_kernel_skip_align_softmask_2d<<<(unsigned)B, 256, 0, stream>>>(
-							d_work_real.getDevicePtr(), fullY, mask_radius, mask_cosine_width);
+						cuda_kernel_skip_align_softmask_2d<<<(unsigned)B, 256, 0, st>>>(
+							slot.d_work_real.getDevicePtr(), fullY, mask_radius, mask_cosine_width);
 						LAUNCH_HANDLE_ERROR(cudaGetLastError());
 
 						// Step 5: Batched 2D R2C/D2Z FFT #2 (masked)
 #ifdef ACC_DOUBLE_PRECISION
-						if (cufftExecD2Z(gpu_cache->fft_plan, (cufftDoubleReal*)d_work_real.getDevicePtr(), (cufftDoubleComplex*)d_work_fft.getDevicePtr()) != CUFFT_SUCCESS)
+						if (cufftExecD2Z(gpu_cache->fft_plan[s], (cufftDoubleReal*)slot.d_work_real.getDevicePtr(), (cufftDoubleComplex*)slot.d_work_fft.getDevicePtr()) != CUFFT_SUCCESS)
 							REPORT_ERROR("ERROR: cufftExecD2Z #2 failed in GPU --skip_align prep.");
 #else
-						if (cufftExecR2C(gpu_cache->fft_plan, (cufftReal*)d_work_real.getDevicePtr(), (cufftComplex*)d_work_fft.getDevicePtr()) != CUFFT_SUCCESS)
+						if (cufftExecR2C(gpu_cache->fft_plan[s], (cufftReal*)slot.d_work_real.getDevicePtr(), (cufftComplex*)slot.d_work_fft.getDevicePtr()) != CUFFT_SUCCESS)
 							REPORT_ERROR("ERROR: cufftExecR2C #2 failed in GPU --skip_align prep.");
 #endif
 
 						// Step 6a: High-res power spectrum & highres_Xi2 when imgY < fullY
 						if (imgY < fullY)
 						{
-							DEBUG_HANDLE_ERROR(cudaMemsetAsync(b_highres_sigma2.getDevicePtr(), 0, (size_t)full_shells * sizeof(double), stream));
-							cuda_kernel_skip_align_highres_power_2d<<<(unsigned)B, 256, 0, stream>>>(
-								d_work_fft.getDevicePtr(), b_highres_Xi2.getDevicePtr(), b_highres_sigma2.getDevicePtr(),
+							DEBUG_HANDLE_ERROR(cudaMemsetAsync(slot.b_highres_sigma2.getDevicePtr(), 0, (size_t)full_shells * sizeof(double), st));
+							cuda_kernel_skip_align_highres_power_2d<<<(unsigned)B, 256, 0, st>>>(
+								slot.d_work_fft.getDevicePtr(), slot.b_highres_Xi2.getDevicePtr(), slot.b_highres_sigma2.getDevicePtr(),
 								fullY, fullX, nr_shells);
 							LAUNCH_HANDLE_ERROR(cudaGetLastError());
 						}
 
 						// Step 6b: Window + CenterFFTbySign + aberration + MTF + fractional shift -> Fimg (masked)
-						cuda_kernel_skip_align_post_fft_window_shift_2d<<<post_grid, 256, 0, stream>>>(
-							d_work_fft.getDevicePtr(),
-							b_Fimg_r.getDevicePtr(), b_Fimg_i.getDevicePtr(),
-							b_prep_meta.getDevicePtr(),
+						cuda_kernel_skip_align_post_fft_window_shift_2d<<<post_grid, 256, 0, st>>>(
+							slot.d_work_fft.getDevicePtr(),
+							slot.b_Fimg_r.getDevicePtr(), slot.b_Fimg_i.getDevicePtr(),
+							slot.b_prep_meta.getDevicePtr(),
 							og_cache.has_phase_corr ? og_cache.d_phase_corr_r.getDevicePtr() : NULL,
 							og_cache.has_phase_corr ? og_cache.d_phase_corr_i.getDevicePtr() : NULL,
 							og_cache.has_mtf_scale ? og_cache.d_mtf_scale.getDevicePtr() : NULL,
@@ -2142,13 +2564,13 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 						if (do_ctf)
 						{
 							if (ctf_premultiplied)
-								DEBUG_HANDLE_ERROR(cudaMemsetAsync(b_wsum_ctf2.getDevicePtr(), 0, (size_t)nr_shells * sizeof(double), stream));
-							cuda_kernel_skip_align_ctf_2d<<<post_grid, 256, 0, stream>>>(
-								b_Fctf.getDevicePtr(),
-								b_prep_meta.getDevicePtr(),
+								DEBUG_HANDLE_ERROR(cudaMemsetAsync(slot.b_wsum_ctf2.getDevicePtr(), 0, (size_t)nr_shells * sizeof(double), st));
+							cuda_kernel_skip_align_ctf_2d<<<post_grid, 256, 0, st>>>(
+								slot.b_Fctf.getDevicePtr(),
+								slot.b_prep_meta.getDevicePtr(),
 								og_cache.has_gamma_offset ? og_cache.d_gamma_offset.getDevicePtr() : NULL,
 								ctf_premultiplied ? og_cache.d_Mresol.getDevicePtr() : NULL,
-								ctf_premultiplied ? b_wsum_ctf2.getDevicePtr() : NULL,
+								ctf_premultiplied ? slot.b_wsum_ctf2.getDevicePtr() : NULL,
 								imgY, imgX, imgSize,
 								inv_xs, inv_ys,
 								og_cache.has_mag, og_cache.M00, og_cache.M01, og_cache.M10, og_cache.M11,
@@ -2166,8 +2588,8 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 							const SkipAlignPreparedPart &part = prepared[(size_t)indices[(size_t)(g_begin + chunk_start + b)]];
 							const size_t off = (size_t)b * (size_t)imgSize;
 
-							XFLOAT *fr = b_Fimg_r.getHostPtr() + off;
-							XFLOAT *fi = b_Fimg_i.getHostPtr() + off;
+							XFLOAT *fr = slot.b_Fimg_r.getHostPtr() + off;
+							XFLOAT *fi = slot.b_Fimg_i.getHostPtr() + off;
 							const Complex *src_m = part.Fimg.data;
 							for (int n = 0; n < imgSize; n++)
 							{
@@ -2175,8 +2597,8 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 								fi[n] = (XFLOAT)src_m[n].imag;
 							}
 
-							XFLOAT *nmr = b_Fimg_nm_r.getHostPtr() + off;
-							XFLOAT *nmi = b_Fimg_nm_i.getHostPtr() + off;
+							XFLOAT *nmr = slot.b_Fimg_nm_r.getHostPtr() + off;
+							XFLOAT *nmi = slot.b_Fimg_nm_i.getHostPtr() + off;
 							const Complex *src_nm = part.Fimg_nomask.data;
 							for (int n = 0; n < imgSize; n++)
 							{
@@ -2186,53 +2608,53 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 
 							if (do_ctf)
 							{
-								XFLOAT *fc = b_Fctf.getHostPtr() + off;
+								XFLOAT *fc = slot.b_Fctf.getHostPtr() + off;
 								const RFLOAT *src_c = part.Fctf.data;
 								for (int n = 0; n < imgSize; n++)
 									fc[n] = (XFLOAT)src_c[n];
 							}
 
-							XFLOAT *eu = b_eulers.getHostPtr() + (size_t)b * 6ULL;
+							XFLOAT *eu = slot.b_eulers.getHostPtr() + (size_t)b * 6ULL;
 							for (int k = 0; k < 6; k++)
 								eu[k] = part.eulers_inv[k];
 
-							b_shift_x[b] = (XFLOAT)part.xshift * inv_neg_fullY;
-							b_shift_y[b] = (XFLOAT)part.yshift * inv_neg_fullY;
-							b_iclass_min[b] = part.iclass_min;
-							b_iclass_max[b] = part.iclass_max;
+							slot.b_shift_x[b] = (XFLOAT)part.xshift * inv_neg_fullY;
+							slot.b_shift_y[b] = (XFLOAT)part.yshift * inv_neg_fullY;
+							slot.b_iclass_min[b] = part.iclass_min;
+							slot.b_iclass_max[b] = part.iclass_max;
 							if (do_scale)
 							{
-								b_scale_raw[b] = (XFLOAT)part.raw_scale;
-								b_scale_clamped[b] = (XFLOAT)part.clamped_scale;
+								slot.b_scale_raw[b] = (XFLOAT)part.raw_scale;
+								slot.b_scale_clamped[b] = (XFLOAT)part.clamped_scale;
 							}
 						}
 
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_Fimg_r.getDevicePtr(), b_Fimg_r.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_Fimg_i.getDevicePtr(), b_Fimg_i.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_Fimg_nm_r.getDevicePtr(), b_Fimg_nm_r.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_Fimg_nm_i.getDevicePtr(), b_Fimg_nm_i.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_Fimg_r.getDevicePtr(), slot.b_Fimg_r.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_Fimg_i.getDevicePtr(), slot.b_Fimg_i.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_Fimg_nm_r.getDevicePtr(), slot.b_Fimg_nm_r.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_Fimg_nm_i.getDevicePtr(), slot.b_Fimg_nm_i.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
 						if (do_ctf)
-							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_Fctf.getDevicePtr(), b_Fctf.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_eulers.getDevicePtr(), b_eulers.getHostPtr(), (size_t)B * 6ULL * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_shift_x.getDevicePtr(), b_shift_x.getHostPtr(), (size_t)B * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_shift_y.getDevicePtr(), b_shift_y.getHostPtr(), (size_t)B * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_iclass_min.getDevicePtr(), b_iclass_min.getHostPtr(), (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_iclass_max.getDevicePtr(), b_iclass_max.getHostPtr(), (size_t)B * sizeof(int), cudaMemcpyHostToDevice, stream));
+							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_Fctf.getDevicePtr(), slot.b_Fctf.getHostPtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_eulers.getDevicePtr(), slot.b_eulers.getHostPtr(), (size_t)B * 6ULL * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_shift_x.getDevicePtr(), slot.b_shift_x.getHostPtr(), (size_t)B * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_shift_y.getDevicePtr(), slot.b_shift_y.getHostPtr(), (size_t)B * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_iclass_min.getDevicePtr(), slot.b_iclass_min.getHostPtr(), (size_t)B * sizeof(int), cudaMemcpyHostToDevice, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_iclass_max.getDevicePtr(), slot.b_iclass_max.getHostPtr(), (size_t)B * sizeof(int), cudaMemcpyHostToDevice, st));
 						if (do_scale)
 						{
-							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_scale_raw.getDevicePtr(), b_scale_raw.getHostPtr(), (size_t)B * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
-							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_scale_clamped.getDevicePtr(), b_scale_clamped.getHostPtr(), (size_t)B * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
+							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_scale_raw.getDevicePtr(), slot.b_scale_raw.getHostPtr(), (size_t)B * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+							DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_scale_clamped.getDevicePtr(), slot.b_scale_clamped.getHostPtr(), (size_t)B * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
 						}
 
 						// Kernel 1: Batched in-place Fourier phase shift (masked & unmasked)
 						dim3 shift_grid((unsigned)((imgSize + 255) / 256), (unsigned)B);
-						cuda_kernel_skip_align_shift_images<<<shift_grid, 256, 0, stream>>>(
-								b_Fimg_r.getDevicePtr(),
-								b_Fimg_i.getDevicePtr(),
-								b_Fimg_nm_r.getDevicePtr(),
-								b_Fimg_nm_i.getDevicePtr(),
-								b_shift_x.getDevicePtr(),
-								b_shift_y.getDevicePtr(),
+						cuda_kernel_skip_align_shift_images<<<shift_grid, 256, 0, st>>>(
+								slot.b_Fimg_r.getDevicePtr(),
+								slot.b_Fimg_i.getDevicePtr(),
+								slot.b_Fimg_nm_r.getDevicePtr(),
+								slot.b_Fimg_nm_i.getDevicePtr(),
+								slot.b_shift_x.getDevicePtr(),
+								slot.b_shift_y.getDevicePtr(),
 								imgX, imgY, imgSize);
 						LAUNCH_HANDLE_ERROR(cudaGetLastError());
 					}
@@ -2241,52 +2663,62 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 					dim3 bk_grid((unsigned)B, (unsigned)K);
 					if (ref_is_3d)
 					{
-						cuda_kernel_skip_align_diff2<<<bk_grid, SKIP_ALIGN_BLOCK_SIZE, 0, stream>>>(
+						cuda_kernel_skip_align_diff2<<<bk_grid, SKIP_ALIGN_BLOCK_SIZE, 0, st>>>(
 								og_cache.d_projs.getDevicePtr(),
-								b_eulers.getDevicePtr(),
-								b_Fimg_r.getDevicePtr(),
-								b_Fimg_i.getDevicePtr(),
-								apply_ctf_to_ref ? b_Fctf.getDevicePtr() : NULL,
+								slot.b_eulers.getDevicePtr(),
+								slot.b_Fimg_r.getDevicePtr(),
+								slot.b_Fimg_i.getDevicePtr(),
+								apply_ctf_to_ref ? slot.b_Fctf.getDevicePtr() : NULL,
 								og_cache.d_Minvsigma2.getDevicePtr(),
-								do_scale ? b_scale_raw.getDevicePtr() : NULL,
-								b_iclass_min.getDevicePtr(),
-								b_iclass_max.getDevicePtr(),
+								do_scale ? slot.b_scale_raw.getDevicePtr() : NULL,
+								slot.b_iclass_min.getDevicePtr(),
+								slot.b_iclass_max.getDevicePtr(),
 								og_cache.d_active_class.getDevicePtr(),
-								b_diff2.getDevicePtr(),
+								slot.b_diff2.getDevicePtr(),
 								imgX, imgY, imgSize, K);
 					}
 					else
 					{
-						cuda_kernel_skip_align_diff2_2d<<<bk_grid, SKIP_ALIGN_BLOCK_SIZE, 0, stream>>>(
+						cuda_kernel_skip_align_diff2_2d<<<bk_grid, SKIP_ALIGN_BLOCK_SIZE, 0, st>>>(
 								og_cache.d_projs.getDevicePtr(),
-								b_eulers.getDevicePtr(),
-								b_Fimg_r.getDevicePtr(),
-								b_Fimg_i.getDevicePtr(),
-								apply_ctf_to_ref ? b_Fctf.getDevicePtr() : NULL,
+								slot.b_eulers.getDevicePtr(),
+								slot.b_Fimg_r.getDevicePtr(),
+								slot.b_Fimg_i.getDevicePtr(),
+								apply_ctf_to_ref ? slot.b_Fctf.getDevicePtr() : NULL,
 								og_cache.d_Minvsigma2.getDevicePtr(),
-								do_scale ? b_scale_raw.getDevicePtr() : NULL,
-								b_iclass_min.getDevicePtr(),
-								b_iclass_max.getDevicePtr(),
+								do_scale ? slot.b_scale_raw.getDevicePtr() : NULL,
+								slot.b_iclass_min.getDevicePtr(),
+								slot.b_iclass_max.getDevicePtr(),
 								og_cache.d_active_class.getDevicePtr(),
-								b_diff2.getDevicePtr(),
+								slot.b_diff2.getDevicePtr(),
 								imgX, imgY, imgSize, K);
 					}
 					LAUNCH_HANDLE_ERROR(cudaGetLastError());
 
 					// Download B*K diff2 values (and B highres_Xi2 scalars if GPU-prepped with imgY < fullY)
-					DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_diff2.getHostPtr(), b_diff2.getDevicePtr(), (size_t)B * (size_t)K * sizeof(double), cudaMemcpyDeviceToHost, stream));
+					DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_diff2.getHostPtr(), slot.b_diff2.getDevicePtr(), (size_t)B * (size_t)K * sizeof(double), cudaMemcpyDeviceToHost, st));
 					if (chunk_gpu_prep && imgY < fullY)
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_highres_Xi2.getHostPtr(), b_highres_Xi2.getDevicePtr(), (size_t)B * sizeof(double), cudaMemcpyDeviceToHost, stream));
-					DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_highres_Xi2.getHostPtr(), slot.b_highres_Xi2.getDevicePtr(), (size_t)B * sizeof(double), cudaMemcpyDeviceToHost, st));
+					DEBUG_HANDLE_ERROR(cudaEventRecord(gpu_cache->ev_diff2[s], st));
+				};
 
-					memset(b_norm_weights.getHostPtr(), 0, (size_t)B * (size_t)K * sizeof(XFLOAT));
+				auto computeWeightsAndLaunchPhaseB = [&](int chunk_idx, int s, bool wait_prev_bp, int prev_s, bool do_real_updates, const SkipAlignBPParam *d_bps_arg)
+				{
+					const int chunk_start = chunk_idx * B_max;
+					const int B = std::min(B_max, g_count - chunk_start);
+					SkipAlignChunkSlot &slot = slots[s];
+					cudaStream_t st = slot_streams[s];
+
+					DEBUG_HANDLE_ERROR(cudaEventSynchronize(gpu_cache->ev_diff2[s]));
+
+					memset(slot.b_norm_weights.getHostPtr(), 0, (size_t)B * (size_t)K * sizeof(XFLOAT));
 
 					for (int b = 0; b < B; b++)
 					{
 						const SkipAlignPreparedPart &part = prepared[(size_t)indices[(size_t)(g_begin + chunk_start + b)]];
-						const double *diff2_row = b_diff2.getHostPtr() + (size_t)b * (size_t)K;
-						XFLOAT *nw_row = b_norm_weights.getHostPtr() + (size_t)b * (size_t)K;
-						const double part_highres = (chunk_gpu_prep && imgY < fullY) ? b_highres_Xi2[b] : (double)part.highres_Xi2;
+						const double *diff2_row = slot.b_diff2.getHostPtr() + (size_t)b * (size_t)K;
+						XFLOAT *nw_row = slot.b_norm_weights.getHostPtr() + (size_t)b * (size_t)K;
+						const double part_highres = (chunk_gpu_prep && imgY < fullY) ? slot.b_highres_Xi2[b] : (double)part.highres_Xi2;
 						const double half_highres = 0.5 * part_highres;
 
 						// Find min_diff2 and pdf_orientation_mean (exact CPU formula)
@@ -2416,8 +2848,6 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 								break;
 						}
 
-						DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_NR_SIGN) = (RFLOAT)nr_sign;
-
 						double max_weight = -1.;
 						int best_class = part.iclass_min;
 						const double shifted_off_x = (double)part.old_offset_x + (double)part.xshift;
@@ -2432,19 +2862,22 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 							{
 								const double nw = weights_buf[c] / sum_weight;
 								nw_row[c] = (XFLOAT)nw;
-								thr_sumw_group += nw;
-								thr_wsum_pdf_class[c] += nw;
-								if (ref_is_3d)
+								if (do_real_updates)
 								{
-									thr_wsum_sigma2_offset += nw * offset_sq_A2_3d;
-								}
-								else
-								{
-									const double diffx_c = (double)XX(baseMLO->mymodel.prior_offset_class[c]) - shifted_off_x;
-									const double diffy_c = (double)YY(baseMLO->mymodel.prior_offset_class[c]) - shifted_off_y;
-									thr_wsum_sigma2_offset += nw * pix2 * (diffx_c * diffx_c + diffy_c * diffy_c);
-									thr_wsum_prior_offsetx_class[c] += nw * (double)part.my_pixel_size * shifted_off_x;
-									thr_wsum_prior_offsety_class[c] += nw * (double)part.my_pixel_size * shifted_off_y;
+									thr_sumw_group += nw;
+									thr_wsum_pdf_class[c] += nw;
+									if (ref_is_3d)
+									{
+										thr_wsum_sigma2_offset += nw * offset_sq_A2_3d;
+									}
+									else
+									{
+										const double diffx_c = (double)XX(baseMLO->mymodel.prior_offset_class[c]) - shifted_off_x;
+										const double diffy_c = (double)YY(baseMLO->mymodel.prior_offset_class[c]) - shifted_off_y;
+										thr_wsum_sigma2_offset += nw * pix2 * (diffx_c * diffx_c + diffy_c * diffy_c);
+										thr_wsum_prior_offsetx_class[c] += nw * (double)part.my_pixel_size * shifted_off_x;
+										thr_wsum_prior_offsety_class[c] += nw * (double)part.my_pixel_size * shifted_off_y;
+									}
 								}
 								if (nw > max_weight)
 								{
@@ -2454,128 +2887,407 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 							}
 						}
 
-						DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_ROT) = part.rot;
-						DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_TILT) = part.tilt;
-						DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_PSI) = part.psi;
-						RFLOAT out_xoff = part.old_offset_x + part.xshift;
-						RFLOAT out_yoff = part.old_offset_y + part.yshift;
-						if (baseMLO->do_focused_center_pivot)
+						if (do_real_updates)
 						{
-							RFLOAT pcom_x = 0., pcom_y = 0.;
-							baseMLO->computeFocusedComShift2D(part.rot, part.tilt, part.psi, part.my_pixel_size, pcom_x, pcom_y);
-							out_xoff += pcom_x;
-							out_yoff += pcom_y;
-						}
-						DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_XOFF) = out_xoff;
-						DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_YOFF) = out_yoff;
-						DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_CLASS) = (RFLOAT)(best_class + 1);
-						DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_PMAX) = (RFLOAT)max_weight;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_NR_SIGN) = (RFLOAT)nr_sign;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_ROT) = part.rot;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_TILT) = part.tilt;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_PSI) = part.psi;
+							RFLOAT out_xoff = part.old_offset_x + part.xshift;
+							RFLOAT out_yoff = part.old_offset_y + part.yshift;
+							if (baseMLO->do_focused_center_pivot)
+							{
+								RFLOAT pcom_x = 0., pcom_y = 0.;
+								baseMLO->computeFocusedComShift2D(part.rot, part.tilt, part.psi, part.my_pixel_size, pcom_x, pcom_y);
+								out_xoff += pcom_x;
+								out_yoff += pcom_y;
+							}
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_XOFF) = out_xoff;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_YOFF) = out_yoff;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_CLASS) = (RFLOAT)(best_class + 1);
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_PMAX) = (RFLOAT)max_weight;
 
-						const double dLL = log(sum_weight) - min_diff2 - (double)logsigma2_og;
-						DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_DLL) = (RFLOAT)dLL;
-						thr_sum_dLL += dLL;
-						thr_sum_Pmax += max_weight;
+							const double dLL = log(sum_weight) - min_diff2 - (double)logsigma2_og;
+							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_DLL) = (RFLOAT)dLL;
+							thr_sum_dLL += dLL;
+							thr_sum_Pmax += max_weight;
+						}
 					}
 
 					// Upload normalized weights, zero reduction buffers, and launch fused wavg + backproject kernel
-					DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_norm_weights.getDevicePtr(), b_norm_weights.getHostPtr(), (size_t)B * (size_t)K * sizeof(XFLOAT), cudaMemcpyHostToDevice, stream));
-					DEBUG_HANDLE_ERROR(cudaMemsetAsync(b_wsum_sigma2.getDevicePtr(), 0, (size_t)nr_shells * sizeof(double), stream));
-					DEBUG_HANDLE_ERROR(cudaMemsetAsync(b_norm_corr.getDevicePtr(), 0, (size_t)B * sizeof(double), stream));
+					DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_norm_weights.getDevicePtr(), slot.b_norm_weights.getHostPtr(), (size_t)B * (size_t)K * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+					DEBUG_HANDLE_ERROR(cudaMemsetAsync(slot.b_wsum_sigma2.getDevicePtr(), 0, (size_t)nr_shells * sizeof(double), st));
+					DEBUG_HANDLE_ERROR(cudaMemsetAsync(slot.b_norm_corr.getDevicePtr(), 0, (size_t)B * sizeof(double), st));
 					if (need_xa_aa)
 					{
-						DEBUG_HANDLE_ERROR(cudaMemsetAsync(b_XA.getDevicePtr(), 0, (size_t)B * sizeof(double), stream));
-						DEBUG_HANDLE_ERROR(cudaMemsetAsync(b_AA.getDevicePtr(), 0, (size_t)B * sizeof(double), stream));
+						DEBUG_HANDLE_ERROR(cudaMemsetAsync(slot.b_XA.getDevicePtr(), 0, (size_t)B * sizeof(double), st));
+						DEBUG_HANDLE_ERROR(cudaMemsetAsync(slot.b_AA.getDevicePtr(), 0, (size_t)B * sizeof(double), st));
 					}
 
+					// Preserve exact deterministic per-class backprojection chunk ordering across alternating slots
+					if (wait_prev_bp && d_bps_arg != NULL)
+						DEBUG_HANDLE_ERROR(cudaStreamWaitEvent(st, gpu_cache->ev_bp_done[prev_s], 0));
+
+					dim3 bk_grid((unsigned)B, (unsigned)K);
 					if (ref_is_3d)
 					{
-						cuda_kernel_skip_align_wavg_bp<<<bk_grid, SKIP_ALIGN_BLOCK_SIZE, 0, stream>>>(
+						cuda_kernel_skip_align_wavg_bp<<<bk_grid, SKIP_ALIGN_BLOCK_SIZE, 0, st>>>(
 								og_cache.d_projs.getDevicePtr(),
-								og_cache.d_bps.getDevicePtr(),
-								b_eulers.getDevicePtr(),
-								b_Fimg_r.getDevicePtr(),
-								b_Fimg_i.getDevicePtr(),
-								b_Fimg_nm_r.getDevicePtr(),
-								b_Fimg_nm_i.getDevicePtr(),
-								do_ctf ? b_Fctf.getDevicePtr() : NULL,
+								d_bps_arg,
+								slot.b_eulers.getDevicePtr(),
+								slot.b_Fimg_r.getDevicePtr(),
+								slot.b_Fimg_i.getDevicePtr(),
+								slot.b_Fimg_nm_r.getDevicePtr(),
+								slot.b_Fimg_nm_i.getDevicePtr(),
+								do_ctf ? slot.b_Fctf.getDevicePtr() : NULL,
 								og_cache.d_Minvsigma2.getDevicePtr(),
 								og_cache.d_Mresol.getDevicePtr(),
-								do_scale ? b_scale_clamped.getDevicePtr() : NULL,
-								b_norm_weights.getDevicePtr(),
+								do_scale ? slot.b_scale_clamped.getDevicePtr() : NULL,
+								slot.b_norm_weights.getDevicePtr(),
 								need_xa_aa ? og_cache.d_dvp_gt3.getDevicePtr() : NULL,
-								b_wsum_sigma2.getDevicePtr(),
-								b_norm_corr.getDevicePtr(),
-								need_xa_aa ? b_XA.getDevicePtr() : NULL,
-								need_xa_aa ? b_AA.getDevicePtr() : NULL,
+								slot.b_wsum_sigma2.getDevicePtr(),
+								slot.b_norm_corr.getDevicePtr(),
+								need_xa_aa ? slot.b_XA.getDevicePtr() : NULL,
+								need_xa_aa ? slot.b_AA.getDevicePtr() : NULL,
 								dc_invsigma2,
 								imgX, imgY, imgSize, nr_shells, K,
 								apply_ctf_to_ref, do_ctf, ctf_premultiplied, do_pps);
 					}
 					else
 					{
-						cuda_kernel_skip_align_wavg_bp_2d<<<bk_grid, SKIP_ALIGN_BLOCK_SIZE, 0, stream>>>(
+						cuda_kernel_skip_align_wavg_bp_2d<<<bk_grid, SKIP_ALIGN_BLOCK_SIZE, 0, st>>>(
 								og_cache.d_projs.getDevicePtr(),
-								og_cache.d_bps.getDevicePtr(),
-								b_eulers.getDevicePtr(),
-								b_Fimg_r.getDevicePtr(),
-								b_Fimg_i.getDevicePtr(),
-								b_Fimg_nm_r.getDevicePtr(),
-								b_Fimg_nm_i.getDevicePtr(),
-								do_ctf ? b_Fctf.getDevicePtr() : NULL,
+								d_bps_arg,
+								slot.b_eulers.getDevicePtr(),
+								slot.b_Fimg_r.getDevicePtr(),
+								slot.b_Fimg_i.getDevicePtr(),
+								slot.b_Fimg_nm_r.getDevicePtr(),
+								slot.b_Fimg_nm_i.getDevicePtr(),
+								do_ctf ? slot.b_Fctf.getDevicePtr() : NULL,
 								og_cache.d_Minvsigma2.getDevicePtr(),
 								og_cache.d_Mresol.getDevicePtr(),
-								do_scale ? b_scale_clamped.getDevicePtr() : NULL,
-								b_norm_weights.getDevicePtr(),
+								do_scale ? slot.b_scale_clamped.getDevicePtr() : NULL,
+								slot.b_norm_weights.getDevicePtr(),
 								need_xa_aa ? og_cache.d_dvp_gt3.getDevicePtr() : NULL,
-								b_wsum_sigma2.getDevicePtr(),
-								b_norm_corr.getDevicePtr(),
-								need_xa_aa ? b_XA.getDevicePtr() : NULL,
-								need_xa_aa ? b_AA.getDevicePtr() : NULL,
+								slot.b_wsum_sigma2.getDevicePtr(),
+								slot.b_norm_corr.getDevicePtr(),
+								need_xa_aa ? slot.b_XA.getDevicePtr() : NULL,
+								need_xa_aa ? slot.b_AA.getDevicePtr() : NULL,
 								dc_invsigma2,
 								imgX, imgY, imgSize, nr_shells, K,
 								apply_ctf_to_ref, do_ctf, ctf_premultiplied, do_pps);
 					}
 					LAUNCH_HANDLE_ERROR(cudaGetLastError());
+					DEBUG_HANDLE_ERROR(cudaEventRecord(gpu_cache->ev_bp_done[s], st));
 
-					// Download small reduction buffers
-					DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_wsum_sigma2.getHostPtr(), b_wsum_sigma2.getDevicePtr(), (size_t)nr_shells * sizeof(double), cudaMemcpyDeviceToHost, stream));
-					DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_norm_corr.getHostPtr(), b_norm_corr.getDevicePtr(), (size_t)B * sizeof(double), cudaMemcpyDeviceToHost, stream));
+#ifndef ACC_DOUBLE_PRECISION
+					// RELION_BP_COMPACT=2 live self-check for 3D --skip_align backprojection vs dense reference
+					if (do_real_updates && d_bps_arg != NULL && ref_is_3d && bpCompactMode() == 2)
+					{
+						static std::atomic<unsigned long long> skip_bp_compact_chk_ctr{0};
+						const unsigned long long cidx = skip_bp_compact_chk_ctr.fetch_add(1, std::memory_order_relaxed);
+						if (cidx < 4ULL || (cidx & 63ULL) == 0ULL)
+						{
+							int checked_classes = 0;
+							for (int cc = 0; cc < K && checked_classes < 2; cc++)
+							{
+								const AccBackprojector &bp = bundle->backprojectors[cc];
+								if (!bp.isCompact() || bp.mdlXYZ == 0 || bp.compactXYZ == 0)
+									continue;
+								bool has_w = false;
+								for (int b = 0; b < B; b++)
+								{
+									if (slot.b_norm_weights[(size_t)b * (size_t)K + (size_t)cc] > (XFLOAT)0)
+									{
+										has_w = true;
+										break;
+									}
+								}
+								if (!has_w)
+									continue;
+
+								const size_t dense_b = bp.mdlXYZ * sizeof(XFLOAT);
+								const size_t compact_b = bp.compactXYZ * sizeof(XFLOAT);
+								const size_t need_b = 3ULL * dense_b + 3ULL * compact_b
+								                    + (size_t)B * (size_t)K * sizeof(XFLOAT)
+								                    + (size_t)K * sizeof(SkipAlignBPParam)
+								                    + ((size_t)nr_shells + 3ULL * (size_t)B) * sizeof(double);
+								size_t free_b = 0, total_b = 0;
+								if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || need_b >= free_b / 2)
+								{
+									cudaGetLastError();
+									break;
+								}
+
+								XFLOAT *cr = nullptr, *ci = nullptr, *cw = nullptr;
+								XFLOAT *dr = nullptr, *di = nullptr, *dw = nullptr;
+								XFLOAT *d_nw_one = nullptr;
+								SkipAlignBPParam *d_bps_tmp = nullptr;
+								double *d_sig_tmp = nullptr, *d_nc_tmp = nullptr, *d_xa_tmp = nullptr, *d_aa_tmp = nullptr;
+								auto free_temps = [&]() {
+									if (cr) { cudaFree(cr); cr = nullptr; }
+									if (ci) { cudaFree(ci); ci = nullptr; }
+									if (cw) { cudaFree(cw); cw = nullptr; }
+									if (dr) { cudaFree(dr); dr = nullptr; }
+									if (di) { cudaFree(di); di = nullptr; }
+									if (dw) { cudaFree(dw); dw = nullptr; }
+									if (d_nw_one) { cudaFree(d_nw_one); d_nw_one = nullptr; }
+									if (d_bps_tmp) { cudaFree(d_bps_tmp); d_bps_tmp = nullptr; }
+									if (d_sig_tmp) { cudaFree(d_sig_tmp); d_sig_tmp = nullptr; }
+									if (d_nc_tmp) { cudaFree(d_nc_tmp); d_nc_tmp = nullptr; }
+									if (d_xa_tmp) { cudaFree(d_xa_tmp); d_xa_tmp = nullptr; }
+									if (d_aa_tmp) { cudaFree(d_aa_tmp); d_aa_tmp = nullptr; }
+								};
+
+								const bool alloc_ok =
+									cudaMalloc(&cr, compact_b) == cudaSuccess &&
+									cudaMalloc(&ci, compact_b) == cudaSuccess &&
+									cudaMalloc(&cw, compact_b) == cudaSuccess &&
+									cudaMalloc(&dr, dense_b) == cudaSuccess &&
+									cudaMalloc(&di, dense_b) == cudaSuccess &&
+									cudaMalloc(&dw, dense_b) == cudaSuccess &&
+									cudaMalloc(&d_nw_one, (size_t)B * (size_t)K * sizeof(XFLOAT)) == cudaSuccess &&
+									cudaMalloc(&d_bps_tmp, (size_t)K * sizeof(SkipAlignBPParam)) == cudaSuccess &&
+									cudaMalloc(&d_sig_tmp, (size_t)nr_shells * sizeof(double)) == cudaSuccess &&
+									cudaMalloc(&d_nc_tmp, (size_t)B * sizeof(double)) == cudaSuccess &&
+									(!need_xa_aa || (cudaMalloc(&d_xa_tmp, (size_t)B * sizeof(double)) == cudaSuccess &&
+									                 cudaMalloc(&d_aa_tmp, (size_t)B * sizeof(double)) == cudaSuccess));
+								if (!alloc_ok)
+								{
+									cudaGetLastError();
+									free_temps();
+									break;
+								}
+
+								cudaError_t chk_err = cudaSuccess;
+								auto acc_err = [&](cudaError_t e) { if (chk_err == cudaSuccess && e != cudaSuccess) chk_err = e; };
+								acc_err(cudaMemsetAsync(cr, 0, compact_b, st));
+								acc_err(cudaMemsetAsync(ci, 0, compact_b, st));
+								acc_err(cudaMemsetAsync(cw, 0, compact_b, st));
+								acc_err(cudaMemsetAsync(dr, 0, dense_b, st));
+								acc_err(cudaMemsetAsync(di, 0, dense_b, st));
+								acc_err(cudaMemsetAsync(dw, 0, dense_b, st));
+								acc_err(cudaMemsetAsync(d_sig_tmp, 0, (size_t)nr_shells * sizeof(double), st));
+								acc_err(cudaMemsetAsync(d_nc_tmp, 0, (size_t)B * sizeof(double), st));
+								if (need_xa_aa)
+								{
+									acc_err(cudaMemsetAsync(d_xa_tmp, 0, (size_t)B * sizeof(double), st));
+									acc_err(cudaMemsetAsync(d_aa_tmp, 0, (size_t)B * sizeof(double), st));
+								}
+
+								std::vector<XFLOAT> h_nw_one((size_t)B * (size_t)K, (XFLOAT)0);
+								for (int b = 0; b < B; b++)
+									h_nw_one[(size_t)b * (size_t)K + (size_t)cc] = slot.b_norm_weights[(size_t)b * (size_t)K + (size_t)cc];
+								acc_err(cudaMemcpyAsync(d_nw_one, h_nw_one.data(), h_nw_one.size() * sizeof(XFLOAT), cudaMemcpyHostToDevice, st));
+
+								std::vector<SkipAlignBPParam> h_bps_tmp((size_t)K);
+								for (int kc = 0; kc < K; kc++)
+									h_bps_tmp[kc] = og_cache.d_bps[kc];
+
+								// Compact run into (cr, ci, cw)
+								h_bps_tmp[cc].d_mdlReal = cr;
+								h_bps_tmp[cc].d_mdlImag = ci;
+								h_bps_tmp[cc].d_mdlWeight = cw;
+								h_bps_tmp[cc].d_compactPlanes = bp.d_compactPlanes;
+								acc_err(cudaMemcpyAsync(d_bps_tmp, h_bps_tmp.data(), (size_t)K * sizeof(SkipAlignBPParam), cudaMemcpyHostToDevice, st));
+								cuda_kernel_skip_align_wavg_bp<<<bk_grid, SKIP_ALIGN_BLOCK_SIZE, 0, st>>>(
+										og_cache.d_projs.getDevicePtr(), d_bps_tmp,
+										slot.b_eulers.getDevicePtr(),
+										slot.b_Fimg_r.getDevicePtr(), slot.b_Fimg_i.getDevicePtr(),
+										slot.b_Fimg_nm_r.getDevicePtr(), slot.b_Fimg_nm_i.getDevicePtr(),
+										do_ctf ? slot.b_Fctf.getDevicePtr() : NULL,
+										og_cache.d_Minvsigma2.getDevicePtr(), og_cache.d_Mresol.getDevicePtr(),
+										do_scale ? slot.b_scale_clamped.getDevicePtr() : NULL,
+										d_nw_one, need_xa_aa ? og_cache.d_dvp_gt3.getDevicePtr() : NULL,
+										d_sig_tmp, d_nc_tmp, d_xa_tmp, d_aa_tmp,
+										dc_invsigma2, imgX, imgY, imgSize, nr_shells, K,
+										apply_ctf_to_ref, do_ctf, ctf_premultiplied, do_pps);
+								acc_err(cudaGetLastError());
+
+								// Dense reference run into (dr, di, dw)
+								h_bps_tmp[cc].d_mdlReal = dr;
+								h_bps_tmp[cc].d_mdlImag = di;
+								h_bps_tmp[cc].d_mdlWeight = dw;
+								h_bps_tmp[cc].d_compactPlanes = NULL;
+								acc_err(cudaMemcpyAsync(d_bps_tmp, h_bps_tmp.data(), (size_t)K * sizeof(SkipAlignBPParam), cudaMemcpyHostToDevice, st));
+								cuda_kernel_skip_align_wavg_bp<<<bk_grid, SKIP_ALIGN_BLOCK_SIZE, 0, st>>>(
+										og_cache.d_projs.getDevicePtr(), d_bps_tmp,
+										slot.b_eulers.getDevicePtr(),
+										slot.b_Fimg_r.getDevicePtr(), slot.b_Fimg_i.getDevicePtr(),
+										slot.b_Fimg_nm_r.getDevicePtr(), slot.b_Fimg_nm_i.getDevicePtr(),
+										do_ctf ? slot.b_Fctf.getDevicePtr() : NULL,
+										og_cache.d_Minvsigma2.getDevicePtr(), og_cache.d_Mresol.getDevicePtr(),
+										do_scale ? slot.b_scale_clamped.getDevicePtr() : NULL,
+										d_nw_one, need_xa_aa ? og_cache.d_dvp_gt3.getDevicePtr() : NULL,
+										d_sig_tmp, d_nc_tmp, d_xa_tmp, d_aa_tmp,
+										dc_invsigma2, imgX, imgY, imgSize, nr_shells, K,
+										apply_ctf_to_ref, do_ctf, ctf_premultiplied, do_pps);
+								acc_err(cudaGetLastError());
+
+								std::vector<XFLOAT> hcr, hci, hcw, hdr, hdi, hdw;
+								try
+								{
+									hcr.resize(bp.compactXYZ); hci.resize(bp.compactXYZ); hcw.resize(bp.compactXYZ);
+									hdr.resize(bp.mdlXYZ); hdi.resize(bp.mdlXYZ); hdw.resize(bp.mdlXYZ);
+								}
+								catch (...)
+								{
+									free_temps();
+									throw;
+								}
+								acc_err(cudaMemcpyAsync(hcr.data(), cr, compact_b, cudaMemcpyDeviceToHost, st));
+								acc_err(cudaMemcpyAsync(hci.data(), ci, compact_b, cudaMemcpyDeviceToHost, st));
+								acc_err(cudaMemcpyAsync(hcw.data(), cw, compact_b, cudaMemcpyDeviceToHost, st));
+								acc_err(cudaMemcpyAsync(hdr.data(), dr, dense_b, cudaMemcpyDeviceToHost, st));
+								acc_err(cudaMemcpyAsync(hdi.data(), di, dense_b, cudaMemcpyDeviceToHost, st));
+								acc_err(cudaMemcpyAsync(hdw.data(), dw, dense_b, cudaMemcpyDeviceToHost, st));
+								acc_err(cudaStreamSynchronize(st));
+								free_temps();
+								if (chk_err != cudaSuccess)
+									REPORT_ERROR(std::string("RELION_BP_COMPACT=2 skip_align CUDA error: ") + cudaGetErrorString(chk_err));
+
+								size_t pad_bad = 0;
+								if (!bpcompact::checkCompactPaddingZero(hcr.data(), hci.data(), hcw.data(), bp.compactHostPlanes, pad_bad))
+									REPORT_ERROR("RELION_BP_COMPACT=2 skip_align non-zero compact padding voxels: " + std::to_string(pad_bad));
+
+								std::vector<XFLOAT> her(bp.mdlXYZ), hei(bp.mdlXYZ), hew(bp.mdlXYZ);
+								bpcompact::expandCompactToDense(
+										hcr.data(), hci.data(), hcw.data(),
+										her.data(), hei.data(), hew.data(),
+										bp.mdlX, bp.mdlY, bp.mdlZ, bp.compactHostPlanes);
+
+								double er = 0.0, rr2 = 0.0, ei = 0.0, ri2 = 0.0, ew = 0.0, rw2 = 0.0;
+								size_t out_nonzero = 0;
+								const size_t mdl_xy = (size_t)bp.mdlX * (size_t)bp.mdlY;
+								for (int z = 0; z < bp.mdlZ; ++z)
+								{
+									const bpcompact::BpCompactHostPlane &p = bp.compactHostPlanes[z];
+									const bool has_plane = (p.x_count > 0 && p.y_max >= p.y_min);
+									const size_t z_base = (size_t)z * mdl_xy;
+									for (int y = 0; y < bp.mdlY; ++y)
+									{
+										const bool active_y = has_plane && (y >= p.y_min && y <= p.y_max);
+										const size_t row = z_base + (size_t)y * (size_t)bp.mdlX;
+										for (int x = 0; x < bp.mdlX; ++x)
+										{
+											const size_t idx = row + (size_t)x;
+											const bool in_support = active_y && (x < p.x_count);
+											const double crv = (double)her[idx], civ = (double)hei[idx], cwv = (double)hew[idx];
+											const double drv = (double)hdr[idx], div = (double)hdi[idx], dwv = (double)hdw[idx];
+											if (!std::isfinite(crv) || !std::isfinite(civ) || !std::isfinite(cwv) ||
+											    !std::isfinite(drv) || !std::isfinite(div) || !std::isfinite(dwv))
+												REPORT_ERROR("RELION_BP_COMPACT=2 skip_align non-finite value detected");
+											if (!in_support)
+											{
+												if (hdr[idx] != 0.0f || hdi[idx] != 0.0f || hdw[idx] != 0.0f)
+													++out_nonzero;
+											}
+											else
+											{
+												const double ddr = crv - drv; er += ddr * ddr; rr2 += drv * drv;
+												const double ddi = civ - div; ei += ddi * ddi; ri2 += div * div;
+												const double ddw = cwv - dwv; ew += ddw * ddw; rw2 += dwv * dwv;
+											}
+										}
+									}
+								}
+								if (out_nonzero > 0)
+									REPORT_ERROR("RELION_BP_COMPACT=2 skip_align dense reference wrote non-zero outside compact support: " + std::to_string(out_nonzero));
+								const double rel_r = (rr2 > 0.0) ? std::sqrt(er / rr2) : std::sqrt(er);
+								const double rel_i = (ri2 > 0.0) ? std::sqrt(ei / ri2) : std::sqrt(ei);
+								const double rel_w = (rw2 > 0.0) ? std::sqrt(ew / rw2) : std::sqrt(ew);
+								if (rel_r > 1e-5 || rel_i > 1e-5 || rel_w > 1e-5)
+									REPORT_ERROR("RELION_BP_COMPACT=2 skip_align mismatch vs dense: rel_r=" +
+											std::to_string(rel_r) + " rel_i=" + std::to_string(rel_i) + " rel_w=" + std::to_string(rel_w));
+								checked_classes++;
+							}
+						}
+					}
+#endif
+
+					// Download small reduction buffers asynchronously on slot stream st
+					DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_wsum_sigma2.getHostPtr(), slot.b_wsum_sigma2.getDevicePtr(), (size_t)nr_shells * sizeof(double), cudaMemcpyDeviceToHost, st));
+					DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_norm_corr.getHostPtr(), slot.b_norm_corr.getDevicePtr(), (size_t)B * sizeof(double), cudaMemcpyDeviceToHost, st));
 					if (need_xa_aa)
 					{
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_XA.getHostPtr(), b_XA.getDevicePtr(), (size_t)B * sizeof(double), cudaMemcpyDeviceToHost, stream));
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_AA.getHostPtr(), b_AA.getDevicePtr(), (size_t)B * sizeof(double), cudaMemcpyDeviceToHost, stream));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_XA.getHostPtr(), slot.b_XA.getDevicePtr(), (size_t)B * sizeof(double), cudaMemcpyDeviceToHost, st));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_AA.getHostPtr(), slot.b_AA.getDevicePtr(), (size_t)B * sizeof(double), cudaMemcpyDeviceToHost, st));
 					}
 					if (chunk_gpu_prep && imgY < fullY)
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_highres_sigma2.getHostPtr(), b_highres_sigma2.getDevicePtr(), (size_t)full_shells * sizeof(double), cudaMemcpyDeviceToHost, stream));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_highres_sigma2.getHostPtr(), slot.b_highres_sigma2.getDevicePtr(), (size_t)full_shells * sizeof(double), cudaMemcpyDeviceToHost, st));
 					if (chunk_gpu_prep && do_ctf && ctf_premultiplied)
-						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(b_wsum_ctf2.getHostPtr(), b_wsum_ctf2.getDevicePtr(), (size_t)nr_shells * sizeof(double), cudaMemcpyDeviceToHost, stream));
-					DEBUG_HANDLE_ERROR(cudaStreamSynchronize(stream));
+						DEBUG_HANDLE_ERROR(cudaMemcpyAsync(slot.b_wsum_ctf2.getHostPtr(), slot.b_wsum_ctf2.getDevicePtr(), (size_t)nr_shells * sizeof(double), cudaMemcpyDeviceToHost, st));
+					DEBUG_HANDLE_ERROR(cudaEventRecord(gpu_cache->ev_done[s], st));
+				};
+
+				auto captureSnapshot = [&](int chunk_idx, int s, DbufChunkSnapshot &snap)
+				{
+					const int chunk_start = chunk_idx * B_max;
+					const int B = std::min(B_max, g_count - chunk_start);
+					const size_t chunk_pix = (size_t)B * (size_t)imgSize;
+					SkipAlignChunkSlot &slot = slots[s];
+					cudaStream_t st = slot_streams[s];
+
+					snap.B = B;
+					snap.diff2.assign(slot.b_diff2.getHostPtr(), slot.b_diff2.getHostPtr() + (size_t)B * (size_t)K);
+					snap.norm_weights.assign(slot.b_norm_weights.getHostPtr(), slot.b_norm_weights.getHostPtr() + (size_t)B * (size_t)K);
+					snap.wsum_sigma2.assign(slot.b_wsum_sigma2.getHostPtr(), slot.b_wsum_sigma2.getHostPtr() + (size_t)nr_shells);
+					snap.norm_corr.assign(slot.b_norm_corr.getHostPtr(), slot.b_norm_corr.getHostPtr() + (size_t)B);
+					if (need_xa_aa)
+					{
+						snap.XA.assign(slot.b_XA.getHostPtr(), slot.b_XA.getHostPtr() + (size_t)B);
+						snap.AA.assign(slot.b_AA.getHostPtr(), slot.b_AA.getHostPtr() + (size_t)B);
+					}
+					if (chunk_gpu_prep && imgY < fullY)
+					{
+						snap.highres_Xi2.assign(slot.b_highres_Xi2.getHostPtr(), slot.b_highres_Xi2.getHostPtr() + (size_t)B);
+						snap.highres_sigma2.assign(slot.b_highres_sigma2.getHostPtr(), slot.b_highres_sigma2.getHostPtr() + (size_t)full_shells);
+					}
+					if (chunk_gpu_prep && do_ctf && ctf_premultiplied)
+						snap.wsum_ctf2.assign(slot.b_wsum_ctf2.getHostPtr(), slot.b_wsum_ctf2.getHostPtr() + (size_t)nr_shells);
+					snap.Fimg_nm_r.resize(chunk_pix);
+					snap.Fimg_nm_i.resize(chunk_pix);
+					DEBUG_HANDLE_ERROR(cudaMemcpyAsync(snap.Fimg_nm_r.data(), slot.b_Fimg_nm_r.getDevicePtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
+					DEBUG_HANDLE_ERROR(cudaMemcpyAsync(snap.Fimg_nm_i.data(), slot.b_Fimg_nm_i.getDevicePtr(), chunk_pix * sizeof(XFLOAT), cudaMemcpyDeviceToHost, st));
+					DEBUG_HANDLE_ERROR(cudaStreamSynchronize(st));
+				};
+
+				auto finalizePhaseC = [&](int chunk_idx, int s)
+				{
+					const int chunk_start = chunk_idx * B_max;
+					const int B = std::min(B_max, g_count - chunk_start);
+					SkipAlignChunkSlot &slot = slots[s];
+
+					DEBUG_HANDLE_ERROR(cudaEventSynchronize(gpu_cache->ev_done[s]));
+
+					if (do_dbuf_verify && chunk_idx < 2)
+						captureSnapshot(chunk_idx, s, dbuf_snaps[chunk_idx]);
 
 					// Accumulate sigma2_noise, high-res extension, norm_correction, scale_correction, and ctf_premultiplied ctf2
-					for (int s = 0; s < nr_shells; s++)
-						thr_wsum_sigma2_noise[s] += b_wsum_sigma2[s];
+					for (int sh = 0; sh < nr_shells; sh++)
+						thr_wsum_sigma2_noise[sh] += slot.b_wsum_sigma2[sh];
 
 					if (chunk_gpu_prep && imgY < fullY)
 					{
 						for (int ires = nr_shells; ires < full_shells; ires++)
-							thr_wsum_sigma2_noise[ires] += b_highres_sigma2[ires];
+							thr_wsum_sigma2_noise[ires] += slot.b_highres_sigma2[ires];
 					}
 					if (chunk_gpu_prep && do_ctf && ctf_premultiplied)
 					{
-						for (int s = 0; s < nr_shells; s++)
-							thr_wsum_ctf2[s] += b_wsum_ctf2[s];
+						for (int sh = 0; sh < nr_shells; sh++)
+							thr_wsum_ctf2[sh] += slot.b_wsum_ctf2[sh];
 					}
 
 					for (int b = 0; b < B; b++)
 					{
 						const SkipAlignPreparedPart &part = prepared[(size_t)indices[(size_t)(g_begin + chunk_start + b)]];
-						double wsum_norm_b = b_norm_corr[b];
+						double wsum_norm_b = slot.b_norm_corr[b];
 
 						if (imgY < fullY)
 						{
 							if (chunk_gpu_prep)
 							{
-								wsum_norm_b += b_highres_Xi2[b];
+								wsum_norm_b += slot.b_highres_Xi2[b];
 							}
 							else
 							{
@@ -2607,13 +3319,13 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 						{
 							const RFLOAT old_kfac = DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_CTF_KFACTOR);
 							DIRECT_A2D_ELEM(baseMLO->exp_metadata, part.metadata_offset, METADATA_CTF_KFACTOR) =
-								baseMLO->computeUpdatedPerParticleScale(old_kfac, b_XA[b], b_AA[b]);
+								baseMLO->computeUpdatedPerParticleScale(old_kfac, slot.b_XA[b], slot.b_AA[b]);
 						}
 						else if (do_scale)
 						{
 							const double csc = (double)part.clamped_scale;
-							thr_group_XA[part.group_id] += b_XA[b] / csc;
-							thr_group_AA[part.group_id] += b_AA[b] / (csc * csc);
+							thr_group_XA[part.group_id] += slot.b_XA[b] / csc;
+							thr_group_AA[part.group_id] += slot.b_AA[b] / (csc * csc);
 						}
 
 						if (ctf_premultiplied && (!chunk_gpu_prep || !do_ctf))
@@ -2641,7 +3353,124 @@ void cudaExpectationSomeParticlesSkipAlign(MlOptimiser *baseMLO, long int my_fir
 							}
 						}
 					}
-				} // end chunk_start
+				};
+
+				if (num_slots == 2 && num_chunks >= 2)
+				{
+					// Double-buffered 2-slot ping-pong pipeline:
+					// Host pack + H2D + GPU prep/FFT/diff2 of chunk c+1 overlaps GPU wavg_bp of chunk c.
+					// Exact deterministic chunk ordering is enforced for host updates and GPU backprojection.
+					launchPhaseA(0, 0);
+					for (int chunk_idx = 0; chunk_idx < num_chunks; chunk_idx++)
+					{
+						const int s = chunk_idx & 1;
+						const int other = 1 - s;
+						computeWeightsAndLaunchPhaseB(
+								chunk_idx, s,
+								/*wait_prev_bp=*/(chunk_idx > 0), other,
+								/*do_real_updates=*/true,
+								og_cache.d_bps.getDevicePtr());
+						if (chunk_idx > 0)
+							finalizePhaseC(chunk_idx - 1, other);
+						if (chunk_idx + 1 < num_chunks)
+							launchPhaseA(chunk_idx + 1, other);
+					}
+					finalizePhaseC(num_chunks - 1, (num_chunks - 1) & 1);
+				}
+				else
+				{
+					// Single-slot sequential path (RELION_SKIP_ALIGN_DBUF=0, 1 chunk, or tight-VRAM fallback)
+					for (int chunk_idx = 0; chunk_idx < num_chunks; chunk_idx++)
+					{
+						launchPhaseA(chunk_idx, 0);
+						computeWeightsAndLaunchPhaseB(
+								chunk_idx, 0,
+								/*wait_prev_bp=*/false, 0,
+								/*do_real_updates=*/true,
+								og_cache.d_bps.getDevicePtr());
+						finalizePhaseC(chunk_idx, 0);
+					}
+				}
+
+				// RELION_SKIP_ALIGN_DBUF=2 live self-check: replay chunks 0..1 single-buffered on slot 0
+				// (without mutating backprojectors/metadata/accumulators) and compare vs double-buffered snapshots
+				if (do_dbuf_verify)
+				{
+					auto checkVecDbl = [&](const char *label, int cidx, const std::vector<double> &a, const std::vector<double> &b)
+					{
+						if (a.size() != b.size())
+							REPORT_ERROR(std::string("RELION_SKIP_ALIGN_DBUF=2 size mismatch in ") + label);
+						double max_err = 0.0;
+						for (size_t i = 0; i < a.size(); i++)
+						{
+							const double va = a[i];
+							const double vb = b[i];
+							if (!std::isfinite(va) || !std::isfinite(vb))
+								REPORT_ERROR(std::string("RELION_SKIP_ALIGN_DBUF=2 non-finite value in ") + label +
+										" chunk=" + std::to_string(cidx) + " idx=" + std::to_string(i));
+							const double denom = std::max(1.0, std::abs(vb));
+							const double err = std::abs(va - vb) / denom;
+							if (err > max_err) max_err = err;
+						}
+						if (max_err > 1e-6)
+							REPORT_ERROR(std::string("RELION_SKIP_ALIGN_DBUF=2 mismatch in ") + label +
+									" chunk=" + std::to_string(cidx) + " max_err=" + std::to_string(max_err));
+					};
+					auto checkVecXf = [&](const char *label, int cidx, const std::vector<XFLOAT> &a, const std::vector<XFLOAT> &b)
+					{
+						if (a.size() != b.size())
+							REPORT_ERROR(std::string("RELION_SKIP_ALIGN_DBUF=2 size mismatch in ") + label);
+						double max_err = 0.0;
+						for (size_t i = 0; i < a.size(); i++)
+						{
+							const double va = (double)a[i];
+							const double vb = (double)b[i];
+							if (!std::isfinite(va) || !std::isfinite(vb))
+								REPORT_ERROR(std::string("RELION_SKIP_ALIGN_DBUF=2 non-finite value in ") + label +
+										" chunk=" + std::to_string(cidx) + " idx=" + std::to_string(i));
+							const double denom = std::max(1.0, std::abs(vb));
+							const double err = std::abs(va - vb) / denom;
+							if (err > max_err) max_err = err;
+						}
+						if (max_err > 1e-6)
+							REPORT_ERROR(std::string("RELION_SKIP_ALIGN_DBUF=2 mismatch in ") + label +
+									" chunk=" + std::to_string(cidx) + " max_err=" + std::to_string(max_err));
+					};
+
+					for (int cidx = 0; cidx < 2; cidx++)
+					{
+						launchPhaseA(cidx, 0);
+						computeWeightsAndLaunchPhaseB(
+								cidx, 0,
+								/*wait_prev_bp=*/false, 0,
+								/*do_real_updates=*/false,
+								/*d_bps_arg=*/NULL);
+						DEBUG_HANDLE_ERROR(cudaEventSynchronize(gpu_cache->ev_done[0]));
+						DbufChunkSnapshot sbuf_snap;
+						captureSnapshot(cidx, 0, sbuf_snap);
+
+						checkVecDbl("diff2", cidx, dbuf_snaps[cidx].diff2, sbuf_snap.diff2);
+						checkVecXf("norm_weights", cidx, dbuf_snaps[cidx].norm_weights, sbuf_snap.norm_weights);
+						checkVecDbl("wsum_sigma2", cidx, dbuf_snaps[cidx].wsum_sigma2, sbuf_snap.wsum_sigma2);
+						checkVecDbl("norm_corr", cidx, dbuf_snaps[cidx].norm_corr, sbuf_snap.norm_corr);
+						if (need_xa_aa)
+						{
+							checkVecDbl("XA", cidx, dbuf_snaps[cidx].XA, sbuf_snap.XA);
+							checkVecDbl("AA", cidx, dbuf_snaps[cidx].AA, sbuf_snap.AA);
+						}
+						if (chunk_gpu_prep && imgY < fullY)
+						{
+							checkVecDbl("highres_Xi2", cidx, dbuf_snaps[cidx].highres_Xi2, sbuf_snap.highres_Xi2);
+							checkVecDbl("highres_sigma2", cidx, dbuf_snaps[cidx].highres_sigma2, sbuf_snap.highres_sigma2);
+						}
+						if (chunk_gpu_prep && do_ctf && ctf_premultiplied)
+							checkVecDbl("wsum_ctf2", cidx, dbuf_snaps[cidx].wsum_ctf2, sbuf_snap.wsum_ctf2);
+						checkVecXf("Fimg_nm_r", cidx, dbuf_snaps[cidx].Fimg_nm_r, sbuf_snap.Fimg_nm_r);
+						checkVecXf("Fimg_nm_i", cidx, dbuf_snaps[cidx].Fimg_nm_i, sbuf_snap.Fimg_nm_i);
+					}
+					std::cout << " [RELION_SKIP_ALIGN_DBUF=2] PASS double-buffered vs single-buffered --skip_align (og="
+					          << og << ", B_max=" << B_max << ", chunks_checked=2, tol<=1e-6)" << std::endl;
+				}
 
 				// Merge per-GPU-thread weighted sums into baseMLO->wsum_model
 				#pragma omp critical(SkipAlign_global)

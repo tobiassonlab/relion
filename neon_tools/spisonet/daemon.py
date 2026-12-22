@@ -742,15 +742,13 @@ class SpIsoNetDaemonServer:
                 pass
             self.server_sock = None
         if self.socket_path:
-            for p in (self.socket_path, self.socket_path + ".lock", self.socket_path + ".log"):
-                if os.path.exists(p):
-                    try:
-                        os.unlink(p)
-                    except OSError:
-                        pass
-            sock_dir = os.path.dirname(os.path.abspath(self.socket_path))
-            if sock_dir and os.path.basename(sock_dir).startswith(f"spisonet_neon_{os.getuid()}_"):
-                shutil.rmtree(sock_dir, ignore_errors=True)
+            # Unlink only the listening socket. Preserve .lock (prevents startup lock-inode races
+            # across concurrent peer clients), .log (preserves crash tracebacks), and sock_dir.
+            if os.path.exists(self.socket_path):
+                try:
+                    os.unlink(self.socket_path)
+                except OSError:
+                    pass
         if self.shm_dir and os.path.isdir(self.shm_dir):
             shutil.rmtree(self.shm_dir, ignore_errors=True)
 

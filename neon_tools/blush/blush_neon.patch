@@ -2,7 +2,7 @@
 # License: MIT License (Copyright (c) 2023 3dem). See neon_tools/blush/LICENSE for verbatim terms.
 
 diff --git a/relion_blush/command_line.py b/relion_blush/command_line.py
-index aeb3ed4..9766fb1 100644
+index aeb3ed4..9bd95e7 100644
 --- a/relion_blush/command_line.py
 +++ b/relion_blush/command_line.py
 @@ -8,7 +8,6 @@ if sys.version_info < (3, 0):
@@ -13,7 +13,7 @@ index aeb3ed4..9766fb1 100644
  from loguru import logger
  
  try:
-@@ -30,70 +29,133 @@ from relion_blush.util import *
+@@ -30,70 +29,142 @@ from relion_blush.util import *
  EPS = 1e-6
  
  
@@ -84,10 +84,19 @@ index aeb3ed4..9766fb1 100644
      # Load and prepare volumes --------
      t = time.time()
 -    recons_unfil, recons = get_reconstructions(data)
-+    fft_dev = device if (device.type == "cuda" and int(data["original_size"]) <= 512) else torch.device("cpu")
-+    recons_unfil, recons = get_reconstructions(
-+        data, device=fft_dev, need_unfil=True, need_reg=need_reg, return_torch=True
-+    )
++    fft_dev = select_fft_device(device, int(data["original_size"]))
++    try:
++        recons_unfil, recons = get_reconstructions(
++            data, device=fft_dev, need_unfil=True, need_reg=need_reg, return_torch=True
++        )
++    except Exception as _fft_exc:
++        if fft_dev.type == "cuda" and is_oom_error(_fft_exc):
++            torch.cuda.empty_cache()
++            recons_unfil, recons = get_reconstructions(
++                data, device=torch.device("cpu"), need_unfil=True, need_reg=need_reg, return_torch=True
++            )
++        else:
++            raise
      logger.info(f"Resample time {round(time.time() - t, 2)} s")
  
      # Volume pre-process -----------------------
@@ -177,7 +186,7 @@ index aeb3ed4..9766fb1 100644
      logger.info(f"Post-processing rescale time {round(time.time() - t, 2)} s")
  
      # Output debug data ---------------------
-@@ -101,147 +163,252 @@ def refine3d(data, model, device, strides, batch_size, debug=False, skip_spectra
+@@ -101,147 +172,261 @@ def refine3d(data, model, device, strides, batch_size, debug=False, skip_spectra
          save_mrc(
              denoise_input,
              data["output_path"][:-4] + "_debug_denoise_input.mrc",
@@ -298,10 +307,19 @@ index aeb3ed4..9766fb1 100644
  
 +    # Load and prepare volumes (skip unused recons_unfil!) --------
 +    t = time.time()
-+    fft_dev = device if (device.type == "cuda" and int(data["original_size"]) <= 512) else torch.device("cpu")
-+    _, recons = get_reconstructions(
-+        data, device=fft_dev, need_unfil=False, need_reg=True, return_torch=True
-+    )
++    fft_dev = select_fft_device(device, int(data["original_size"]))
++    try:
++        _, recons = get_reconstructions(
++            data, device=fft_dev, need_unfil=False, need_reg=True, return_torch=True
++        )
++    except Exception as _fft_exc:
++        if fft_dev.type == "cuda" and is_oom_error(_fft_exc):
++            torch.cuda.empty_cache()
++            _, recons = get_reconstructions(
++                data, device=torch.device("cpu"), need_unfil=False, need_reg=True, return_torch=True
++            )
++        else:
++            raise
      logger.info(f"Resample time {round(time.time() - t, 2)} s")
  
      # Run model -----------------------
@@ -467,9 +485,9 @@ index aeb3ed4..9766fb1 100644
 +    parser.add_argument(
 +        '--precision',
 +        type=str,
-+        choices=["fp32", "fp32_strict", "fp16", "bf16"],
++        choices=["fp32", "fp32_strict", "fp16", "bf16", "auto"],
 +        default=default_prec,
-+        help="Denoiser inference precision (default: fp32; fp32_strict disables TF32; fp16/bf16 opt-in AMP).",
++        help="Denoiser inference precision (default: fp32; fp32_strict disables TF32; fp16/bf16/auto opt-in AMP).",
 +    )
 +    parser.add_argument(
 +        '--compile',
@@ -486,7 +504,7 @@ index aeb3ed4..9766fb1 100644
      args = parser.parse_args()
  
      # Load data -------------------------
-@@ -265,7 +432,7 @@ def main():
+@@ -265,7 +450,7 @@ def main():
              enqueue=True,
              rotation="500 MB",
              diagnose=True,
@@ -495,7 +513,7 @@ index aeb3ed4..9766fb1 100644
          )
  
      if do_log:
-@@ -277,7 +444,7 @@ def main():
+@@ -277,7 +462,7 @@ def main():
      model, model_path = install_and_load_model(
          name=args.model_name,
          device="cpu",
@@ -504,7 +522,7 @@ index aeb3ed4..9766fb1 100644
      )
  
      if do_log:
-@@ -297,20 +464,8 @@ def main():
+@@ -297,20 +482,8 @@ def main():
              print("No job target was specified for Blush regularization... exiting!")
          exit(0)
  
@@ -526,7 +544,7 @@ index aeb3ed4..9766fb1 100644
          device_str = None
          if torch.cuda.is_available():
              device_count = torch.cuda.device_count()
-@@ -329,28 +484,28 @@ def main():
+@@ -329,28 +502,31 @@ def main():
      device = device_lock.get_device()
      logger.info(f"Selected device: {device}")
      device = torch.device(device)
@@ -551,7 +569,10 @@ index aeb3ed4..9766fb1 100644
 +        precision=args.precision,
 +        do_compile=args.compile,
 +        logger_fn=logger.warning if do_log else None,
++        model_name=args.model_name,
 +    )
++    eff_precision = getattr(model, "_blush_eff_precision", resolve_blush_precision(args.precision, device, model=model, model_name=args.model_name))
++    logger.info(f"Resolved inference precision: {eff_precision} (requested={args.precision})")
 +
 +    with torch.no_grad():
 +        run_blush_job(
@@ -565,16 +586,21 @@ index aeb3ed4..9766fb1 100644
 -    else:
 -        raise NotImplementedError(f"Mode not supported: {data['mode']}")
 +            skip_spectral_trailing=args.skip_spectral_trailing,
-+            precision=args.precision,
++            precision=eff_precision,
 +        )
  
      print("success")
  
 diff --git a/relion_blush/util.py b/relion_blush/util.py
-index 3e6224e..e8d73c6 100755
+index 3e6224e..ecda210 100755
 --- a/relion_blush/util.py
 +++ b/relion_blush/util.py
-@@ -6,12 +6,33 @@ import time
+@@ -2,16 +2,41 @@
+ import os
+ import re
+ import sys
++import threading
+ import time
  import types
  
  import torch
@@ -605,10 +631,13 @@ index 3e6224e..e8d73c6 100755
 +    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
 +
 +
++is_oom_error = _is_oom_error
++
++
  class ScanningBlockIterator:
      def __init__(self, shape, block_size, strides):
          self.z_range = self.get_range(shape[0], block_size, strides)
-@@ -26,7 +47,7 @@ class ScanningBlockIterator:
+@@ -26,7 +51,7 @@ class ScanningBlockIterator:
      @staticmethod
      def get_range(span, block_size, strides):
          r = list(np.arange(0, span - block_size, strides))
@@ -617,7 +646,7 @@ index 3e6224e..e8d73c6 100755
              r += [span - block_size]
          return r
  
-@@ -57,31 +78,49 @@ class ScanningBlockIterator:
+@@ -57,31 +82,49 @@ class ScanningBlockIterator:
  
  def get_fourier_shells(shape):
      (z, y, x) = shape
@@ -685,7 +714,7 @@ index 3e6224e..e8d73c6 100755
  
  
  def get_std_layer(grid):
-@@ -92,64 +131,184 @@ def get_std_layer(grid):
+@@ -92,64 +135,465 @@ def get_std_layer(grid):
  
  def make_weight_box(size, margin=3):
      margin = margin - 1 if margin > 0 else 1
@@ -751,6 +780,297 @@ index 3e6224e..e8d73c6 100755
      return scale
  
  
++def _cuda_hw_bf16_supported(device):
++    """Check native hardware BF16 support on a specific CUDA device (no SW emulation on Turing)."""
++    dev = torch.device(device)
++    if dev.type != "cuda" or not torch.cuda.is_available():
++        return False
++    try:
++        major, _ = torch.cuda.get_device_capability(dev)
++        if major < 8:
++            return False
++        with torch.cuda.device(dev):
++            try:
++                return bool(torch.cuda.is_bf16_supported(including_emulation=False))
++            except TypeError:
++                return bool(torch.cuda.is_bf16_supported())
++    except Exception:
++        return False
++
++
++def _cuda_autocast_ctx(enabled=True, dtype=None):
++    """PyTorch 2.0-2.6+ compatible CUDA autocast context manager."""
++    if hasattr(torch, "amp") and hasattr(torch.amp, "autocast"):
++        return torch.amp.autocast("cuda", enabled=enabled, dtype=dtype)
++    return torch.cuda.amp.autocast(enabled=enabled, dtype=dtype)
++
++
++def select_fft_device(device, original_size):
++    """Dynamically pick GPU vs CPU for 3D Blush pre/post FFTs based on live free VRAM."""
++    dev = torch.device(device)
++    if dev.type != "cuda" or not torch.cuda.is_available():
++        return torch.device("cpu")
++    try:
++        vol_bytes = int(original_size) ** 3 * 4
++        with torch.cuda.device(dev):
++            free_b, _ = torch.cuda.mem_get_info(dev)
++        # Require headroom for volumes + 3D cuFFT workspace + UNet activations + 2 GiB safety margin
++        if free_b > (12 * vol_bytes + (2 << 30)):
++            return dev
++    except Exception:
++        pass
++    return torch.device("cpu")
++
++
++_AUTO_PRECISION_LOCK = threading.Lock()
++_AUTO_PRECISION_CACHE = {}
++_AUTO_PRECISION_CHECKED = set()
++
++
++def _get_blush_auto_bench_mode():
++    """Return RELION_BLUSH_AUTO_BENCH mode: 0=legacy SM>=80 heuristic, 1=startup UNet microbench [default], 2=live self-check."""
++    raw = (os.environ.get("RELION_BLUSH_AUTO_BENCH") or "1").strip()
++    try:
++        v = int(raw)
++    except ValueError:
++        return 1
++    if v < 0:
++        return 0
++    if v > 2:
++        return 2
++    return v
++
++
++def _patch_upsample_for_bf16(model):
++    """On PyTorch < 2.2, nn.Upsample(mode='trilinear') lacks bf16 CUDA kernel; run Upsample in fp32 (no-op for fp32)."""
++    if _TORCH_VERSION >= (2, 2) or model is None:
++        return
++    for mod in model.modules():
++        if isinstance(mod, nn.Upsample) and not getattr(mod, "_blush_bf16_patched", False):
++            orig_forward = mod.forward
++
++            def _fp32_upsample_forward(x, _orig=orig_forward):
++                if x.dtype == torch.bfloat16:
++                    with _cuda_autocast_ctx(enabled=False):
++                        return _orig(x.float()).to(torch.bfloat16)
++                return _orig(x)
++
++            mod.forward = _fp32_upsample_forward
++            mod._blush_bf16_patched = True
++
++
++def _apply_cudnn_memory_format(model, device):
++    """Apply channels_last_3d on cuDNN >= 9 (cuDNN 8.5 on torch 2.0.1 can fall back to slow paths)."""
++    if device.type == "cuda":
++        cudnn_ver = torch.backends.cudnn.version()
++        if cudnn_ver is not None and cudnn_ver >= 9000:
++            try:
++                model = model.to(memory_format=torch.channels_last_3d)
++            except Exception:
++                pass
++    return model
++
++
++def _pearson_corr_flat(a, b):
++    """Compute FP64 Pearson correlation between two finite float tensors."""
++    af = a.detach().to(dtype=torch.float64, device="cpu").reshape(-1)
++    bf = b.detach().to(dtype=torch.float64, device="cpu").reshape(-1)
++    if af.numel() == 0:
++        return 1.0
++    am = af - af.mean()
++    bm = bf - bf.mean()
++    denom = float(torch.sqrt(torch.sum(am * am) * torch.sum(bm * bm)).item())
++    if denom <= 0.0:
++        return 1.0 if float(torch.max(torch.abs(af - bf)).item()) == 0.0 else 0.0
++    return float(torch.sum(am * bm).item()) / denom
++
++
++def _benchmark_auto_precision_on_device(device, model=None, model_name=None, logger_fn=None, self_check=False):
++    """Microbenchmark FP32 (cuDNN TF32) vs BF16 AMP on the actual loaded Blush UNet (or representative 3D Conv fallback)."""
++    dev = torch.device(device)
++    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
++    bs_dim = int(getattr(model, "block_size", 96) or 96) if model is not None else 64
++    bs_dim = max(32, min(bs_dim, 128))
++    cudnn_ver = torch.backends.cudnn.version() or 0
++
++    def _log(msg):
++        if logger_fn is not None:
++            try:
++                logger_fn(msg)
++                return
++            except Exception:
++                pass
++        print(msg, flush=True)
++
++    probe_model = model
++    owns_probe = False
++    if probe_model is None:
++        # Lightweight 3D conv fallback matching Blush's 3x3x3 channel geometry when called without a model
++        class _ProbeConv3d(nn.Module):
++            def __init__(self):
++                super().__init__()
++                self.c1 = nn.Conv3d(2, 64, kernel_size=3, padding=1)
++                self.c2 = nn.Conv3d(64, 64, kernel_size=3, padding=1)
++                self.c3 = nn.Conv3d(64, 1, kernel_size=3, padding=1)
++
++            def forward(self, x0, x1):
++                h = torch.stack([x0, x1], dim=1)
++                h = F.relu(self.c1(h))
++                h = F.relu(self.c2(h))
++                out = self.c3(h).squeeze(1)
++                return out, None
++
++        probe_model = _ProbeConv3d()
++        owns_probe = True
++
++    configure_torch_precision("fp32")
++    with torch.cuda.device(dev):
++        probe_model = probe_model.to(dev)
++        probe_model.eval()
++        probe_model = _apply_cudnn_memory_format(probe_model, dev)
++        _patch_upsample_for_bf16(probe_model)
++
++        # Prefer batch=2 for realistic throughput, stepping down to batch=1 on tight VRAM
++        last_err = None
++        try:
++            for probe_bs in (2, 1):
++                x0 = x1 = out_fp32 = out_bf16 = None
++                try:
++                    gen = torch.Generator(device=dev)
++                    gen.manual_seed(12345)
++                    x0 = torch.randn((probe_bs, bs_dim, bs_dim, bs_dim), device=dev, dtype=torch.float32, generator=gen)
++                    x1 = torch.abs(torch.randn((probe_bs, bs_dim, bs_dim, bs_dim), device=dev, dtype=torch.float32, generator=gen)) + 0.1
++
++                    def _time_mode(use_bf16):
++                        times = []
++                        with torch.no_grad():
++                            # 1 warmup pass (also lets cuDNN benchmark select optimal kernels)
++                            if use_bf16:
++                                with _cuda_autocast_ctx(enabled=True, dtype=torch.bfloat16):
++                                    _ = probe_model(x0, x1)
++                            else:
++                                _ = probe_model(x0, x1)
++                            torch.cuda.synchronize(dev)
++                            last_out = None
++                            for _ in range(3):
++                                ev0 = torch.cuda.Event(enable_timing=True)
++                                ev1 = torch.cuda.Event(enable_timing=True)
++                                ev0.record()
++                                if use_bf16:
++                                    with _cuda_autocast_ctx(enabled=True, dtype=torch.bfloat16):
++                                        last_out = probe_model(x0, x1)
++                                else:
++                                    last_out = probe_model(x0, x1)
++                                ev1.record()
++                                ev1.synchronize()
++                                times.append(float(ev0.elapsed_time(ev1)))
++                        times.sort()
++                        return times[len(times) // 2], last_out
++
++                    fp32_ms, out_fp32 = _time_mode(use_bf16=False)
++                    bf16_ms, out_bf16 = _time_mode(use_bf16=True)
++
++                    # Require at least an 8% measured win to switch from FP32/TF32 to BF16
++                    winner = "bf16" if (bf16_ms > 0.0 and fp32_ms > 0.0 and bf16_ms <= 0.92 * fp32_ms) else "fp32"
++                    ratio = (fp32_ms / bf16_ms) if bf16_ms > 0.0 else 0.0
++                    dev_name = torch.cuda.get_device_name(dev_idx)
++                    mtag = model_name or type(probe_model).__name__
++                    _log(
++                        f" [RELION_BLUSH_PRECISION=auto] device=cuda:{dev_idx} ({dev_name}, cuDNN={cudnn_ver}) "
++                        f"model={mtag} bs={probe_bs}x{bs_dim}^3: fp32={fp32_ms:.2f} ms, bf16={bf16_ms:.2f} ms "
++                        f"({ratio:.2f}x) -> selected={winner}"
++                    )
++
++                    if self_check:
++                        fp32_map = out_fp32[0].float()
++                        bf16_map = out_bf16[0].float()
++                        if not (torch.isfinite(fp32_map).all() and torch.isfinite(bf16_map).all()):
++                            raise RuntimeError("RELION_BLUSH_AUTO_BENCH=2 self-check FAILED: non-finite output detected")
++                        chosen_map = bf16_map if winner == "bf16" else fp32_map
++                        corr = _pearson_corr_flat(fp32_map, chosen_map)
++                        max_abs = float(torch.max(torch.abs(fp32_map - chosen_map)).item())
++                        if winner == "bf16":
++                            if corr < 0.995:
++                                raise RuntimeError(
++                                    f"RELION_BLUSH_AUTO_BENCH=2 self-check FAILED: bf16 vs fp32 corr={corr:.6f} < 0.995"
++                                )
++                        else:
++                            if max_abs > 1e-5:
++                                raise RuntimeError(
++                                    f"RELION_BLUSH_AUTO_BENCH=2 self-check FAILED: fp32 max_abs={max_abs:.3e} > 1e-5"
++                                )
++                        _log(
++                            f" [RELION_BLUSH_AUTO_BENCH=2] PASS cuda:{dev_idx} selected={winner} "
++                            f"fp32_ms={fp32_ms:.2f} bf16_ms={bf16_ms:.2f} corr={corr:.6f} max_abs={max_abs:.3e}"
++                        )
++
++                    return winner, fp32_ms, bf16_ms
++                except Exception as e:
++                    last_err = e
++                    if _is_oom_error(e) and probe_bs > 1:
++                        continue
++                    if self_check and not _is_oom_error(e):
++                        raise
++                    _log(f" [RELION_BLUSH_PRECISION=auto] microbenchmark fallback to fp32 on cuda:{dev_idx}: {e}")
++                    return "fp32", 0.0, 0.0
++                finally:
++                    del x0, x1, out_fp32, out_bf16
++                    torch.cuda.empty_cache()
++
++            _log(f" [RELION_BLUSH_PRECISION=auto] microbenchmark OOM fallback to fp32 on cuda:{dev_idx}: {last_err}")
++            return "fp32", 0.0, 0.0
++        finally:
++            if owns_probe:
++                del probe_model
++                torch.cuda.empty_cache()
++
++
++def resolve_blush_precision(precision, device, model=None, model_name=None, logger_fn=None):
++    """Resolve opt-in 'auto' precision per device via cached startup microbenchmark (default precision remains fp32)."""
++    p = (precision or "fp32").strip().lower()
++    if p != "auto":
++        return p
++
++    dev = torch.device(device)
++    if dev.type != "cuda" or not _cuda_hw_bf16_supported(dev):
++        return "fp32"
++
++    bench_mode = _get_blush_auto_bench_mode()
++    if bench_mode == 0:
++        return "bf16"
++
++    # If the caller already resolved and tagged this model, reuse its exact decision
++    if model is not None:
++        tagged = getattr(model, "_blush_eff_precision", None)
++        if tagged in ("fp32", "bf16") and bench_mode != 2:
++            return tagged
++
++    dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
++    mkey = model_name or (type(model).__name__ if model is not None else "conv3d_probe")
++    bs_dim = int(getattr(model, "block_size", 96) or 96) if model is not None else 64
++    cudnn_ver = torch.backends.cudnn.version() or 0
++    cache_key = (dev_idx, mkey, bs_dim, cudnn_ver)
++
++    with _AUTO_PRECISION_LOCK:
++        cached = _AUTO_PRECISION_CACHE.get(cache_key)
++        if cached is not None and (bench_mode != 2 or cache_key in _AUTO_PRECISION_CHECKED):
++            return cached
++
++    winner, _, _ = _benchmark_auto_precision_on_device(
++        dev,
++        model=model,
++        model_name=model_name,
++        logger_fn=logger_fn,
++        self_check=(bench_mode == 2),
++    )
++
++    with _AUTO_PRECISION_LOCK:
++        _AUTO_PRECISION_CACHE[cache_key] = winner
++        if bench_mode == 2:
++            _AUTO_PRECISION_CHECKED.add(cache_key)
++    return winner
++
++
 +def configure_torch_precision(precision="fp32"):
 +    """Configure TF32 / cuDNN settings without altering default upstream FP32 semantics."""
 +    if torch.cuda.is_available():
@@ -761,38 +1081,27 @@ index 3e6224e..e8d73c6 100755
 +        torch.backends.cudnn.benchmark = True
 +
 +
-+def prepare_model_for_inference(model, device, precision="fp32", do_compile=False, logger_fn=None):
++def prepare_model_for_inference(model, device, precision="fp32", do_compile=False, logger_fn=None, model_name=None):
 +    """Move model to device and apply safe precision / compile wrappers for the installed PyTorch/cuDNN."""
-+    configure_torch_precision(precision)
 +    device = torch.device(device)
-+    if precision == "bf16" and device.type == "cuda" and not torch.cuda.is_bf16_supported():
-+        raise RuntimeError(f"Requested --precision bf16, but device {device} does not support bfloat16.")
++    eff_precision = resolve_blush_precision(
++        precision,
++        device,
++        model=model,
++        model_name=model_name,
++        logger_fn=logger_fn,
++    )
++    configure_torch_precision(eff_precision)
++    if eff_precision == "bf16" and device.type == "cuda" and not _cuda_hw_bf16_supported(device):
++        raise RuntimeError(f"Requested --precision bf16, but device {device} does not support hardware bfloat16.")
 +    model = model.to(device)
 +    model.eval()
++    model = _apply_cudnn_memory_format(model, device)
 +
-+    # Only use channels_last_3d on cuDNN >= 9 (cuDNN 8.5 on torch 2.0.1 can fall back to slow paths)
-+    if device.type == "cuda":
-+        cudnn_ver = torch.backends.cudnn.version()
-+        if cudnn_ver is not None and cudnn_ver >= 9000:
-+            try:
-+                model = model.to(memory_format=torch.channels_last_3d)
-+            except Exception:
-+                pass
++    if eff_precision == "bf16" and device.type == "cuda":
++        _patch_upsample_for_bf16(model)
 +
-+    # On PyTorch < 2.2, nn.Upsample(mode='trilinear') lacks bf16 CUDA kernel; run Upsample in fp32
-+    if precision == "bf16" and device.type == "cuda" and _TORCH_VERSION < (2, 2):
-+        for mod in model.modules():
-+            if isinstance(mod, nn.Upsample) and not getattr(mod, "_blush_bf16_patched", False):
-+                orig_forward = mod.forward
-+
-+                def _fp32_upsample_forward(x, _orig=orig_forward):
-+                    if x.dtype == torch.bfloat16:
-+                        with torch.cuda.amp.autocast(enabled=False):
-+                            return _orig(x.float()).to(torch.bfloat16)
-+                    return _orig(x)
-+
-+                mod.forward = _fp32_upsample_forward
-+                mod._blush_bf16_patched = True
++    model._blush_eff_precision = eff_precision
 +
 +    if do_compile and device.type == "cuda" and hasattr(torch, "compile"):
 +        try:
@@ -810,6 +1119,7 @@ index 3e6224e..e8d73c6 100755
 +                compiled.no_mask = no_mask
 +            compiled._blush_eager_model = eager_model
 +            compiled._blush_is_compiled = True
++            compiled._blush_eff_precision = eff_precision
 +            model = compiled
 +        except Exception as e:
 +            if logger_fn is not None:
@@ -898,7 +1208,7 @@ index 3e6224e..e8d73c6 100755
      if np.any(original_shape <= block_size):
          shape_ = np.clip(original_shape, block_size + strides, None)
  
-@@ -162,25 +321,32 @@ def apply_model(model, volume, device, input_mask=None, strides=48, block_size=1
+@@ -162,25 +606,32 @@ def apply_model(model, volume, device, input_mask=None, strides=48, block_size=1
              so[2] - si[2]
          ])
  
@@ -942,7 +1252,7 @@ index 3e6224e..e8d73c6 100755
  
      in_std = get_std_layer(volume)
  
-@@ -188,66 +354,106 @@ def apply_model(model, volume, device, input_mask=None, strides=48, block_size=1
+@@ -188,66 +639,107 @@ def apply_model(model, volume, device, input_mask=None, strides=48, block_size=1
      std = torch.std(volume)
      volume = (volume - mean) / (std + 1e-8)
  
@@ -993,9 +1303,10 @@ index 3e6224e..e8d73c6 100755
 +    # Pre-filter all valid blocks on GPU (1 sync total; also fixes upstream tail-batch drop bug!)
 +    valid_coords = _select_valid_block_coords(input_mask, B, block_size, strides, threshold=0.3)
 +
++    precision = resolve_blush_precision(precision, device, model=model)
 +    use_amp = (device.type == "cuda") and (precision in ("fp16", "bf16"))
-+    if precision == "bf16" and device.type == "cuda" and not torch.cuda.is_bf16_supported():
-+        raise RuntimeError(f"Requested --precision bf16, but device {device} does not support bfloat16.")
++    if precision == "bf16" and device.type == "cuda" and not _cuda_hw_bf16_supported(device):
++        raise RuntimeError(f"Requested --precision bf16, but device {device} does not support hardware bfloat16.")
 +    amp_dtype = torch.float16 if precision == "fp16" else torch.bfloat16
 +
 +    cur_batch_size = max(1, min(int(batch_size), max(1, len(valid_coords))))
@@ -1031,7 +1342,7 @@ index 3e6224e..e8d73c6 100755
 +
 +            # Keep input blocks FP32; only wrap model forward in autocast when fp16/bf16 requested
 +            if use_amp:
-+                with torch.cuda.amp.autocast(enabled=True, dtype=amp_dtype):
++                with _cuda_autocast_ctx(enabled=True, dtype=amp_dtype):
 +                    out_map, out_mask = active_model(blocks[:run_bs, 0], blocks[:run_bs, 1])
 +            else:
 +                out_map, out_mask = active_model(blocks[:run_bs, 0], blocks[:run_bs, 1])
@@ -1102,7 +1413,7 @@ index 3e6224e..e8d73c6 100755
  
      return infer_grid, mask_grid
  
-@@ -274,8 +480,8 @@ def res_from_fsc(fsc, res=None, threshold=0.5):
+@@ -274,8 +766,8 @@ def res_from_fsc(fsc, res=None, threshold=0.5):
      i = np.argmax(fsc < threshold)
      if i > 0:
          if res is None:
@@ -1113,7 +1424,7 @@ index 3e6224e..e8d73c6 100755
      else:
          if res is None:
              return len(fsc) - 1
-@@ -295,10 +501,10 @@ def spectra_to_grid_torch(spectra, indices):
+@@ -295,10 +787,10 @@ def spectra_to_grid_torch(spectra, indices):
  
  def grid_spectral_sum_torch(grid, indices):
      if len(grid.shape) == len(indices.shape) and np.all(grid.shape == indices.shape):  # Has no batch dimension
@@ -1126,7 +1437,7 @@ index 3e6224e..e8d73c6 100755
          indices = indices.long().unsqueeze(0).expand([grid.shape[0]] + list(indices.shape))
          spectrum.scatter_add_(1, indices.flatten(1), grid.flatten(1))
      else:
-@@ -307,10 +513,14 @@ def grid_spectral_sum_torch(grid, indices):
+@@ -307,10 +799,14 @@ def grid_spectral_sum_torch(grid, indices):
  
  
  def grid_spectral_average_torch(grid, indices):
@@ -1145,7 +1456,7 @@ index 3e6224e..e8d73c6 100755
  
  
  def rescaled_boxsize_from_voxelsize(box_size, input_voxel_size, target_voxel_size):
-@@ -338,18 +548,31 @@ def normalize_voxel_size_fourier(grid, in_voxel_sz, target_voxel_size=1., smooth
+@@ -338,18 +834,31 @@ def normalize_voxel_size_fourier(grid, in_voxel_sz, target_voxel_size=1., smooth
      return density, out_voxel_sz
  
  
@@ -1182,7 +1493,7 @@ index 3e6224e..e8d73c6 100755
  
      res = spectral_radius / (size / 2. + 1.)
      scale_spectrum = torch.zeros_like(res)
-@@ -357,16 +580,15 @@ def get_lowpass_filter(
+@@ -357,16 +866,15 @@ def get_lowpass_filter(
      if ires_filter is not None:
          filter_edge_halfwidth = filter_edge_width // 2
  
@@ -1204,7 +1515,7 @@ index 3e6224e..e8d73c6 100755
              )
      else:
          scale_spectrum += 1.
-@@ -381,21 +603,21 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
+@@ -381,21 +889,21 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
      if out_sz % 2 != 0:
          raise Exception("Bad output size")
      if box.shape[0] != box.shape[1] or \
@@ -1232,7 +1543,7 @@ index 3e6224e..e8d73c6 100755
      elif so[0] > si[0]:
          obox[
              so[0] - si[0]: so[0] + si[0],
-@@ -410,7 +632,7 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
+@@ -410,7 +918,7 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
      if smooth_lowpass_width > 0:
          filter_grid = get_lowpass_filter(
              size=obox.shape[0],
@@ -1241,7 +1552,7 @@ index 3e6224e..e8d73c6 100755
              filter_edge_width=smooth_lowpass_width
          ).numpy()
          obox *= filter_grid
-@@ -418,9 +640,46 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
+@@ -418,9 +926,46 @@ def rescale_fourier(box, out_sz, smooth_lowpass_width=0):
      return obox
  
  
@@ -1288,7 +1599,7 @@ index 3e6224e..e8d73c6 100755
      (z, y, x) = grid.shape
      o = mrc.new(filename, overwrite=True)
      o.header['cella'].x = x * voxel_size
-@@ -429,37 +688,37 @@ def save_mrc(grid, filename, voxel_size=1, origin=0.):
+@@ -429,37 +974,37 @@ def save_mrc(grid, filename, voxel_size=1, origin=0.):
      o.header['origin'].x = origin[0]
      o.header['origin'].y = origin[1]
      o.header['origin'].z = origin[2]
@@ -1350,30 +1661,30 @@ index 3e6224e..e8d73c6 100755
  
  
  def load_star(filename):
-@@ -472,56 +731,58 @@ def load_star(filename):
+@@ -472,56 +1017,58 @@ def load_star(filename):
      DATA = 2  # Parsing data
      mode = BASE
  
 -    for line in open(filename):
 -        line = line.strip()
--
--        # remove comments
--        comment_pos = line.find('#')
--        if comment_pos > 0:
--            line = line[:comment_pos]
 +    with open(filename) as fh:
 +        for line in fh:
 +            line = line.strip()
  
--        if line == "":
--            if mode == DATA:
--                mode = BASE
--            continue
+-        # remove comments
+-        comment_pos = line.find('#')
+-        if comment_pos > 0:
+-            line = line[:comment_pos]
 +            # remove comments
 +            comment_pos = line.find('#')
 +            if comment_pos > 0:
 +                line = line[:comment_pos]
  
+-        if line == "":
+-            if mode == DATA:
+-                mode = BASE
+-            continue
+-
 -        if line.startswith("data_"):
 -            mode = BASE
 -            data_name = line[5:]
@@ -1450,7 +1761,7 @@ index 3e6224e..e8d73c6 100755
  
  
  def load_input_data(star_file_path):
-@@ -537,46 +798,41 @@ def load_input_data(star_file_path):
+@@ -537,46 +1084,41 @@ def load_input_data(star_file_path):
          if body_id:
              d["volume_id"] = max(int(body_id.group(1)), 0)
  
@@ -1519,7 +1830,7 @@ index 3e6224e..e8d73c6 100755
  
      if "half1" in star_file_path:
          d["doing_half_maps"] = True
-@@ -601,22 +857,85 @@ def load_input_data(star_file_path):
+@@ -601,22 +1143,85 @@ def load_input_data(star_file_path):
      return d
  
  
@@ -1612,7 +1923,7 @@ index 3e6224e..e8d73c6 100755
      return grid / correction
  
  
-@@ -628,6 +947,14 @@ def fft(grid):
+@@ -628,6 +1233,14 @@ def fft(grid):
      return np.fft.rfftn(np.fft.fftshift(grid)).astype(np.complex64)
  
  
@@ -1627,7 +1938,7 @@ index 3e6224e..e8d73c6 100755
  def pad_ifft(grid_ft, data=None):
      grid = ifft(grid_ft)
  
-@@ -646,33 +973,164 @@ def pad_ifft(grid_ft, data=None):
+@@ -646,33 +1259,164 @@ def pad_ifft(grid_ft, data=None):
      return grid
  
  
@@ -1810,7 +2121,7 @@ index 3e6224e..e8d73c6 100755
  def get_crossover_grid(crossover_index, data, filter_edge_width=3):
      size = data["original_size"]
  
-@@ -681,16 +1139,34 @@ def get_crossover_grid(crossover_index, data, filter_edge_width=3):
+@@ -681,16 +1425,34 @@ def get_crossover_grid(crossover_index, data, filter_edge_width=3):
  
      filter_edge_halfwidth = filter_edge_width // 2
  
@@ -1850,7 +2161,7 @@ index 3e6224e..e8d73c6 100755
          )
      return scale_spectrum
  
-@@ -700,7 +1176,7 @@ def make_gaussian_kernel(sigma):
+@@ -700,7 +1462,7 @@ def make_gaussian_kernel(sigma):
      if ks % 2 == 0:
          ks += 1
      ts = torch.linspace(-ks // 2, ks // 2 + 1, ks)
@@ -1859,7 +2170,7 @@ index 3e6224e..e8d73c6 100755
      kernel = gauss / gauss.sum()
  
      return kernel
-@@ -713,9 +1189,10 @@ def fast_gaussian_filter(grid, kernel_size=None, kernel=None):
+@@ -713,9 +1475,10 @@ def fast_gaussian_filter(grid, kernel_size=None, kernel=None):
          k = make_gaussian_kernel(kernel_size).to(grid.device)
      else:
          raise RuntimeError("Either provide sigma or kernel.")
@@ -1873,7 +2184,7 @@ index 3e6224e..e8d73c6 100755
  
      return grid
  
-@@ -738,25 +1215,28 @@ def local_correlation(grid1, grid2, kernel_size):
+@@ -738,25 +1501,28 @@ def local_correlation(grid1, grid2, kernel_size):
  
  def get_device_assignment(job_dir, device_id_list=None, max_retry=300):
      if torch.cuda.is_available():
@@ -1911,7 +2222,7 @@ index 3e6224e..e8d73c6 100755
  
      return "cpu", None
  
-@@ -766,7 +1246,7 @@ class DeviceLock:
+@@ -766,7 +1532,7 @@ class DeviceLock:
          devices = None
          if device_str is not None:
              device_count = torch.cuda.device_count()
@@ -1920,7 +2231,7 @@ index 3e6224e..e8d73c6 100755
              devices = []
              for n in numbers:
                  n = int(n)
-@@ -796,7 +1276,7 @@ def install_and_load_model(
+@@ -796,7 +1562,7 @@ def install_and_load_model(
          "v1.0": [
              "https://zenodo.org/records/10072731/files/blush_v1.0.ckpt.gz",
              "6e42a7d80231418bb77170619eeedf67b59be84078972a25a39fc3b82cd9c34e"
@@ -1929,7 +2240,7 @@ index 3e6224e..e8d73c6 100755
          "amy-v1.0": [
              "https://zenodo.org/records/17938327/files/blush_amy-v1.0.ckpt.gz",
              "bcae2807f1f3dd778c64bcb88ca9efa49eb72f024488e505e36edadc76791cb5"
-@@ -812,12 +1292,12 @@ def install_and_load_model(
+@@ -812,12 +1578,12 @@ def install_and_load_model(
          model_path = os.path.join(dest_dir, f"{name}.ckpt")
          model_path_gz = model_path + ".gz"
          completed_check_path = os.path.join(dest_dir, f"{name}_installed.txt")
@@ -1944,7 +2255,7 @@ index 3e6224e..e8d73c6 100755
  
              source_url = model_list[name][0]
  
-@@ -839,7 +1319,7 @@ def install_and_load_model(
+@@ -839,7 +1605,7 @@ def install_and_load_model(
  
      else:
          model_path = name

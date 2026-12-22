@@ -75,8 +75,9 @@ class _ModelCache:
         self._cpu_models = {}
         self._dev_models = {}
 
-    def get_model(self, model_name, device_str, precision, do_compile, log_warn=None):
-        dev_key = (model_name, device_str, precision, bool(do_compile))
+    def get_model(self, model_name, device_str, precision, do_compile, log_warn=None, precision_lock=None):
+        req_prec = (precision or "fp32").strip().lower()
+        dev_key = (model_name, device_str, req_prec, bool(do_compile))
         with self._lock:
             m = self._dev_models.get(dev_key)
             if m is not None:
@@ -101,17 +102,76 @@ class _ModelCache:
             if no_mask is not None:
                 cloned.no_mask = no_mask
 
-        # Move/compile outside global cache lock if possible, or synchronize CUDA init
-        prepared = prepare_model_for_inference(
-            cloned,
-            device=torch.device(device_str),
-            precision=precision,
-            do_compile=do_compile,
-            logger_fn=log_warn,
-        )
+        # Serialize global torch.backends.cudnn updates inside prepare_model_for_inference on cache miss
+        if precision_lock is not None:
+            with precision_lock:
+                prepared = prepare_model_for_inference(
+                    cloned,
+                    device=torch.device(device_str),
+                    precision=req_prec,
+                    do_compile=do_compile,
+                    logger_fn=log_warn,
+                    model_name=model_name,
+                )
+        else:
+            prepared = prepare_model_for_inference(
+                cloned,
+                device=torch.device(device_str),
+                precision=req_prec,
+                do_compile=do_compile,
+                logger_fn=log_warn,
+                model_name=model_name,
+            )
+        eff_prec = getattr(prepared, "_blush_eff_precision", req_prec)
+        eff_key = (model_name, device_str, eff_prec, bool(do_compile))
         with self._lock:
             self._dev_models[dev_key] = prepared
+            self._dev_models[eff_key] = prepared
         return prepared
+
+
+def _parse_blush_args_allow_auto(tokens, non_exiting=False):
+    """Parse Blush CLI args while preserving opt-in 'auto' precision for per-device resolution."""
+    env_prec = (os.environ.get("RELION_BLUSH_PRECISION") or "").strip().lower()
+    env_was_auto = (env_prec == "auto")
+    cli_was_auto = False
+    cli_set_prec = False
+    norm_tokens = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--precision" and i + 1 < len(tokens):
+            cli_set_prec = True
+            val = tokens[i + 1].strip().lower()
+            if val == "auto":
+                cli_was_auto = True
+                norm_tokens.extend(["--precision", "fp32"])
+            else:
+                cli_was_auto = False
+                norm_tokens.extend([tok, tokens[i + 1]])
+            i += 2
+        elif tok.startswith("--precision="):
+            cli_set_prec = True
+            val = tok.split("=", 1)[1].strip().lower()
+            if val == "auto":
+                cli_was_auto = True
+                norm_tokens.append("--precision=fp32")
+            else:
+                cli_was_auto = False
+                norm_tokens.append(tok)
+            i += 1
+        else:
+            norm_tokens.append(tok)
+            i += 1
+
+    # Temporarily mask RELION_BLUSH_PRECISION=auto only during build_arg_parser default construction
+    if env_was_auto and not cli_set_prec:
+        norm_tokens.extend(["--precision", "fp32"])
+    parser = build_arg_parser(non_exiting=non_exiting)
+    parsed, unknown = parser.parse_known_args(norm_tokens)
+    if cli_was_auto or (env_was_auto and not cli_set_prec):
+        parsed.precision = "auto"
+    return parsed, unknown
 
 
 class BlushDaemonServer:
@@ -125,9 +185,28 @@ class BlushDaemonServer:
         self.stop_event = threading.Event()
         self.server_sock = None
         self.workers = []
+        self._precision_lock = threading.Lock()
+        self._active_cudnn_mode = None
+
+    def _ensure_torch_precision(self, req_precision):
+        # Global cuDNN state in configure_torch_precision() only differs for fp32_strict vs default
+        p = (req_precision or "fp32").strip().lower()
+        cudnn_mode = "fp32_strict" if p == "fp32_strict" else "default"
+        with self._precision_lock:
+            if self._active_cudnn_mode != cudnn_mode:
+                configure_torch_precision(p)
+                self._active_cudnn_mode = cudnn_mode
+
+    def _sync_cudnn_mode_after_prepare(self, eff_precision):
+        p = (eff_precision or "fp32").strip().lower()
+        cudnn_mode = "fp32_strict" if p == "fp32_strict" else "default"
+        with self._precision_lock:
+            self._active_cudnn_mode = cudnn_mode
 
     def _preload_default_models(self):
-        """Warm-load the default model on all assigned devices so first iteration has zero load latency."""
+        """Warm-load and auto-microbenchmark the default model on all assigned devices so iteration 1 has zero latency."""
+        if self.devices:
+            self._ensure_torch_precision(self.default_args.precision)
         for dev_str in self.devices:
             if self.stop_event.is_set():
                 return
@@ -139,6 +218,7 @@ class BlushDaemonServer:
                             device_str=dev_str,
                             precision=self.default_args.precision,
                             do_compile=self.default_args.compile,
+                            precision_lock=self._precision_lock,
                         )
                         torch.cuda.empty_cache()
                 else:
@@ -147,6 +227,7 @@ class BlushDaemonServer:
                         device_str=dev_str,
                         precision=self.default_args.precision,
                         do_compile=self.default_args.compile,
+                        precision_lock=self._precision_lock,
                     )
             except Exception:
                 # Non-fatal; will retry on first actual job and report detailed error
@@ -154,10 +235,9 @@ class BlushDaemonServer:
 
     def _execute_request(self, req, device_str):
         args_str = req.get("args", "")
-        parser = build_arg_parser(non_exiting=True)
-        # Filter out --daemon / --socket / --parent-pid if ever forwarded
         raw_tokens = shlex.split(args_str) if args_str else []
-        req_args, _ = parser.parse_known_args(raw_tokens)
+        # Filter out --daemon / --socket / --parent-pid if ever forwarded; preserve opt-in 'auto' per device
+        req_args, _ = _parse_blush_args_allow_auto(raw_tokens, non_exiting=True)
 
         cwd = req.get("cwd")
 
@@ -196,16 +276,20 @@ class BlushDaemonServer:
             backtrace=True,
         )
         try:
-            logger.info(f"ARGUMENTS (daemon on {device_str}): {req_args}")
             t0 = time.time()
-            configure_torch_precision(req_args.precision)
+            self._ensure_torch_precision(req_args.precision)
             model = self.model_cache.get_model(
                 model_name=req_args.model_name,
                 device_str=device_str,
                 precision=req_args.precision,
                 do_compile=req_args.compile,
-                log_warn=logger.warning,
+                log_warn=logger.info,
+                precision_lock=self._precision_lock,
             )
+            eff_precision = getattr(model, "_blush_eff_precision", (req_args.precision or "fp32").strip().lower())
+            self._sync_cudnn_mode_after_prepare(eff_precision)
+            self._ensure_torch_precision(eff_precision)
+            logger.info(f"ARGUMENTS (daemon on {device_str}, eff_precision={eff_precision}): {req_args}")
             logger.info(f"Loading model time {round(time.time() - t0, 2)} s")
             logger.info(f"Selected device: {device_str}")
 
@@ -219,7 +303,7 @@ class BlushDaemonServer:
                     batch_size=req_args.batch_size,
                     debug=req_args.debug,
                     skip_spectral_trailing=req_args.skip_spectral_trailing,
-                    precision=req_args.precision,
+                    precision=eff_precision,
                     cwd=cwd,
                 )
         finally:
@@ -355,7 +439,8 @@ class BlushDaemonServer:
                     req = json.loads(line)
                     cmd = req.get("cmd", "run")
                     if cmd == "ping":
-                        conn.sendall(b'{"status":"ok"}\n')
+                        pong = json.dumps({"status": "ok", "num_workers": max(1, len(self.devices))}) + "\n"
+                        conn.sendall(pong.encode("utf-8"))
                         conn.close()
                     elif cmd == "shutdown":
                         conn.sendall(b'{"status":"ok"}\n')
@@ -402,8 +487,7 @@ def main(argv=None):
     daemon_parser.add_argument("--parent-pid", type=int, default=None, help="Parent RELION PID for watchdog")
     d_args, remaining = daemon_parser.parse_known_args(argv)
 
-    blush_parser = build_arg_parser()
-    blush_args, _ = blush_parser.parse_known_args(remaining)
+    blush_args, _ = _parse_blush_args_allow_auto(remaining, non_exiting=False)
 
     devices = _resolve_devices(blush_args.gpu)
     server = BlushDaemonServer(

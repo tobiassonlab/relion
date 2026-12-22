@@ -1,5 +1,6 @@
 #include "particle_set.h"
 #include "tomogram_set.h"
+#include "tomo_mpi_balance.h"
 #include <src/jaz/util/log.h>
 #include <src/jaz/util/zio.h>
 #include <src/jaz/math/Euler_angles_relion.h>
@@ -786,6 +787,50 @@ std::vector<std::vector<int>> ParticleSet::splitEvenly(
 	}
 
 	return out;
+}
+
+std::vector<std::vector<int>> ParticleSet::splitEvenlyLpt(
+		const std::vector<std::vector<ParticleIndex>>& particlesByTomogram,
+		int segment_count,
+		const std::vector<int>& frameCounts)
+{
+	const int tc = static_cast<int>(particlesByTomogram.size());
+	std::vector<relion_tomo::WeightedWorkItem> items;
+	items.reserve(static_cast<size_t>(tc));
+
+	for (int t = 0; t < tc; t++)
+	{
+		const size_t pc = particlesByTomogram[t].size();
+		if (pc == 0) continue;
+
+		const int fc = (t < static_cast<int>(frameCounts.size()))
+				? std::max(1, frameCounts[t])
+				: 1;
+		const uint64_t w = static_cast<uint64_t>(pc) * static_cast<uint64_t>(fc);
+		items.push_back(relion_tomo::WeightedWorkItem{t, w});
+	}
+
+	return relion_tomo::partitionWeightedLpt(items, segment_count);
+}
+
+std::vector<std::vector<int>> ParticleSet::splitEvenlyLpt(
+		const std::vector<std::vector<ParticleIndex>>& particlesByTomogram,
+		const TomogramSet& tomogramSet,
+		int segment_count)
+{
+	const int tc = static_cast<int>(particlesByTomogram.size());
+	const int ts_size = tomogramSet.size();
+	std::vector<int> frameCounts(static_cast<size_t>(tc), 1);
+
+	for (int t = 0; t < tc; t++)
+	{
+		if (t < ts_size)
+		{
+			frameCounts[static_cast<size_t>(t)] = std::max(1, tomogramSet.getFrameCount(t));
+		}
+	}
+
+	return splitEvenlyLpt(particlesByTomogram, segment_count, frameCounts);
 }
 
 std::vector<int> ParticleSet::enumerate(

@@ -334,6 +334,8 @@ class star_handler_parameters
 		}
 
 		std::atomic<long int> done_count(0);
+		std::atomic<bool> omp_failed(false);
+		std::exception_ptr omp_exc = nullptr;
 		int n_io_threads = 1;
 #ifdef _OPENMP
 		n_io_threads = std::min(omp_get_max_threads(), 8);
@@ -347,8 +349,13 @@ class star_handler_parameters
 			#pragma omp for schedule(dynamic, 1)
 			for (size_t g = 0; g < stack_groups.size(); g++)
 			{
+				if (omp_failed.load(std::memory_order_relaxed))
+					continue;
+				bool ok = false;
 				const StackGroup &sg = stack_groups[g];
-				const bool ok = MrcsFastReader::readSortedStackRaw(
+				try
+				{
+				ok = MrcsFastReader::readSortedStackRaw(
 					sg.fn_stack,
 					sg.reqs,
 					raw_scratch,
@@ -382,6 +389,17 @@ class star_handler_parameters
 						computed[dst_idx] = 1;
 						return true;
 					});
+				}
+				catch (...)
+				{
+					#pragma omp critical(star_handler_mrcs_exc)
+					{
+						if (!omp_exc)
+							omp_exc = std::current_exception();
+					}
+					omp_failed.store(true, std::memory_order_relaxed);
+					continue;
+				}
 
 				if (ok)
 				{
@@ -394,6 +412,9 @@ class star_handler_parameters
 				}
 			}
 		}
+
+		if (omp_exc)
+			std::rethrow_exception(omp_exc);
 
 		// Serial fallback for non-MRCS images (e.g. single MRC micrographs, TIFF, SPI) or failed fast reads
 		long int cur_done = done_count.load(std::memory_order_relaxed);

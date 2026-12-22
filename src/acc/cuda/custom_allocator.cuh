@@ -358,7 +358,7 @@ private:
 	Alloc *first;              // Used in MODE_UNCACHED (cache == false)
 	std::vector<Slab*> slabs;  // Used in MODE_STATIC_SLAB & MODE_DYNAMIC_POOL (cache == true)
 	size_t totalSize;
-	size_t i103PeakSize = 0; // I103: largest totalSize seen (dynamic pool), for the RELION_I102_MEMLOG VRAM line
+	size_t i103PeakSize = 0; // I103: largest totalSize seen (dynamic pool), for the RELION_MULTIBODY_HOST_MEM_LOG I103_VRAM line
 	size_t alignmentSize;
 
 	bool cache;
@@ -417,7 +417,7 @@ private:
 	};
 	struct H8TCache
 	{
-		CudaCustomAllocator *owner;
+		std::atomic<CudaCustomAllocator*> owner;
 		unsigned long long gen;
 		unsigned flushSeen;
 		uint64_t pressureSeen;
@@ -427,10 +427,16 @@ private:
 		~H8TCache()
 		{
 			std::lock_guard<std::mutex> rg(_h8GlobalRegMutex());
-			if (owner != NULL)
+			CudaCustomAllocator *o = owner.load(std::memory_order_acquire);
+			if (o != NULL)
 			{
-				owner->_h8DetachLocked(*this);
-				owner = NULL;
+				o->_h8DetachLocked(*this);
+				owner.store(NULL, std::memory_order_release);
+			}
+			else
+			{
+				v.clear();
+				bytes = 0;
 			}
 		}
 	};
@@ -496,14 +502,21 @@ private:
 	void _h8BindOwner(H8TCache &tc)
 	{
 		std::lock_guard<std::mutex> rg(_h8GlobalRegMutex());
-		if (tc.owner != this)
+		CudaCustomAllocator *prev = tc.owner.load(std::memory_order_acquire);
+		if (prev != this)
 		{
-			if (tc.owner != NULL)
+			if (prev != NULL)
 			{
-				tc.owner->_h8DetachLocked(tc);
-				tc.owner = NULL;
+				prev->_h8DetachLocked(tc);
+				tc.owner.store(NULL, std::memory_order_release);
 			}
-			tc.owner = this;
+			else
+			{
+				// Previous owner was destroyed; discard stale entries safely on owning thread
+				tc.v.clear();
+				tc.bytes = 0;
+			}
+			tc.owner.store(this, std::memory_order_release);
 			h8RegisteredCaches.push_back(&tc);
 		}
 		const unsigned long long myGen = h8gen.load(std::memory_order_acquire);
@@ -612,7 +625,7 @@ private:
 	// LOCK CONTRACT: Caller MUST hold NEITHER growMutex NOR mutex.
 	void _h8FlushMine(H8TCache &tc)
 	{
-		if (tc.owner != this)
+		if (tc.owner.load(std::memory_order_acquire) != this)
 		{
 			_h8BindOwner(tc);
 			return;
@@ -662,7 +675,7 @@ private:
 
 	inline void _h8CheckFlush(H8TCache &tc)
 	{
-		if (tc.owner != this)
+		if (tc.owner.load(std::memory_order_acquire) != this)
 		{
 			_h8BindOwner(tc);
 			return;
@@ -1882,6 +1895,20 @@ public:
 		ScopedUnlockableLock ml(&mutex);
 		_freeReadyAllocs();
 
+		auto _initMemGuard = [&](Alloc *out) -> Alloc*
+		{
+#ifdef CUSTOM_ALLOCATOR_MEMGUARD
+			if (out != NULL && size >= alignmentSize * GUARD_SIZE)
+			{
+				out->guardPtr = out->ptr + size - alignmentSize * GUARD_SIZE;
+				out->guardCount = alignmentSize * GUARD_SIZE;
+				CudaShortcuts::memInit<BYTE>(out->guardPtr, GUARD_VALUE, out->guardCount, 0);
+				DEBUG_HANDLE_ERROR(cudaStreamSynchronize(0));
+			}
+#endif
+			return out;
+		};
+
 		if (!dynamicMode.load(std::memory_order_relaxed))
 		{
 			if (_getTotalFreeSpace() < size + keepFree)
@@ -1889,7 +1916,7 @@ public:
 			Alloc *curAlloc = _findBestFitFree(size);
 			if (curAlloc == NULL)
 				return NULL;
-			return _carveFromFreeAlloc(curAlloc, size);
+			return _initMemGuard(_carveFromFreeAlloc(curAlloc, size));
 		}
 
 		// Bug B fix: carving an already-allocated free block uses 0 bytes of new driver VRAM,
@@ -1913,7 +1940,7 @@ public:
 					((availHint - kTier0Margin - totalSize) > consumed) &&
 					((availHint - kTier0Margin - totalSize - consumed) > minFree);
 			if (poolCovers || tier0SafeFastPath)
-				return _carveFromFreeAlloc(curAlloc, size);
+				return _initMemGuard(_carveFromFreeAlloc(curAlloc, size));
 		}
 
 		ml.unlock();
@@ -1943,7 +1970,7 @@ public:
 				const PoolClass foundCls = (curAlloc->ownerSlab != NULL) ? curAlloc->ownerSlab->poolClass : _poolClassForSize(size);
 				const size_t consumed = (foundCls == POOL_HUGE) ? curAlloc->size : size;
 				if (memFree >= minFree || (memFree + _getTotalFreeSpace() >= consumed + minFree))
-					return _carveFromFreeAlloc(curAlloc, size);
+					return _initMemGuard(_carveFromFreeAlloc(curAlloc, size));
 				ml.unlock();
 				return NULL;
 			}
@@ -2016,7 +2043,7 @@ public:
 					const PoolClass foundCls = (curAlloc->ownerSlab != NULL) ? curAlloc->ownerSlab->poolClass : pcls;
 					const size_t consumed = (foundCls == POOL_HUGE) ? curAlloc->size : size;
 					if (memFree >= minFree || (memFree + _getTotalFreeSpace() >= consumed + minFree))
-						return _carveFromFreeAlloc(curAlloc, size);
+						return _initMemGuard(_carveFromFreeAlloc(curAlloc, size));
 					ml.unlock();
 					return NULL;
 				}
@@ -2075,16 +2102,7 @@ public:
 		if (totalSize > i103PeakSize) i103PeakSize = totalSize;
 		if (pcls == POOL_SMALL) smallSlabCount++;
 		else if (pcls == POOL_MED) medSlabCount++;
-		Alloc *out = _carveFromFreeAlloc(root, size);
-#ifdef CUSTOM_ALLOCATOR_MEMGUARD
-		if (out != NULL)
-		{
-			out->guardPtr = out->ptr + out->size - alignmentSize * GUARD_SIZE;
-			out->guardCount = alignmentSize * GUARD_SIZE;
-			CudaShortcuts::memInit<BYTE>(out->guardPtr, GUARD_VALUE, out->guardCount, 0);
-			DEBUG_HANDLE_ERROR(cudaStreamSynchronize(0));
-		}
-#endif
+		Alloc *out = _initMemGuard(_carveFromFreeAlloc(root, size));
 		return out;
 	}
 
@@ -2763,9 +2781,8 @@ public:
 			for (size_t i = 0; i < h8RegisteredCaches.size(); i++)
 			{
 				H8TCache *c = h8RegisteredCaches[i];
-				c->owner = NULL;
-				c->v.clear();
-				c->bytes = 0;
+				// Signal owning thread via atomic release; never mutate c->v/c->bytes cross-thread
+				c->owner.store(NULL, std::memory_order_release);
 			}
 			h8RegisteredCaches.clear();
 		}

@@ -21,6 +21,9 @@
 #include <src/jaz/optimization/lbfgs.h>
 #include <src/jaz/math/fcc.h>
 #include <src/jaz/util/log.h>
+#include <src/jaz/cuda/tomo_gpu_common.h>
+#include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <mpi.h>
 #include <omp.h>
@@ -29,7 +32,7 @@ using namespace gravis;
 
 
 AlignProgram::AlignProgram(int argc, char *argv[])
-	: RefinementProgram(argc, argv), debug(true)
+	: RefinementProgram(argc, argv), debug(true), do_gpu(false), use_gpu(false), gpu_device_id(-1)
 {
 }
 
@@ -38,6 +41,8 @@ void AlignProgram::run()
 	parseInput();
 
 	Log::beginSection("Initialising");
+
+		initGpuDevice(0, 1, "relion_tomo_align", verbosity > 0);
 
 		initialise();
 
@@ -103,6 +108,15 @@ void AlignProgram::parseInput()
 	max_frame = textToInteger(parser.getOption("--max_frame", "Last frame to consider", "-1"));
 	freqCutoffFract = textToDouble(parser.getOption("--cutoff_fract", "Ignore shells for which the relative dose or frequency weight falls below this fraction of the average", "0.02"));
 
+	int gpu_section = parser.addSection("GPU options");
+
+	do_gpu = parser.checkOption("--gpu", "Use available GPU resources for cross-correlation computation and L-BFGS alignment (optional device ids: \"\", \"0\", \"0:1\")");
+	gpu_ids = parser.getOption("--gpu", "Device ids for GPU acceleration (e.g. \"\", \"0\", \"0:1\")", "default");
+	if (gpu_ids == "default" || gpu_ids.rfind("--", 0) == 0)
+	{
+		gpu_ids.clear();
+	}
+
 	Log::readParams(parser);
 	
 	if (deformationType != "Fourier" && deformationType != "spline" && deformationType != "linear")
@@ -152,6 +166,60 @@ void AlignProgram::initialise()
 
 
 	ZIO::ensureParentDir(getTempFilenameRoot(""));
+}
+
+bool AlignProgram::initGpuDevice(
+		int mpi_rank,
+		int mpi_size,
+		const char* prog_name,
+		bool verbose)
+{
+	gpu_device_id = -1;
+	use_gpu = false;
+	if (!do_gpu) return false;
+
+	if (relion_tomo::stockBugCompat())
+	{
+		if (verbose)
+		{
+			Log::print("RELION_TOMO_STOCK_BUG_COMPAT=1: forcing CPU fallback for relion_tomo_align.");
+		}
+		return false;
+	}
+
+	const int gpu_mode = relion_tomo::alignGpuMode();
+	if (gpu_mode == 0)
+	{
+		if (verbose)
+		{
+			Log::print("RELION_TOMO_ALIGN_GPU=0: forcing CPU fallback.");
+		}
+		return false;
+	}
+
+#ifdef _CUDA_ENABLED
+	gpu_device_id = relion_tomo::selectTomoGpuDevice(
+			gpu_ids, mpi_rank, mpi_size, prog_name, verbose);
+	if (gpu_device_id < 0)
+	{
+		if (verbose)
+		{
+			Log::warn("No usable CUDA GPU found for --gpu; falling back to CPU.");
+		}
+		return false;
+	}
+	use_gpu = true;
+	return true;
+#else
+	(void)mpi_rank;
+	(void)mpi_size;
+	(void)prog_name;
+	if (verbose)
+	{
+		Log::warn("RELION was compiled without CUDA - ignoring --gpu and running on CPU.");
+	}
+	return false;
+#endif
 }
 
 void AlignProgram::finalise()
@@ -205,6 +273,10 @@ void AlignProgram::processTomograms(
 	{
 		Log::beginProgress("Processing tomograms", ttc * num_iters);
 	}
+
+#ifdef _CUDA_ENABLED
+	bool didPhaseASelfCheck = false;
+#endif
 
 	for (int tt = 0; tt < ttc; tt++)
 	{
@@ -268,11 +340,84 @@ void AlignProgram::processTomograms(
 
 		if (do_motion || !shiftOnly || !globalShift)
 		{
-			CCs = Prediction::computeCroppedCCs(
-					particleSet, particles[t], tomogram, aberrationsCache,
-					referenceMap, freqWeight, doseWeights, tomogram.frameSequence, xRanges,
-					range, true, num_threads, padding, Prediction::OwnHalf,
-					per_tomogram_progress && verbosity > 0);
+			bool computed_on_gpu = false;
+#ifdef _CUDA_ENABLED
+			if (use_gpu && !relion_tomo::stockBugCompat() && relion_tomo::alignGpuMode() > 0)
+			{
+				computed_on_gpu = relion_tomo::gpuComputeCroppedCCs(
+						particleSet, particles[t], tomogram, aberrationsCache,
+						referenceMap, freqWeight, doseWeights, tomogram.frameSequence, xRanges,
+						range, true, num_threads, padding, Prediction::OwnHalf,
+						CCs, per_tomogram_progress && verbosity > 0);
+
+				if (computed_on_gpu && relion_tomo::alignGpuMode() == 2 && !didPhaseASelfCheck)
+				{
+					const int n_check = std::min(4, pc);
+					std::vector<ParticleIndex> subParticles(
+							particles[t].begin(), particles[t].begin() + n_check);
+					std::vector<BufferedImage<double>> cpuCCs = Prediction::computeCroppedCCs(
+							particleSet, subParticles, tomogram, aberrationsCache,
+							referenceMap, freqWeight, doseWeights, tomogram.frameSequence, xRanges,
+							range, true, num_threads, padding, Prediction::OwnHalf, false);
+
+					double max_diff = 0.0;
+					double max_ref = 0.0;
+					for (int p = 0; p < n_check; p++)
+					{
+						if (CCs[p].xdim != cpuCCs[p].xdim ||
+						    CCs[p].ydim != cpuCCs[p].ydim ||
+						    CCs[p].zdim != cpuCCs[p].zdim)
+						{
+							REPORT_ERROR_STR("relion_tomo_align GPU Phase A self-check: dimension mismatch for particle " << p);
+						}
+						const size_t n = static_cast<size_t>(CCs[p].xdim)
+						               * static_cast<size_t>(CCs[p].ydim)
+						               * static_cast<size_t>(CCs[p].zdim);
+						for (size_t i = 0; i < n; i++)
+						{
+							const double g = CCs[p].data[i];
+							const double c = cpuCCs[p].data[i];
+							if (!std::isfinite(g) || !std::isfinite(c))
+							{
+								REPORT_ERROR_STR("relion_tomo_align GPU Phase A self-check: non-finite value at particle "
+										<< p << ", idx " << i);
+							}
+							const double d = std::abs(g - c);
+							const double r = std::abs(c);
+							if (d > max_diff) max_diff = d;
+							if (r > max_ref) max_ref = r;
+						}
+					}
+
+					const double max_rel_err = max_diff / std::max(1.0e-12, max_ref);
+					if (!std::isfinite(max_rel_err) || !(max_rel_err <= 1.0e-4))
+					{
+						REPORT_ERROR_STR("relion_tomo_align GPU Phase A self-check FAILED: max_rel_err="
+								<< max_rel_err << " (max_diff=" << max_diff
+								<< ", max_ref=" << max_ref << ", tol=1e-4)");
+					}
+					if (verbosity > 0)
+					{
+						std::cout << " + relion_tomo_align GPU Phase A self-check PASSED ("
+						          << n_check << " particles, max_rel_err=" << max_rel_err << ")" << std::endl;
+					}
+					didPhaseASelfCheck = true;
+				}
+			}
+#endif
+			if (!computed_on_gpu)
+			{
+				CCs = Prediction::computeCroppedCCs(
+						particleSet, particles[t], tomogram, aberrationsCache,
+						referenceMap, freqWeight, doseWeights, tomogram.frameSequence, xRanges,
+						range, true, num_threads, padding, Prediction::OwnHalf,
+						per_tomogram_progress && verbosity > 0);
+			}
+
+			// Release raw tilt-series image buffer (3-6 GB) before GP eigendecomposition and L-BFGS.
+			// Preserve xdim/ydim metadata because performAlignment queries tomogram.stack.xdim/ydim for 2D deformations.
+			std::vector<float>().swap(tomogram.stack.dataVec);
+			tomogram.stack.data = nullptr;
 		}
 		
 		const int progress_bar_offset = per_tomogram_progress? 0 : tt * num_iters;

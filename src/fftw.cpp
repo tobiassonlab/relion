@@ -51,6 +51,7 @@
 #include <mutex>
 #include <string.h>
 #include <math.h>
+#include <sys/resource.h>
 #ifdef _OPENMP
 #include <omp.h>
 #endif
@@ -131,8 +132,28 @@ void FourierTransformer::setFftwPlanThreads(int nthreads)
 	}
 }
 
+void relionLiftNofileLimit()
+{
+	static std::once_flag nofile_once;
+	std::call_once(nofile_once, []() {
+		struct rlimit rl;
+		if (::getrlimit(RLIMIT_NOFILE, &rl) != 0)
+			return;
+		const rlim_t target = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 16384)
+		                      ? static_cast<rlim_t>(16384)
+		                      : rl.rlim_max;
+		if (rl.rlim_cur < target)
+		{
+			struct rlimit next_rl = rl;
+			next_rl.rlim_cur = target;
+			(void)::setrlimit(RLIMIT_NOFILE, &next_rl);
+		}
+	});
+}
+
 void relionInitCpuThreading(int nr_threads)
 {
+	relionLiftNofileLimit();
 	if (nr_threads < 1)
 		nr_threads = 1;
 #ifdef _OPENMP
@@ -140,10 +161,14 @@ void relionInitCpuThreading(int nr_threads)
 #endif
 #if defined(HAVE_FFTW_THREADS) && !defined(MKLFFT)
 	static std::once_flag fftw_threads_init_once;
+	static int fftw_init_ok = 1;
+	static int fftwf_init_ok = 1;
 	std::call_once(fftw_threads_init_once, []() {
-		fftw_init_threads();
-		fftwf_init_threads();
+		fftw_init_ok = fftw_init_threads();
+		fftwf_init_ok = fftwf_init_threads();
 	});
+	if (fftw_init_ok == 0 || fftwf_init_ok == 0)
+		REPORT_ERROR("Multithreaded FFTW failed to initialize");
 #endif
 #if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
 	FourierTransformer::setFftwPlanThreads(nr_threads);
@@ -724,7 +749,12 @@ void randomizePhasesBeyondFourier(MultidimArray<Complex> &FT, int index, RandomS
 			}
 		}
 
-		#pragma omp parallel for schedule(static)
+		const bool use_omp_chunk = ((k_end - k0) > 1)
+#ifdef _OPENMP
+			&& !omp_in_parallel()
+#endif
+			;
+		#pragma omp parallel for schedule(static) if(use_omp_chunk)
 		for (long int k = k0; k < k_end; k++)
 		{
 			const long int kp = (k < xdim) ? k : k - zdim;
@@ -1229,6 +1259,7 @@ void shiftImageInFourierTransform(MultidimArray<Complex > &in,
 	const long int xdim = XSIZE(in);
 	const long int ydim = YSIZE(in);
 	const long int zdim = ZSIZE(in);
+	static constexpr long int STACK_DIM = 512;
 	switch (in.getDim())
 	{
 	case 1:
@@ -1268,7 +1299,14 @@ void shiftImageInFourierTransform(MultidimArray<Complex > &in,
 		}
 		const RFLOAT twopi_x = 2.0 * PI * xshift;
 		const RFLOAT twopi_y = 2.0 * PI * yshift;
-		std::vector<RFLOAT> cx(xdim), sx(xdim);
+		RFLOAT stack_cx[STACK_DIM], stack_sx[STACK_DIM];
+		std::vector<RFLOAT> heap_cx, heap_sx;
+		RFLOAT *cx = stack_cx, *sx = stack_sx;
+		if (xdim > STACK_DIM)
+		{
+			heap_cx.resize(xdim); heap_sx.resize(xdim);
+			cx = heap_cx.data(); sx = heap_sx.data();
+		}
 		for (long int j = 0; j < xdim; j++)
 		{
 #ifdef RELION_SINGLE_PRECISION
@@ -1312,7 +1350,19 @@ void shiftImageInFourierTransform(MultidimArray<Complex > &in,
 		const RFLOAT twopi_x = 2.0 * PI * xshift;
 		const RFLOAT twopi_y = 2.0 * PI * yshift;
 		const RFLOAT twopi_z = 2.0 * PI * zshift;
-		std::vector<RFLOAT> cx(xdim), sx(xdim), cy(ydim), sy(ydim);
+		RFLOAT stack_cx[STACK_DIM], stack_sx[STACK_DIM], stack_cy[STACK_DIM], stack_sy[STACK_DIM];
+		std::vector<RFLOAT> heap_cx, heap_sx, heap_cy, heap_sy;
+		RFLOAT *cx = stack_cx, *sx = stack_sx, *cy = stack_cy, *sy = stack_sy;
+		if (xdim > STACK_DIM)
+		{
+			heap_cx.resize(xdim); heap_sx.resize(xdim);
+			cx = heap_cx.data(); sx = heap_sx.data();
+		}
+		if (ydim > STACK_DIM)
+		{
+			heap_cy.resize(ydim); heap_sy.resize(ydim);
+			cy = heap_cy.data(); sy = heap_sy.data();
+		}
 		for (long int j = 0; j < xdim; j++)
 		{
 #ifdef RELION_SINGLE_PRECISION
@@ -1365,6 +1415,199 @@ void shiftImageInFourierTransform(MultidimArray<Complex > &in,
 	}
 	default:
 		REPORT_ERROR("shiftImageInFourierTransform ERROR: dimension should be 1, 2 or 3!");
+	}
+}
+
+void shiftImagePairInFourierTransform(const MultidimArray<Complex > &in1,
+									  MultidimArray<Complex > &out1,
+									  const MultidimArray<Complex > &in2,
+									  MultidimArray<Complex > &out2,
+									  RFLOAT oridim, RFLOAT xshift, RFLOAT yshift, RFLOAT zshift)
+{
+	if (!in1.sameShape(in2))
+	{
+		MultidimArray<Complex> &m1 = const_cast<MultidimArray<Complex> &>(in1);
+		MultidimArray<Complex> &m2 = const_cast<MultidimArray<Complex> &>(in2);
+		shiftImageInFourierTransform(m1, out1, oridim, xshift, yshift, zshift);
+		shiftImageInFourierTransform(m2, out2, oridim, xshift, yshift, zshift);
+		return;
+	}
+	if (&out1 != &in1)
+		out1.reshape(in1);
+	if (&out2 != &in2)
+		out2.reshape(in2);
+
+	const long int xdim = XSIZE(in1);
+	const long int ydim = YSIZE(in1);
+	const long int zdim = ZSIZE(in1);
+	static constexpr long int STACK_DIM = 512;
+
+	switch (in1.getDim())
+	{
+	case 1:
+	{
+		xshift /= -oridim;
+		if (ABS(xshift) < XMIPP_EQUAL_ACCURACY)
+		{
+			if (&out1 != &in1) out1 = in1;
+			if (&out2 != &in2) out2 = in2;
+			return;
+		}
+		const RFLOAT twopi_x = 2.0 * PI * xshift;
+		const Complex *p1 = MULTIDIM_ARRAY(in1);
+		const Complex *p2 = MULTIDIM_ARRAY(in2);
+		Complex *o1 = MULTIDIM_ARRAY(out1);
+		Complex *o2 = MULTIDIM_ARRAY(out2);
+		for (long int j = 0; j < xdim; j++)
+		{
+			RFLOAT a, b;
+#ifdef RELION_SINGLE_PRECISION
+			SINCOSF(twopi_x * j, &b, &a);
+#else
+			SINCOS(twopi_x * j, &b, &a);
+#endif
+			const RFLOAT c1 = p1[j].real, d1 = p1[j].imag;
+			const RFLOAT c2 = p2[j].real, d2 = p2[j].imag;
+			o1[j] = Complex(a * c1 - b * d1, a * d1 + b * c1);
+			o2[j] = Complex(a * c2 - b * d2, a * d2 + b * c2);
+		}
+		break;
+	}
+	case 2:
+	{
+		xshift /= -oridim;
+		yshift /= -oridim;
+		if (ABS(xshift) < XMIPP_EQUAL_ACCURACY && ABS(yshift) < XMIPP_EQUAL_ACCURACY)
+		{
+			if (&out1 != &in1) out1 = in1;
+			if (&out2 != &in2) out2 = in2;
+			return;
+		}
+		const RFLOAT twopi_x = 2.0 * PI * xshift;
+		const RFLOAT twopi_y = 2.0 * PI * yshift;
+		RFLOAT stack_cx[STACK_DIM], stack_sx[STACK_DIM];
+		std::vector<RFLOAT> heap_cx, heap_sx;
+		RFLOAT *cx = stack_cx, *sx = stack_sx;
+		if (xdim > STACK_DIM)
+		{
+			heap_cx.resize(xdim); heap_sx.resize(xdim);
+			cx = heap_cx.data(); sx = heap_sx.data();
+		}
+		for (long int j = 0; j < xdim; j++)
+		{
+#ifdef RELION_SINGLE_PRECISION
+			SINCOSF(twopi_x * j, &sx[j], &cx[j]);
+#else
+			SINCOS(twopi_x * j, &sx[j], &cx[j]);
+#endif
+		}
+		for (long int i = 0; i < ydim; i++)
+		{
+			const RFLOAT y = (i < xdim) ? (RFLOAT)i : (RFLOAT)(i - ydim);
+			RFLOAT sy, cy;
+#ifdef RELION_SINGLE_PRECISION
+			SINCOSF(twopi_y * y, &sy, &cy);
+#else
+			SINCOS(twopi_y * y, &sy, &cy);
+#endif
+			const Complex *in1_row = &DIRECT_A2D_ELEM(in1, i, 0);
+			const Complex *in2_row = &DIRECT_A2D_ELEM(in2, i, 0);
+			Complex *out1_row = &DIRECT_A2D_ELEM(out1, i, 0);
+			Complex *out2_row = &DIRECT_A2D_ELEM(out2, i, 0);
+			for (long int j = 0; j < xdim; j++)
+			{
+				const RFLOAT a = cx[j] * cy - sx[j] * sy;
+				const RFLOAT b = sx[j] * cy + cx[j] * sy;
+				const RFLOAT c1 = in1_row[j].real, d1 = in1_row[j].imag;
+				const RFLOAT c2 = in2_row[j].real, d2 = in2_row[j].imag;
+				out1_row[j] = Complex(a * c1 - b * d1, a * d1 + b * c1);
+				out2_row[j] = Complex(a * c2 - b * d2, a * d2 + b * c2);
+			}
+		}
+		break;
+	}
+	case 3:
+	{
+		xshift /= -oridim;
+		yshift /= -oridim;
+		zshift /= -oridim;
+		if (ABS(xshift) < XMIPP_EQUAL_ACCURACY && ABS(yshift) < XMIPP_EQUAL_ACCURACY && ABS(zshift) < XMIPP_EQUAL_ACCURACY)
+		{
+			if (&out1 != &in1) out1 = in1;
+			if (&out2 != &in2) out2 = in2;
+			return;
+		}
+		const RFLOAT twopi_x = 2.0 * PI * xshift;
+		const RFLOAT twopi_y = 2.0 * PI * yshift;
+		const RFLOAT twopi_z = 2.0 * PI * zshift;
+		RFLOAT stack_cx[STACK_DIM], stack_sx[STACK_DIM], stack_cy[STACK_DIM], stack_sy[STACK_DIM];
+		std::vector<RFLOAT> heap_cx, heap_sx, heap_cy, heap_sy;
+		RFLOAT *cx = stack_cx, *sx = stack_sx, *cy = stack_cy, *sy = stack_sy;
+		if (xdim > STACK_DIM)
+		{
+			heap_cx.resize(xdim); heap_sx.resize(xdim);
+			cx = heap_cx.data(); sx = heap_sx.data();
+		}
+		if (ydim > STACK_DIM)
+		{
+			heap_cy.resize(ydim); heap_sy.resize(ydim);
+			cy = heap_cy.data(); sy = heap_sy.data();
+		}
+		for (long int j = 0; j < xdim; j++)
+		{
+#ifdef RELION_SINGLE_PRECISION
+			SINCOSF(twopi_x * j, &sx[j], &cx[j]);
+#else
+			SINCOS(twopi_x * j, &sx[j], &cx[j]);
+#endif
+		}
+		for (long int i = 0; i < ydim; i++)
+		{
+			const RFLOAT y = (i < xdim) ? (RFLOAT)i : (RFLOAT)(i - ydim);
+#ifdef RELION_SINGLE_PRECISION
+			SINCOSF(twopi_y * y, &sy[i], &cy[i]);
+#else
+			SINCOS(twopi_y * y, &sy[i], &cy[i]);
+#endif
+		}
+		const bool use_omp = (NZYXSIZE(in1) > 262144)
+#ifdef _OPENMP
+			&& !omp_in_parallel()
+#endif
+			;
+		#pragma omp parallel for schedule(static) if(use_omp)
+		for (long int k = 0; k < zdim; k++)
+		{
+			const RFLOAT z = (k < xdim) ? (RFLOAT)k : (RFLOAT)(k - zdim);
+			RFLOAT sz, cz;
+#ifdef RELION_SINGLE_PRECISION
+			SINCOSF(twopi_z * z, &sz, &cz);
+#else
+			SINCOS(twopi_z * z, &sz, &cz);
+#endif
+			for (long int i = 0; i < ydim; i++)
+			{
+				const RFLOAT cyz = cy[i] * cz - sy[i] * sz;
+				const RFLOAT syz = sy[i] * cz + cy[i] * sz;
+				const Complex *in1_row = &DIRECT_A3D_ELEM(in1, k, i, 0);
+				const Complex *in2_row = &DIRECT_A3D_ELEM(in2, k, i, 0);
+				Complex *out1_row = &DIRECT_A3D_ELEM(out1, k, i, 0);
+				Complex *out2_row = &DIRECT_A3D_ELEM(out2, k, i, 0);
+				for (long int j = 0; j < xdim; j++)
+				{
+					const RFLOAT a = cx[j] * cyz - sx[j] * syz;
+					const RFLOAT b = sx[j] * cyz + cx[j] * syz;
+					const RFLOAT c1 = in1_row[j].real, d1 = in1_row[j].imag;
+					const RFLOAT c2 = in2_row[j].real, d2 = in2_row[j].imag;
+					out1_row[j] = Complex(a * c1 - b * d1, a * d1 + b * c1);
+					out2_row[j] = Complex(a * c2 - b * d2, a * d2 + b * c2);
+				}
+			}
+		}
+		break;
+	}
+	default:
+		REPORT_ERROR("shiftImagePairInFourierTransform ERROR: dimension should be 1, 2 or 3!");
 	}
 }
 

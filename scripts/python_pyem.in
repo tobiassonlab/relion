@@ -40,4 +40,5 @@ if [ "$1" = "--tool" ] && [ -n "$2" ]; then
     shift 2
 fi
 
-exec "$python_executable" -m "pyem.cli.${pyem_tool}" "$@"
+export PYTHONUNBUFFERED=1
+exec "$python_executable" -u -m "pyem.cli.${pyem_tool}" "$@"

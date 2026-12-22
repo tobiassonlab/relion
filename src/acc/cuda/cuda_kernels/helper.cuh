@@ -7,6 +7,11 @@
 #include <vector>
 #include <iostream>
 #include <fstream>
+#include <map>
+#include <mutex>
+#include <tuple>
+#include <atomic>
+#include <cmath>
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/acc/cuda/cuda_kernels/cuda_device_utils.cuh"
 #include "src/acc/acc_projector.h"
@@ -211,6 +216,23 @@ __global__ void cuda_kernel_cosineFilter(	XFLOAT *vol,
 											XFLOAT radius_p,
 											XFLOAT cosine_width,
 											XFLOAT sum_bg_total);
+
+__global__ void cuda_kernel_cosineFilterFromSums(	XFLOAT *vol,
+													long int vol_size,
+													long int xdim,
+													long int ydim,
+													long int zdim,
+													long int xinit,
+													long int yinit,
+													long int zinit,
+													bool do_noise,
+													XFLOAT *noise,
+													XFLOAT radius,
+													XFLOAT radius_p,
+													XFLOAT cosine_width,
+													const XFLOAT *g_sum,
+													const XFLOAT *g_sum_bg,
+													int n_sums);
 
 __global__ void cuda_kernel_initOrientations(RFLOAT *pdfs, XFLOAT *pdf_orientation, bool *pdf_orientation_zeros, size_t sz);
 
@@ -1333,4 +1355,390 @@ template __global__ void cuda_kernel_calcPowerSpectrumFused(const double2*, int,
 template __global__ void cuda_kernel_calcPowerSpectrumFused(const float2*, int, float2*, int, RFLOAT*, RFLOAT*, int, int, int, RFLOAT, RFLOAT, const RFLOAT*, int, int, int, bool, bool, bool);
 
 __global__ void cuda_kernel_updatePowerSpectrum(RFLOAT *dcounter, RFLOAT *dpower_spectrum, int sz);
+
+// ============================================================================
+// Wave 2B (STA Mode A): Batched GPU 2D CTF evaluation matching CTF::getFftwImage
+// ============================================================================
+struct TomoCtf2DParams
+{
+	double K1_Axx;
+	double K1_2Axy;
+	double K1_Ayy;
+	double K2;
+	double K4;
+	double gamma_const; // -K5 - K3
+	double scale;
+	double dose;
+};
+
+static __global__ void cuda_kernel_get_ctf_2d_tomo(
+		const TomoCtf2DParams * __restrict__ g_params,
+		double * __restrict__ g_out,
+		int nr_images,
+		int rxdim,
+		int rydim,
+		double inv_xs,
+		double inv_ys,
+		int has_mag,
+		double M00, double M01, double M10, double M11,
+		int do_abs,
+		int do_only_flip_phases,
+		int do_intact_until_first_peak,
+		int ctf_premultiplied)
+{
+	const int nF = rxdim * rydim;
+	const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+	const int tilt = blockIdx.y;
+	if (idx >= nF || tilt >= nr_images)
+		return;
+
+	const int i = idx / rxdim;
+	const int j = idx - i * rxdim;
+	const int ip = (i < rxdim) ? i : (i - rydim);
+
+	double x = (double)j * inv_xs;
+	double y = (double)ip * inv_ys;
+	if (has_mag)
+	{
+		const double xd = M00 * x + M01 * y;
+		const double yd = M10 * x + M11 * y;
+		x = xd;
+		y = yd;
+	}
+
+	const TomoCtf2DParams p = g_params[tilt];
+	const double u2 = x * x + y * y;
+	const double gamma = p.K1_Axx * x * x + p.K1_2Axy * x * y + p.K1_Ayy * y * y
+	                   + p.K2 * (u2 * u2) + p.gamma_const;
+
+	double retval;
+	if (do_intact_until_first_peak && fabs(gamma) < 1.57079632679489661923)
+		retval = 1.0;
+	else
+		retval = -sin(gamma);
+
+	if (p.dose >= 0.0)
+	{
+		if (u2 > 0.0)
+		{
+			const double d0 = 0.245 * pow(u2, -0.8325) + 2.81;
+			retval *= exp(-0.5 * p.dose / d0);
+		}
+	}
+	else if (p.K4 != 0.0)
+	{
+		retval *= exp(p.K4 * u2);
+	}
+
+	if (do_abs)
+		retval = fabs(retval);
+	else if (do_only_flip_phases)
+		retval = (retval < 0.0) ? -1.0 : 1.0;
+
+	retval *= p.scale;
+	if (fabs(retval) < 1e-8)
+		retval = (retval >= 0.0) ? 1e-8 : -1e-8;
+	if (ctf_premultiplied)
+		retval *= retval;
+
+	g_out[(size_t)tilt * (size_t)nF + (size_t)idx] = retval;
+}
+
+static __device__ __forceinline__ double tomoAtomicAddDouble(double *address, double val)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 600)
+	return atomicAdd(address, val);
+#else
+	unsigned long long int *address_as_ull = (unsigned long long int *)address;
+	unsigned long long int old = *address_as_ull, assumed;
+	do
+	{
+		assumed = old;
+		old = atomicCAS(address_as_ull, assumed,
+		                __double_as_longlong(val + __longlong_as_double(assumed)));
+	}
+	while (assumed != old);
+	return __longlong_as_double(old);
+#endif
+}
+
+// ============================================================================
+// STA-1a (Mode A --stack2d): FP64 GPU accumulation of thr_wsum_ctf2 for
+// rlnCtfPremultiplied=1, matching the CPU Mresol_fine loop in storeWeightedSums.
+// ============================================================================
+static __global__ void cuda_kernel_tomo_sum_ctf2(
+		const double * __restrict__ g_fctf,
+		const int * __restrict__ g_mresol_fine,
+		double * __restrict__ g_ctf2,
+		int nr_images,
+		int np,
+		int nph,
+		int cy,
+		int cx,
+		int identity,
+		int do_ctf,
+		int n_shells,
+		int smem_shells,
+		int imgs_per_block,
+		double myscale)
+{
+	extern __shared__ double s_ctf2[];
+	if (smem_shells > 0)
+	{
+		for (int s = threadIdx.x; s < smem_shells; s += blockDim.x)
+			s_ctf2[s] = 0.0;
+		__syncthreads();
+	}
+
+	const int n = blockIdx.x * blockDim.x + threadIdx.x;
+	const int N = np * nph;
+	const int img_begin = blockIdx.y * imgs_per_block;
+	const int img_end = (img_begin + imgs_per_block < nr_images) ? (img_begin + imgs_per_block) : nr_images;
+
+	if (n < N && img_begin < img_end)
+	{
+		const int ires = g_mresol_fine[n];
+		if (ires > -1 && ires < n_shells)
+		{
+			double acc = 0.0;
+			if (do_ctf)
+			{
+				size_t src_idx;
+				if (identity)
+				{
+					src_idx = (size_t)n;
+				}
+				else
+				{
+					const int i = n / nph;
+					const int j = n - i * nph;
+					const int ip = (i < nph) ? i : (i - np);
+					const int r = (ip < 0) ? (ip + cy) : ip;
+					src_idx = (size_t)r * (size_t)cx + (size_t)j;
+				}
+				const size_t nF = (size_t)cy * (size_t)cx;
+				for (int img_id = img_begin; img_id < img_end; img_id++)
+					acc += myscale * g_fctf[(size_t)img_id * nF + src_idx];
+			}
+			else
+			{
+				acc = (double)(img_end - img_begin) * myscale;
+			}
+
+			if (smem_shells > 0 && ires < smem_shells)
+				tomoAtomicAddDouble(&s_ctf2[ires], acc);
+			else
+				tomoAtomicAddDouble(&g_ctf2[ires], acc);
+		}
+	}
+
+	if (smem_shells > 0)
+	{
+		__syncthreads();
+		for (int s = threadIdx.x; s < smem_shells; s += blockDim.x)
+		{
+			const double v = s_ctf2[s];
+			if (v != 0.0)
+				tomoAtomicAddDouble(&g_ctf2[s], v);
+		}
+	}
+}
+
+// ============================================================================
+// Wave 2B (STA Mode B): I93-P1-3D 3D active-voxel sphere compaction cache
+// ============================================================================
+namespace tomo3dact {
+
+struct List
+{
+	const unsigned *d = nullptr;
+	int n = 0;
+};
+
+struct Cache
+{
+	std::mutex mu;
+	std::map<std::tuple<int, int, size_t, int, int, int, int, unsigned long long>, List> lists;
+};
+
+inline Cache &cache()
+{
+	static Cache c;
+	return c;
+}
+
+template <typename R, typename Pred>
+inline const List *buildFromArray(int kind, const R *arr, size_t P, int xdim, int ydim, int zdim, Pred pred)
+{
+	if (tomoRefineOptMode() <= 0 || arr == nullptr || P == 0)
+		return nullptr;
+	unsigned long long h = 1469598103934665603ULL;
+	size_t n = 0;
+	for (size_t i = 0; i < P; i++)
+	{
+		if (pred(i, arr[i]))
+		{
+			h = (h ^ (unsigned long long)i) * 1099511628211ULL;
+			n++;
+		}
+	}
+	if (n == 0 || n == P)
+		return nullptr;
+
+	int dev = 0;
+	if (cudaGetDevice(&dev) != cudaSuccess)
+	{
+		cudaGetLastError();
+		return nullptr;
+	}
+	const auto key = std::make_tuple(dev, kind, P, xdim, ydim, zdim, (int)n, h);
+	Cache &c = cache();
+	std::lock_guard<std::mutex> lk(c.mu);
+	auto it = c.lists.find(key);
+	if (it == c.lists.end())
+	{
+		if (c.lists.size() >= 64)
+			return nullptr;
+		std::vector<unsigned> v;
+		v.reserve(n);
+		for (size_t i = 0; i < P; i++)
+		{
+			if (pred(i, arr[i]))
+				v.push_back((unsigned)i);
+		}
+		unsigned *d = nullptr;
+		if (cudaMalloc(&d, n * sizeof(unsigned)) != cudaSuccess ||
+		    cudaMemcpyAsync(d, v.data(), n * sizeof(unsigned), cudaMemcpyHostToDevice, cudaStreamPerThread) != cudaSuccess ||
+		    cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
+		{
+			cudaGetLastError();
+			if (d != nullptr) cudaFree(d);
+			return nullptr;
+		}
+		List l;
+		l.d = d;
+		l.n = (int)n;
+		it = c.lists.emplace(key, l).first;
+	}
+	return &it->second;
+}
+
+template <typename R>
+inline const List *minvList(const R *minv, size_t P, int xdim, int ydim, int zdim)
+{
+	return buildFromArray(0, minv, P, xdim, ydim, zdim,
+		[](size_t, R v) { return v != (R)0; });
+}
+
+inline const List *mresolList(const int *mresol, size_t P, int xdim, int ydim, int zdim)
+{
+	return buildFromArray(1, mresol, P, xdim, ydim, zdim,
+		[](size_t, int v) { return v > -1; });
+}
+
+template <typename R>
+inline const List *bpMinvList(const R *minv, size_t P, int xdim, int ydim, int zdim)
+{
+	const int img_xy = xdim * ydim;
+	const int img_z_half = zdim / 2;
+	return buildFromArray(2, minv, P, xdim, ydim, zdim,
+		[xdim, img_xy, img_z_half](size_t idx, R v) {
+			if (v <= (R)0) return false;
+			const int z = (int)(idx / (size_t)img_xy);
+			if (z > img_z_half)
+			{
+				const int xy = (int)(idx - (size_t)z * (size_t)img_xy);
+				const int x = xy % xdim;
+				if (x == 0) return false;
+			}
+			return true;
+		});
+}
+
+inline const List *bpSphereList(size_t P, int xdim, int ydim, int zdim, int maxR2)
+{
+	if (tomoRefineOptMode() <= 0 || P == 0 || xdim <= 0 || ydim <= 0 || zdim <= 0 || maxR2 <= 0)
+		return nullptr;
+	int dev = 0;
+	if (cudaGetDevice(&dev) != cudaSuccess)
+	{
+		cudaGetLastError();
+		return nullptr;
+	}
+	const auto key = std::make_tuple(dev, 3, P, xdim, ydim, zdim, maxR2, (unsigned long long)maxR2);
+	Cache &c = cache();
+	std::lock_guard<std::mutex> lk(c.mu);
+	auto it = c.lists.find(key);
+	if (it == c.lists.end())
+	{
+		if (c.lists.size() >= 64)
+			return nullptr;
+		const int img_xy = xdim * ydim;
+		const int img_y_half = ydim / 2;
+		const int img_z_half = zdim / 2;
+		std::vector<unsigned> v;
+		v.reserve(P / 2 + 64);
+		for (size_t idx = 0; idx < P; idx++)
+		{
+			int z = (int)(idx / (size_t)img_xy);
+			const int xy = (int)(idx - (size_t)z * (size_t)img_xy);
+			int y = xy / xdim;
+			const int x = xy - y * xdim;
+			if (z > img_z_half)
+			{
+				z -= zdim;
+				if (x == 0) continue;
+			}
+			if (y > img_y_half)
+				y -= ydim;
+			if (x * x + y * y + z * z <= maxR2)
+				v.push_back((unsigned)idx);
+		}
+		if (v.empty() || v.size() == P)
+			return nullptr;
+		unsigned *d = nullptr;
+		if (cudaMalloc(&d, v.size() * sizeof(unsigned)) != cudaSuccess ||
+		    cudaMemcpyAsync(d, v.data(), v.size() * sizeof(unsigned), cudaMemcpyHostToDevice, cudaStreamPerThread) != cudaSuccess ||
+		    cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
+		{
+			cudaGetLastError();
+			if (d != nullptr) cudaFree(d);
+			return nullptr;
+		}
+		List l;
+		l.d = d;
+		l.n = (int)v.size();
+		it = c.lists.emplace(key, l).first;
+	}
+	return &it->second;
+}
+
+struct BpActCtx
+{
+	const unsigned *d = nullptr;
+	unsigned n = 0;
+	int imgX = 0, imgY = 0, imgZ = 0;
+};
+
+inline BpActCtx &bpCtx()
+{
+	thread_local BpActCtx ctx;
+	return ctx;
+}
+
+struct BpActGuard
+{
+	BpActCtx prev;
+	BpActGuard(const unsigned *d, unsigned n, int ix, int iy, int iz) : prev(bpCtx())
+	{
+		BpActCtx &c = bpCtx();
+		c.d = d; c.n = n; c.imgX = ix; c.imgY = iy; c.imgZ = iz;
+	}
+	~BpActGuard() { bpCtx() = prev; }
+	BpActGuard(const BpActGuard &) = delete;
+	BpActGuard &operator=(const BpActGuard &) = delete;
+};
+
+} // namespace tomo3dact
+
 #endif /* CUDA_HELPER_KERNELS_CUH_ */

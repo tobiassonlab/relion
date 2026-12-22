@@ -59,5 +59,6 @@ else
 fi
 
 export PYTHONPATH="${neon_tools_dir}${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONUNBUFFERED=1
 
-exec "$python_executable" -m neon_diag "$@"
+exec "$python_executable" -u -m neon_diag "$@"

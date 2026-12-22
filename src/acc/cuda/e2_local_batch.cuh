@@ -17,6 +17,9 @@
 #ifdef __CUDACC__
 #include "src/acc/cuda/a2_batch.cuh"
 #endif
+#ifdef _CUDA_ENABLED
+#include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -64,6 +67,101 @@ inline int batchSize()
 		return b;
 	}();
 	return v;
+}
+
+// SPA-2: Device-aware standalone E1 coarse Fourier pixel cap P = (box/2 + 1) * box.
+// Honors RELION_STOCK_PARITY=1 (-> 14000L), explicit RELION_E1_MAX_P, and optional RELION_E1_MAX_P_SCALE.
+// Safe to call from both pure C++ (.cpp) and NVCC (.cu) translation units.
+inline long e1MaxStandaloneP(int dev_id = -1)
+{
+	static const bool stock_parity = []() {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		return (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0);
+	}();
+	if (stock_parity)
+		return 14000L;
+
+	static const long explicit_override = []() {
+		const char *e = std::getenv("RELION_E1_MAX_P");
+		if (e == nullptr || e[0] == '\0')
+			return 0L;
+		long v = std::atol(e);
+		return (v < 1L) ? 1L : v;
+	}();
+	if (explicit_override > 0L)
+		return explicit_override;
+
+#ifdef _CUDA_ENABLED
+	static const double scale_factor = []() {
+		double s = envDouble("RELION_E1_MAX_P_SCALE", 1.0);
+		return (std::isfinite(s) && s > 0.0) ? std::min(4.0, std::max(0.25, s)) : 1.0;
+	}();
+
+	static std::atomic<long> cached_per_dev[64];
+	int dev = dev_id;
+	if (dev < 0)
+	{
+		if (cudaGetDevice(&dev) != cudaSuccess || dev < 0)
+		{
+			cudaGetLastError();
+			return 14000L;
+		}
+	}
+	if (dev >= 0 && dev < 64)
+	{
+		const long cached = cached_per_dev[dev].load(std::memory_order_relaxed);
+		if (cached > 0L)
+			return cached;
+	}
+
+	int sm_count = 0;
+	if (cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || sm_count <= 0)
+	{
+		cudaGetLastError();
+		sm_count = 32;
+	}
+	int l2_bytes = 0;
+	if (cudaDeviceGetAttribute(&l2_bytes, cudaDevAttrL2CacheSize, dev) != cudaSuccess || l2_bytes <= 0)
+	{
+		cudaGetLastError();
+		l2_bytes = 4 * 1024 * 1024;
+	}
+	size_t free_vram = 0, total_vram = 0;
+	{
+		int prev_dev = -1;
+		const bool switched = (dev_id >= 0 && cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != dev);
+		if (switched)
+			cudaSetDevice(dev);
+		if (cudaMemGetInfo(&free_vram, &total_vram) != cudaSuccess)
+		{
+			cudaGetLastError();
+			free_vram = 8ULL << 30;
+		}
+		if (switched)
+			cudaSetDevice(prev_dev);
+		cudaGetLastError();
+	}
+
+	const int box_sm = std::min(512, std::max(166, sm_count * 4));
+	const int l2_mib = l2_bytes / (1024 * 1024);
+	const int box_l2 = std::min(512, std::max(256, 192 + l2_mib * 8));
+	const size_t free_gib = free_vram >> 30;
+	const int box_vram = (free_gib >= 28ULL) ? 512
+	                   : (free_gib >= 16ULL) ? 384
+	                   : (free_gib >= 8ULL)  ? 256
+	                   : 166;
+
+	const int raw_box = std::max(166, std::min(512, std::min(box_sm, std::min(box_l2, box_vram))));
+	const int box_cap = std::max(166, std::min(512, (int)std::llround((double)raw_box * scale_factor)));
+	const long max_p = std::max(14000L, ((long)box_cap / 2L + 1L) * (long)box_cap);
+
+	if (dev >= 0 && dev < 64)
+		cached_per_dev[dev].store(max_p, std::memory_order_relaxed);
+	return max_p;
+#else
+	(void)dev_id;
+	return 14000L;
+#endif
 }
 
 // RELION_E2_MIN_REUSE: minimum sum(O_b)/O_u reuse ratio to dispatch E2 GEMM instead of d2c_tiled
@@ -259,11 +357,12 @@ struct UnionCone
 	uint64_t hash = 0;                // deterministic canonical 64-bit hash of sorted (u_dir, u_psi)
 };
 
+template <typename RealT>
 inline void buildExactUnionCone(
 	const std::vector<const std::vector<int>*> &dirs_list,
 	const std::vector<const std::vector<int>*> &psis_list,
-	const std::vector<const std::vector<double>*> &dir_priors,
-	const std::vector<const std::vector<double>*> &psi_priors,
+	const std::vector<const std::vector<RealT>*> &dir_priors,
+	const std::vector<const std::vector<RealT>*> &psi_priors,
 	UnionCone &out)
 {
 	const size_t B = dirs_list.size();
@@ -300,8 +399,8 @@ inline void buildExactUnionCone(
 
 		// Compute exact max_o(-log(dir_p * psi_p)) - min_o(-log(dir_p * psi_p))
 		// Using -log(dp * pp) = (-log dp) + (-log pp) when all factors are finite and > 0.
-		const std::vector<double> *dpv = (b < dir_priors.size()) ? dir_priors[b] : nullptr;
-		const std::vector<double> *ppv = (b < psi_priors.size()) ? psi_priors[b] : nullptr;
+		const std::vector<RealT> *dpv = (b < dir_priors.size()) ? dir_priors[b] : nullptr;
+		const std::vector<RealT> *ppv = (b < psi_priors.size()) ? psi_priors[b] : nullptr;
 		if (ob > 0 && dpv && ppv && dpv->size() >= nd && ppv->size() >= np)
 		{
 			double d_min = std::numeric_limits<double>::infinity();

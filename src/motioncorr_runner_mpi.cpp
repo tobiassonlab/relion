@@ -105,20 +105,16 @@ void MotioncorrRunnerMpi::initialise()
 
 			if (continue_old)
 			{
-				if (even_odd_split)
+				FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic]);
+				const bool expect_even_odd = even_odd_split && (!do_own || !do_dose_weighting || save_noDW);
+				const bool expect_nodw = do_dose_weighting && save_noDW;
+				if (exists(fn_avg) && exists(fn_avg.withoutExtension() + ".star") &&
+				    (!expect_nodw || exists(fn_avg.withoutExtension() + "_noDW.mrc")) &&
+				    (grouping_for_ps <= 0 || exists(fn_avg.withoutExtension() + "_PS.mrc")) &&
+				    (!expect_even_odd || (exists(fn_avg.withoutExtension() + "_EVN.mrc") &&
+				                          exists(fn_avg.withoutExtension() + "_ODD.mrc"))))
 				{
-					FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic], true);
-					if (exists(fn_avg))
-						process_this = false;
-				}
-				else
-				{
-					FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic]);
-					if (exists(fn_avg) && exists(fn_avg.withoutExtension() + ".star") &&
-					    (grouping_for_ps <= 0 || exists(fn_avg.withoutExtension() + "_PS.mrc")))
-					{
-						process_this = false;
-					}
+					process_this = false;
 				}
 			}
 
@@ -261,7 +257,9 @@ void MotioncorrRunnerMpi::run()
 		shared_gpu_alloc_counter = NULL;
 
 	MovieLoader::AsyncMoviePrefetcher prefetcher;
-	const bool use_prefetch = do_own && total_mics > 1 && !isMpiPrefetchDisabled();
+	const bool use_prefetch = do_own && total_mics > 1
+	                        && (MovieLoader::AsyncMoviePrefetcher::getMoviePrefetchMode() > 0)
+	                        && !isMpiPrefetchDisabled();
 
 	// RAII local teardown guard guarantees prefetcher.stop() -> releaseGpuEngine() on throw
 	// without calling collective MPI_Win_free during single-rank stack unwinding (avoids deadlock before MPI_Abort).
@@ -318,6 +316,7 @@ void MotioncorrRunnerMpi::run()
 	bool has_preclaimed = false;
 	int64_t preclaimed_imic = -1;
 	int64_t local_done_count = 0;
+	int64_t last_bar_reported = 0;
 
 	while (true)
 	{
@@ -338,14 +337,25 @@ void MotioncorrRunnerMpi::run()
 		{
 			if (use_shm_stealing)
 			{
-				const int64_t done_est = std::min(total_mics, shared_counter->load(std::memory_order_relaxed));
-				if (local_done_count % barstep == 0 || done_est >= total_mics)
+				const int64_t cap = (total_mics > 1) ? (total_mics - 1) : total_mics;
+				const int64_t done_est = std::min(cap, shared_counter->load(std::memory_order_relaxed));
+				if (done_est > last_bar_reported &&
+				    (done_est - last_bar_reported >= barstep || last_bar_reported == 0))
+				{
+					last_bar_reported = done_est;
 					progress_bar(done_est);
+				}
 			}
 			else
 			{
-				if (local_done_count % barstep == 0)
-					progress_bar(local_done_count);
+				const int64_t cap = (progress_total > 1) ? (progress_total - 1) : progress_total;
+				const int64_t disp = std::min(cap, local_done_count);
+				if (disp > last_bar_reported &&
+				    (disp - last_bar_reported >= barstep || last_bar_reported == 0))
+				{
+					last_bar_reported = disp;
+					progress_bar(disp);
+				}
 			}
 		}
 

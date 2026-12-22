@@ -3,8 +3,12 @@
 #ifndef CUDA_SKIP_ALIGN_KERNELS_CUH_
 #define CUDA_SKIP_ALIGN_KERNELS_CUH_
 
+#include <cstdlib>
 #include <cuda_runtime.h>
 #include "src/acc/cuda/cuda_settings.h"
+#ifndef ACC_DOUBLE_PRECISION
+#include "src/acc/cuda/bp_compact.h"
+#endif
 #include "src/acc/acc_projector.h"
 #include "src/acc/acc_projectorkernel_impl.h"
 #include "src/acc/cuda/cuda_kernels/cuda_device_utils.cuh"
@@ -13,11 +17,34 @@
 #define SKIP_ALIGN_WARPS (SKIP_ALIGN_BLOCK_SIZE / 32)
 #define SKIP_ALIGN_SHMEM_SHELLS 512
 
+// Double-buffered --skip_align chunk pipeline toggle:
+// 0 = single-slot, 1 = double-buffered 2-slot (default), 2 = double-buffered + live self-check vs single-slot.
+// Respects RELION_STOCK_PARITY=1 -> 0.
+inline int skipAlignDbufMode()
+{
+	static const int mode = []() {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
+			return 0;
+		const char *e = std::getenv("RELION_SKIP_ALIGN_DBUF");
+		if (e == nullptr || e[0] == '\0')
+			return 1;
+		int v = std::atoi(e);
+		if (v < 0) v = 0;
+		if (v > 2) v = 2;
+		return v;
+	}();
+	return mode;
+}
+
 struct SkipAlignBPParam
 {
 	XFLOAT *d_mdlReal;
 	XFLOAT *d_mdlImag;
 	XFLOAT *d_mdlWeight;
+#ifndef ACC_DOUBLE_PRECISION
+	const bpcompact::BpCompactPlane *d_compactPlanes;
+#endif
 	int mdlX;
 	int mdlY;
 	int mdlZ;
@@ -599,7 +626,10 @@ __global__ void cuda_kernel_skip_align_wavg_bp(
 		return;
 
 	const AccProjectorKernel proj = d_projs[c];
-	const SkipAlignBPParam bp = d_bps[c];
+	const bool do_bp = (d_bps != NULL);
+	SkipAlignBPParam bp;
+	if (do_bp)
+		bp = d_bps[c];
 	const bool use_shmem_sigma2 = (nr_shells <= SKIP_ALIGN_SHMEM_SHELLS);
 
 	__shared__ XFLOAT s_eulers[6];
@@ -627,8 +657,8 @@ __global__ void cuda_kernel_skip_align_wavg_bp(
 	const bool do_scale_accum = (d_dvp_gt3 != NULL && d_XA != NULL && d_AA != NULL);
 	const size_t img_off = (size_t)b * (size_t)imgSize;
 	const size_t dvp_off = (size_t)c * (size_t)nr_shells;
-	const size_t bp_mdlX = (size_t)bp.mdlX;
-	const size_t bp_mdlXY = (size_t)bp.mdlX * (size_t)bp.mdlY;
+	const size_t bp_mdlX = do_bp ? (size_t)bp.mdlX : (size_t)0;
+	const size_t bp_mdlXY = do_bp ? ((size_t)bp.mdlX * (size_t)bp.mdlY) : (size_t)0;
 
 	double t_norm = 0.0;
 	double t_XA = 0.0;
@@ -696,7 +726,7 @@ __global__ void cuda_kernel_skip_align_wavg_bp(
 		}
 
 		// Part 2: 3D Fourier trilinear backprojection (skipping Friedel duplicates x==0, y<0)
-		if (invs2 > (XFLOAT)0 && !(x == 0 && y < 0))
+		if (do_bp && invs2 > (XFLOAT)0 && !(x == 0 && y < 0))
 		{
 			XFLOAT bxp = xp * bp.pad_ratio;
 			XFLOAT byp = yp * bp.pad_ratio;
@@ -749,10 +779,28 @@ __global__ void cuda_kernel_skip_align_wavg_bp(
 						const XFLOAT dd110 = fz_fy   * mfx;
 						const XFLOAT dd111 = fz_fy   * fx;
 
-						const size_t base00 = (size_t)z0 * bp_mdlXY + (size_t)y0 * bp_mdlX + (size_t)x0;
-						const size_t base01 = base00 + bp_mdlX;
-						const size_t base10 = base00 + bp_mdlXY;
-						const size_t base11 = base10 + bp_mdlX;
+						size_t idx[8];
+#ifndef ACC_DOUBLE_PRECISION
+						if (bp.d_compactPlanes != NULL)
+						{
+							bpcompact::bpCompactCellIndices(x0, y0, z0, bp.d_compactPlanes, idx);
+						}
+						else
+#endif
+						{
+							const size_t base00 = (size_t)z0 * bp_mdlXY + (size_t)y0 * bp_mdlX + (size_t)x0;
+							const size_t base01 = base00 + bp_mdlX;
+							const size_t base10 = base00 + bp_mdlXY;
+							const size_t base11 = base10 + bp_mdlX;
+							idx[0] = base00;
+							idx[1] = base00 + 1;
+							idx[2] = base01;
+							idx[3] = base01 + 1;
+							idx[4] = base10;
+							idx[5] = base10 + 1;
+							idx[6] = base11;
+							idx[7] = base11 + 1;
+						}
 
 						#define SKIP_ALIGN_BP_CORNER(IDX, DD) \
 							if ((DD) != (XFLOAT)0) { \
@@ -761,14 +809,14 @@ __global__ void cuda_kernel_skip_align_wavg_bp(
 								cuda_atomic_add(&bp.d_mdlWeight[(IDX)], (DD) * fw); \
 							}
 
-						SKIP_ALIGN_BP_CORNER(base00,     dd000)
-						SKIP_ALIGN_BP_CORNER(base00 + 1, dd001)
-						SKIP_ALIGN_BP_CORNER(base01,     dd010)
-						SKIP_ALIGN_BP_CORNER(base01 + 1, dd011)
-						SKIP_ALIGN_BP_CORNER(base10,     dd100)
-						SKIP_ALIGN_BP_CORNER(base10 + 1, dd101)
-						SKIP_ALIGN_BP_CORNER(base11,     dd110)
-						SKIP_ALIGN_BP_CORNER(base11 + 1, dd111)
+						SKIP_ALIGN_BP_CORNER(idx[0], dd000)
+						SKIP_ALIGN_BP_CORNER(idx[1], dd001)
+						SKIP_ALIGN_BP_CORNER(idx[2], dd010)
+						SKIP_ALIGN_BP_CORNER(idx[3], dd011)
+						SKIP_ALIGN_BP_CORNER(idx[4], dd100)
+						SKIP_ALIGN_BP_CORNER(idx[5], dd101)
+						SKIP_ALIGN_BP_CORNER(idx[6], dd110)
+						SKIP_ALIGN_BP_CORNER(idx[7], dd111)
 
 						#undef SKIP_ALIGN_BP_CORNER
 					}
@@ -976,7 +1024,10 @@ __global__ void cuda_kernel_skip_align_wavg_bp_2d(
 		return;
 
 	const AccProjectorKernel proj = d_projs[c];
-	const SkipAlignBPParam bp = d_bps[c];
+	const bool do_bp = (d_bps != NULL);
+	SkipAlignBPParam bp;
+	if (do_bp)
+		bp = d_bps[c];
 	const bool use_shmem_sigma2 = (nr_shells <= SKIP_ALIGN_SHMEM_SHELLS);
 
 	__shared__ XFLOAT s_eulers[4];
@@ -1003,7 +1054,7 @@ __global__ void cuda_kernel_skip_align_wavg_bp_2d(
 	const bool do_scale_accum = (d_dvp_gt3 != NULL && d_XA != NULL && d_AA != NULL);
 	const size_t img_off = (size_t)b * (size_t)imgSize;
 	const size_t dvp_off = (size_t)c * (size_t)nr_shells;
-	const size_t bp_mdlX = (size_t)bp.mdlX;
+	const size_t bp_mdlX = do_bp ? (size_t)bp.mdlX : (size_t)0;
 
 	double t_norm = 0.0;
 	double t_XA = 0.0;
@@ -1070,7 +1121,7 @@ __global__ void cuda_kernel_skip_align_wavg_bp_2d(
 		}
 
 		// Part 2: 2D Fourier bilinear backprojection (skipping Friedel duplicates x==0, y<0)
-		if (invs2 > (XFLOAT)0 && !(x == 0 && y < 0))
+		if (do_bp && invs2 > (XFLOAT)0 && !(x == 0 && y < 0))
 		{
 			XFLOAT bxp = xp * bp.pad_ratio;
 			XFLOAT byp = yp * bp.pad_ratio;

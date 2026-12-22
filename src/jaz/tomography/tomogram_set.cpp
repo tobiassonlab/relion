@@ -1,8 +1,14 @@
 #include "tomogram_set.h"
+#include "tomo_neon_opt.h"
 #include "motion/Fourier_2D_deformation.h"
 #include "motion/spline_2D_deformation.h"
 #include "motion/linear_2D_deformation.h"
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <exception>
 #include <fstream>
+#include <omp.h>
 #include <sstream>
 #include <src/error.h>
 #include <src/jaz/optics/damage.h>
@@ -190,6 +196,11 @@ Tomogram TomogramSet::loadTomogram(int index, bool loadImageData, bool loadEvenF
 
     if (globalTable.containsLabel(EMDL_TOMO_TILT_SERIES_NAME))
     {
+        if (loadEvenFramesOnly || loadOddFramesOnly)
+        {
+            REPORT_ERROR("ERROR: TomogramSet::loadTomogram: even/odd frame loading is not supported for legacy single-file tilt series (rlnTomoTiltSeriesName) in tomogram " + tomoName + ". Please use per-tilt even/odd micrographs (rlnTomoMicrographNameEven / rlnTomoMicrographNameOdd).");
+        }
+
         // option A: Kino's original IMOD import functionality
         globalTable.getValueSafely(EMDL_TOMO_TILT_SERIES_NAME, out.tiltSeriesFilename, index);
         globalTable.getValueSafely(EMDL_TOMO_FRAME_COUNT, out.frameCount, index);
@@ -244,29 +255,154 @@ Tomogram TomogramSet::loadTomogram(int index, bool loadImageData, bool loadEvenF
             REPORT_ERROR("ERROR: tomogramTable for " + tomoName + " does not contain a rlnTomoMicrographNameEven label");
         }
 	
-        std::string fn_img;
-        if (loadEvenFramesOnly)
+        if (loadImageData && relion_tomo::cpuOptMode() > 0 && out.frameCount > 0)
         {
-            m.getValueSafely(EMDL_MICROGRAPH_EVEN, fn_img, 0);
-        }
-        else if (loadOddFramesOnly)
-        {
-            m.getValueSafely(EMDL_MICROGRAPH_ODD, fn_img, 0);
-        }
-        else
-        {
-        	m.getValueSafely(EMDL_MICROGRAPH_NAME, fn_img, 0);
-        }
+            std::vector<std::string> frameNames(out.frameCount);
+            for (int f = 0; f < out.frameCount; f++)
+            {
+                if (loadEvenFramesOnly)
+                {
+                    m.getValueSafely(EMDL_MICROGRAPH_EVEN, frameNames[f], f);
+                }
+                else if (loadOddFramesOnly)
+                {
+                    m.getValueSafely(EMDL_MICROGRAPH_ODD, frameNames[f], f);
+                }
+                else
+                {
+                    m.getValueSafely(EMDL_MICROGRAPH_NAME, frameNames[f], f);
+                }
+            }
 
-        Image<RFLOAT> I;
-        I.read(fn_img,false); // false means don't read the actual image data, only the header
+            Image<float> I0;
+            I0.read(frameNames[0]);
 
-        stackSize.x = XSIZE(I());
-        stackSize.y = YSIZE(I());
-        stackSize.z = out.frameCount;
+            stackSize.x = XSIZE(I0());
+            stackSize.y = YSIZE(I0());
+            stackSize.z = out.frameCount;
 
-        if (loadImageData)
+            out.stack.resize(stackSize.x, stackSize.y, out.frameCount);
+            const size_t slice_elems = static_cast<size_t>(stackSize.x) * static_cast<size_t>(stackSize.y);
+            std::memcpy(out.stack.getData(), I0().data, slice_elems * sizeof(float));
+
+            bool dim_mismatch = false;
+            std::string io_err;
+            const int io_threads = std::min(std::max(1, omp_get_max_threads()), 8);
+            const bool use_omp = (out.frameCount > 1 && io_threads > 1 && !omp_in_parallel());
+
+            #pragma omp parallel for num_threads(io_threads) schedule(dynamic, 1) if(use_omp)
+            for (int f = 1; f < out.frameCount; f++)
+            {
+                try
+                {
+                    Image<float> I2;
+                    I2.read(frameNames[f]);
+
+                    if (XSIZE(I2()) != stackSize.x || YSIZE(I2()) != stackSize.y)
+                    {
+                        #pragma omp critical(tomogram_set_load_err)
+                        {
+                            dim_mismatch = true;
+                        }
+                        continue;
+                    }
+
+                    std::memcpy(out.stack.getData() + static_cast<size_t>(f) * slice_elems,
+                                I2().data,
+                                slice_elems * sizeof(float));
+                }
+                catch (RelionError& e)
+                {
+                    #pragma omp critical(tomogram_set_load_err)
+                    {
+                        if (io_err.empty()) io_err = e.msg;
+                    }
+                }
+                catch (std::exception& e)
+                {
+                    #pragma omp critical(tomogram_set_load_err)
+                    {
+                        if (io_err.empty()) io_err = e.what();
+                    }
+                }
+            }
+
+            if (!io_err.empty())
+            {
+                REPORT_ERROR(io_err);
+            }
+            if (dim_mismatch)
+            {
+                REPORT_ERROR("ERROR: unequal image dimensions in the individual tilt series images of tomogram: " + tomoName);
+            }
+
+            if (relion_tomo::cpuOptMode() == 2)
+            {
+                std::vector<int> checkFrames;
+                checkFrames.push_back(0);
+                if (out.frameCount > 1) checkFrames.push_back(out.frameCount - 1);
+
+                for (int cf : checkFrames)
+                {
+                    Image<RFLOAT> Iref;
+                    Iref.read(frameNames[cf]);
+                    if (XSIZE(Iref()) != stackSize.x || YSIZE(Iref()) != stackSize.y)
+                    {
+                        REPORT_ERROR_STR("TomogramSet::loadTomogram: FP32 direct load self-check dimension mismatch on frame " << cf);
+                    }
+                    const float* got_ptr = out.stack.getData() + static_cast<size_t>(cf) * slice_elems;
+                    double max_diff = 0.0;
+                    double max_ref = 0.0;
+                    for (size_t i = 0; i < slice_elems; i++)
+                    {
+                        const float ref_v = static_cast<float>(Iref().data[i]);
+                        const float got_v = got_ptr[i];
+                        if (std::isnan(ref_v) != std::isnan(got_v))
+                        {
+                            REPORT_ERROR_STR("TomogramSet::loadTomogram: FP32 direct load self-check NaN mismatch on frame " << cf);
+                        }
+                        if (!std::isnan(ref_v))
+                        {
+                            const double d = std::abs(static_cast<double>(got_v) - static_cast<double>(ref_v));
+                            const double r = std::abs(static_cast<double>(ref_v));
+                            if (d > max_diff) max_diff = d;
+                            if (r > max_ref) max_ref = r;
+                        }
+                    }
+                    const double limit = 1e-5 * std::max(1.0, max_ref);
+                    if (!(max_diff <= limit))
+                    {
+                        REPORT_ERROR_STR("TomogramSet::loadTomogram: FP32 direct load self-check failed on frame " << cf
+                                << " (max_diff=" << max_diff << ", limit=" << limit << ")");
+                    }
+                }
+            }
+
+            out.hasImage = true;
+        }
+        else if (loadImageData)
         {
+            std::string fn_img;
+            if (loadEvenFramesOnly)
+            {
+                m.getValueSafely(EMDL_MICROGRAPH_EVEN, fn_img, 0);
+            }
+            else if (loadOddFramesOnly)
+            {
+                m.getValueSafely(EMDL_MICROGRAPH_ODD, fn_img, 0);
+            }
+            else
+            {
+                m.getValueSafely(EMDL_MICROGRAPH_NAME, fn_img, 0);
+            }
+
+            Image<RFLOAT> I;
+            I.read(fn_img,false); // false means don't read the actual image data, only the header
+
+            stackSize.x = XSIZE(I());
+            stackSize.y = YSIZE(I());
+            stackSize.z = out.frameCount;
+
             Image<RFLOAT> myStack(stackSize.x, stackSize.y, stackSize.z);
             for (int f = 0; f < out.frameCount; f++)
             {
@@ -300,6 +436,27 @@ Tomogram TomogramSet::loadTomogram(int index, bool loadImageData, bool loadEvenF
         }
         else
         {
+            std::string fn_img;
+            if (loadEvenFramesOnly)
+            {
+                m.getValueSafely(EMDL_MICROGRAPH_EVEN, fn_img, 0);
+            }
+            else if (loadOddFramesOnly)
+            {
+                m.getValueSafely(EMDL_MICROGRAPH_ODD, fn_img, 0);
+            }
+            else
+            {
+                m.getValueSafely(EMDL_MICROGRAPH_NAME, fn_img, 0);
+            }
+
+            Image<RFLOAT> I;
+            I.read(fn_img,false); // false means don't read the actual image data, only the header
+
+            stackSize.x = XSIZE(I());
+            stackSize.y = YSIZE(I());
+            stackSize.z = out.frameCount;
+
             // Still set image size in header, as this is used for example in TomoBackprojectProgram::getProjectMatrices
             out.stack.xdim = stackSize.x;
             out.stack.ydim = stackSize.y;

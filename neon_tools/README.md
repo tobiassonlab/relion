@@ -15,5 +15,6 @@ Every companion tool under `neon_tools/` executes **strictly out-of-process** (s
 | `sidesplitter/` | `StructuralBiology-ICLMedicine/SideSplitter` (`v1.2`) | GPL-3.0 (`sidesplitter/LICENSE`) | Standalone OpenMP + CUDA cuFFT SideSplitter v1.2 build |
 | `spisonet/` | `IsoNet-cryoET/spIsoNet` (`v1.0`) | MIT (`spisonet/LICENSE`; optional `neon_diag` hook is GPL-2.0-or-later) | Fixed-AMP spIsoNet patch & persistent `/dev/shm` daemon |
 | `recovar/` | `ma-gilles/recovar` (`v1.0.0b1`) | MIT (`recovar/LICENSE`) | Isolated Python 3.11 / JAX CUDA 12 installer & VRAM-safe launcher |
+| `warp/` | `warpem/warp` (`main` @ `8fb08e9b`) + `cramerlab/boxnet` | GPL-3.0 (`warp/LICENSE`) | Out-of-process WarpTools Motion+CTF, Single-Pass preprocessing, Dual BoxNet3/BoxNet2 picking, universal contaminant masking (picking & CTF), movie-level extraction & direct Bayesian Polishing handoff |
 | `neon_diag/` | Original RELION-5 Neon module | GPL-2.0-or-later (root `LICENSE`) | Clean-room 3DFSC, Sphericity, cFAR, tFAR, SCF*, Class3D & scale CLI |
 | `verify_relion_neon.sh` | RELION-5 Neon | GPL-2.0-or-later | Featherweight per-node GPU/MPI/Blush smoke test |

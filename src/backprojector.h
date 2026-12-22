@@ -30,12 +30,75 @@
 
 #define DEFAULT_EXTERNAL_RECONSTRUCT "relion_external_reconstruct"
 
+#include <memory>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "src/strings.h"
 #include "src/projector.h"
 #include "src/mask.h"
 #include "src/tabfuncs.h"
 #include "src/symmetries.h"
 #include <src/jaz/single_particle/complex_io.h>
+
+class BackProjector;
+
+// Cache-line-padded OpenMP lock for contention-free Z-slab high-frequency backprojection
+struct alignas(64) BPrefZSlabLock
+{
+#ifdef _OPENMP
+	omp_lock_t lock;
+	BPrefZSlabLock() { omp_init_lock(&lock); }
+	~BPrefZSlabLock() { omp_destroy_lock(&lock); }
+#else
+	int dummy = 0;
+	BPrefZSlabLock() = default;
+	~BPrefZSlabLock() = default;
+#endif
+	BPrefZSlabLock(const BPrefZSlabLock &) = delete;
+	BPrefZSlabLock &operator=(const BPrefZSlabLock &) = delete;
+};
+
+// Thread-local low-frequency core (|z|,|y| <= r_core, 0 <= x <= r_core; default r_core = 12 -> 25x25x13 = 8125 voxels)
+struct BPrefCoreBuffer
+{
+	int r_core = 0;
+	int dim_x = 0;
+	int dim_y = 0;
+	int dim_z = 0;
+	int yxdim = 0;
+	bool touched = false;
+	std::vector<Complex> data;
+	std::vector<RFLOAT> weight;
+
+	void configure(int r);
+	void ensureAllocated();
+	void resetIfTouched();
+	void mergeInto(BackProjector &bp) const;
+};
+
+// Hybrid CPU backprojection context: thread-local low-freq core + 64 padded Z-slab locks per class
+struct BPrefHybridContext
+{
+	static constexpr int DEFAULT_R_CORE = 12;
+	static constexpr int N_Z_SLABS = 64;
+
+	int n_threads = 0;
+	int n_classes = 0;
+	int r_core = 0;
+	std::unique_ptr<BPrefZSlabLock[]> slab_locks;
+	std::vector<std::vector<BPrefCoreBuffer> > thread_cores;
+
+	void prepare(int num_threads, int num_classes, const std::vector<BackProjector> &BPrefs, int requested_r_core = DEFAULT_R_CORE);
+	void mergeAllCores(std::vector<BackProjector> &BPrefs);
+	void clear();
+
+	inline BPrefZSlabLock *classLocks(int cls) const
+	{
+		return slab_locks.get() + (size_t)cls * (size_t)N_Z_SLABS;
+	}
+};
 
 class BackProjector: public Projector
 {
@@ -266,6 +329,47 @@ public:
 	                       bool thread_safe = false);
 
 	/*
+	* CPU-SA2: Multi-class 2D->3D backprojection using analytic 3x3 Ainv, fused Mctf*Minvsigma2,
+	* thread-local low-frequency core, and 64 cache-line-padded Z-slab locks per class.
+	*/
+	static bool backprojectorsShareGeometry3D(
+	        const std::vector<BackProjector> &BPrefs,
+	        const int *class_ids,
+	        int n_sig);
+
+	static void backprojectMultiClass(
+	        std::vector<BackProjector> &BPrefs,
+	        const int *class_ids,
+	        const RFLOAT *class_weights,
+	        int n_sig,
+	        const MultidimArray<Complex > &fimg_in,
+	        const Matrix2D<RFLOAT> &A,
+	        const RFLOAT *fctf_p,
+	        RFLOAT myscale,
+	        const RFLOAT *minvsigma2_p,
+	        bool ctf_premultiplied,
+	        BPrefHybridContext *hybrid_ctx,
+	        int thread_id);
+
+	/*
+	* CPU-SA2: Multi-class 3D->3D backrotation using analytic 3x3 Ainv, fused Mctf*Minvsigma2,
+	* thread-local low-frequency core, and 64 cache-line-padded Z-slab locks per class.
+	*/
+	static void backrotate3DMultiClass(
+	        std::vector<BackProjector> &BPrefs,
+	        const int *class_ids,
+	        const RFLOAT *class_weights,
+	        int n_sig,
+	        const MultidimArray<Complex > &fimg_in,
+	        const Matrix2D<RFLOAT> &A,
+	        const RFLOAT *fctf_p,
+	        RFLOAT myscale,
+	        const RFLOAT *minvsigma2_p,
+	        bool ctf_premultiplied,
+	        BPrefHybridContext *hybrid_ctx,
+	        int thread_id);
+
+	/*
 	 * Get only the lowest resolution components from the data and weight array
 	 * (to be joined together for two independent halves in order to force convergence in the same orientation)
 	 */
@@ -314,7 +418,8 @@ public:
 	                         bool do_blush = false,
 	                         std::string gpu_id = "",
 	                         RFLOAT tau2_fudge = 1.,
-	                         int verb = 0);
+	                         int verb = 0,
+	                         std::string ext_gpu_spec = "");
 
 	/* Get the 3D reconstruction
 		 * If do_map is true, 1 will be added to all weights

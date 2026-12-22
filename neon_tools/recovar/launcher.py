@@ -45,6 +45,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Mapping, Sequence
 
@@ -412,7 +413,7 @@ def plan_nvme_scratch(
         return ScratchPlan(enabled=False, reason="no -o/--outdir specified")
 
     target_downsampled = outdir / "downsampled"
-    if os.path.lexists(target_downsampled):
+    if os.path.lexists(target_downsampled) and not (target_downsampled.is_symlink() and not target_downsampled.exists()):
         return ScratchPlan(
             enabled=False,
             reason=f"skipped ({target_downsampled} already exists)",
@@ -621,7 +622,7 @@ def _persist_and_cleanup_scratch(
                 except OSError:
                     pass
     finally:
-        if scratch_root is not None and scratch_root.exists():
+        if staging_created and scratch_root is not None and scratch_root.exists():
             shutil.rmtree(scratch_root, ignore_errors=True)
 
     return persist_ok
@@ -644,6 +645,7 @@ def execute_plan(plan: ExecutionPlan) -> int:
     assert scratch.scratch_downsampled is not None
 
     staging_created = False
+    created_scratch_root: Path | None = None
     returncode = 1
     proc: subprocess.Popen[bytes] | None = None
 
@@ -660,12 +662,32 @@ def execute_plan(plan: ExecutionPlan) -> int:
     try:
         try:
             scratch.outdir.mkdir(parents=True, exist_ok=True)
+            if scratch.target_downsampled.is_symlink() and not scratch.target_downsampled.exists():
+                print(
+                    f"[relion_recovar] WARNING: Removing stale dangling symlink {scratch.target_downsampled} "
+                    f"from an interrupted previous run.",
+                    file=sys.stderr,
+                )
+                os.unlink(scratch.target_downsampled)
             if not os.path.lexists(scratch.target_downsampled):
-                scratch.scratch_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                try:
-                    os.chmod(scratch.scratch_root, 0o700)
-                except OSError:
-                    pass
+                scratch_parent = scratch.scratch_root.parent
+                scratch_parent.mkdir(parents=True, exist_ok=True)
+                unique_root = Path(
+                    tempfile.mkdtemp(
+                        prefix=f"recovar_scratch_{os.getuid()}_{os.getpid()}_",
+                        dir=str(scratch_parent),
+                    )
+                )
+                created_scratch_root = unique_root
+                scratch = ScratchPlan(
+                    enabled=scratch.enabled,
+                    reason=scratch.reason,
+                    outdir=scratch.outdir,
+                    target_downsampled=scratch.target_downsampled,
+                    scratch_root=unique_root,
+                    scratch_downsampled=unique_root / "downsampled",
+                    ephemeral=scratch.ephemeral,
+                )
                 scratch.scratch_downsampled.mkdir(mode=0o700, parents=True, exist_ok=True)
                 os.symlink(str(scratch.scratch_downsampled), str(scratch.target_downsampled))
                 staging_created = True
@@ -675,8 +697,8 @@ def execute_plan(plan: ExecutionPlan) -> int:
                 f"{scratch.scratch_root} ({exc}); continuing directly in {scratch.outdir}.",
                 file=sys.stderr,
             )
-            if scratch.scratch_root.exists():
-                shutil.rmtree(scratch.scratch_root, ignore_errors=True)
+            if created_scratch_root is not None and created_scratch_root.exists():
+                shutil.rmtree(created_scratch_root, ignore_errors=True)
 
         signal.signal(signal.SIGTERM, _forward_signal)
         signal.signal(signal.SIGINT, _forward_signal)

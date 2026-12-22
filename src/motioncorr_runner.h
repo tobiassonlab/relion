@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <unordered_map>
 #include <src/time.h>
@@ -279,6 +280,26 @@ private:
 	std::unique_ptr<CudaMotionCorrEngine> gpu_engine_;
 #endif
 	bool gpu_fallback_warned_;
+
+	struct HostFrameSlot;
+	struct HostFramePool;
+	class HostPrepPipeline;
+	class AsyncOutputWriter;
+	std::unique_ptr<HostFramePool> host_frame_pool_;
+	std::unique_ptr<HostPrepPipeline> host_prep_;
+	std::unique_ptr<AsyncOutputWriter> async_writer_;
+	bool last_movie_used_async_writer_;
+	bool gpu_pipe_self_checked_;
+
+	int getEffectiveGpuPipeMode() const;
+	void stopHostPrep();
+	void flushAsyncWriter(bool allow_throw);
+	void releaseGpuEngineInternal(bool allow_throw);
+	bool executeOwnMotionCorrectionInternal(const FileName &fn_mic, Micrograph &mic,
+	                                        void *prefetched_payload,
+	                                        HostFrameSlot *prepared_slot,
+	                                        int fallback_pool_slot,
+	                                        const std::function<void()> &on_before_gpu_execute);
 
 	void ensureGainDefectCache(int nx, int ny, bool isEER, void *eer_renderer_ptr, const FileName &fn_mic);
 

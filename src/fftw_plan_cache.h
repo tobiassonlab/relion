@@ -170,16 +170,18 @@ private:
 			else
 			{
 				const int prev_fftw_threads = FourierTransformer::getFftwPlanThreads();
-#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+#if (defined(MKLFFT) || defined(HAVE_FFTW_THREADS)) && !defined(RELION_SINGLE_PRECISION)
 				if (prev_fftw_threads != 1)
 					fftw_plan_with_nthreads(1);
+#elif defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+				fftw_plan_with_nthreads(1);
 #endif
 				struct RestoreFftwThreadsGuard
 				{
 					int prev;
 					~RestoreFftwThreadsGuard()
 					{
-#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+#if (defined(MKLFFT) || defined(HAVE_FFTW_THREADS)) && !defined(RELION_SINGLE_PRECISION)
 						if (prev != 1)
 							fftw_plan_with_nthreads(prev);
 #else
@@ -319,7 +321,10 @@ private:
 			else
 			{
 				const int prev_fftw_threads = FourierTransformer::getFftwPlanThreads();
-#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
+#if (defined(MKLFFT) || defined(HAVE_FFTW_THREADS)) && defined(RELION_SINGLE_PRECISION)
+				if (prev_fftw_threads != 1)
+					fftwf_plan_with_nthreads(1);
+#elif defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
 				fftwf_plan_with_nthreads(1);
 #endif
 				struct RestoreFftwfThreadsGuard

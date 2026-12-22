@@ -587,6 +587,9 @@ public:
 	}
 	
 	void setDefocusMatrix(double axx, double axy, double ayy);
+
+	// CPU-SA3: Diagnostic helper returning number of cached dose-damping LUT entries
+	static size_t getDoseDampLutCacheSize();
 			
 };
 #endif

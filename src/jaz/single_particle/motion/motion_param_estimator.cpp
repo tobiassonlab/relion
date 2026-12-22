@@ -29,6 +29,8 @@
 #include <src/jaz/single_particle/vtk_helper.h>
 
 #include <src/jaz/util/zio.h>
+#include <src/pipeline_control.h>
+#include <atomic>
 
 using namespace gravis;
 
@@ -342,7 +344,7 @@ bool MotionParamEstimator::anythingToDo()
 d4Vector MotionParamEstimator::estimateTwoParamsNM(
         double sig_v_0, double sig_d_0, double sig_acc, double inStep, double conv, int maxIters)
 {
-    std::cout << "\nit: \t s_vel: \t s_div: \t s_acc: \t fsc:\n\n";
+    std::cout << "\nit: \t s_vel: \t s_div: \t s_acc: \t fsc:\n\n" << std::flush;
 
     TwoHyperParameterProblem thpp(*this, sig_acc);
 
@@ -363,7 +365,7 @@ d4Vector MotionParamEstimator::estimateTwoParamsNM(
 d4Vector MotionParamEstimator::estimateThreeParamsNM(
         double sig_v_0, double sig_d_0, double sig_a_0, double inStep, double conv, int maxIters)
 {
-    std::cout << "\nit: \t s_vel: \t s_div: \t s_acc: \t fsc:\n\n";
+    std::cout << "\nit: \t s_vel: \t s_div: \t s_acc: \t fsc:\n\n" << std::flush;
 
     ThreeHyperParameterProblem thpp(*this);
 
@@ -445,17 +447,29 @@ void MotionParamEstimator::evaluateParams(
 
     std::vector<d3Vector> tscsAs(paramCount, d3Vector(0.0, 0.0, 0.0));
 
+    if (pipeline_control_check_abort_job())
+    {
+        exit(RELION_EXIT_ABORTED);
+    }
+
     // Parallelize across micrographs when gc >= 4 && !debug (inner threads = 1, deterministic reduction)
     if (gc >= 4 && !debug && nr_omp_threads > 1)
     {
         std::vector<std::vector<d3Vector>> per_mg_tsc(
             gc, std::vector<d3Vector>(paramCount, d3Vector(0.0, 0.0, 0.0)));
+        std::atomic<bool> abort_requested(false);
 
         RCTIC(paramTimer, timeOpt);
 
         #pragma omp parallel for schedule(dynamic, 1) num_threads(nr_omp_threads)
         for (int g = 0; g < gc; g++)
         {
+            if (abort_requested.load(std::memory_order_relaxed)) continue;
+            if ((g % 4 == 0) && pipeline_control_check_abort_job())
+            {
+                abort_requested.store(true, std::memory_order_relaxed);
+                continue;
+            }
             const int pc = mdts[g].numberOfObjects();
             if (pc < 2 || !alignmentSet.mgFinalized[g]) continue;
 
@@ -474,6 +488,11 @@ void MotionParamEstimator::evaluateParams(
 
                 per_mg_tsc[g][i] = alignmentSet.updateTsc(tracks, g, 1);
             }
+        }
+
+        if (abort_requested.load(std::memory_order_relaxed))
+        {
+            exit(RELION_EXIT_ABORTED);
         }
 
         RCTOC(paramTimer, timeOpt);

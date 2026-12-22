@@ -292,6 +292,7 @@ void CtffindRunnerMpi::run()
 			init_progress_bar(single_node_dynamic ? n_mics : XMIPP_MAX(1L, (n_mics + node->size - 1) / node->size));
 		}
 
+		std::exception_ptr rank_ex = nullptr;
 		if (is_ctffind4)
 		{
 			initStageDir();
@@ -312,6 +313,7 @@ void CtffindRunnerMpi::run()
 
 			// Multi-node strided index counter (used only when local_size < node->size)
 			std::atomic<long int> strided_step(0);
+			long int last_bar_reported = 0;
 			std::vector<std::vector<CtffindMicrographResult> > thread_results((size_t)n_workers);
 			std::atomic<bool> has_error(false);
 			std::exception_ptr caught_ex;
@@ -359,11 +361,17 @@ void CtffindRunnerMpi::run()
 						if (single_node_dynamic)
 						{
 							long int finished = shm->completed_mics.fetch_add(1, std::memory_order_relaxed) + 1;
-							if (verb > 0 && (finished % barstep == 0 || finished == n_mics))
+							if (verb > 0)
 							{
+								const long int disp = (n_mics > 1) ? XMIPP_MIN(finished, n_mics - 1) : finished;
 #pragma omp critical(ctffind_mpi_progress_bar)
 								{
-									progress_bar(finished);
+									if (disp > last_bar_reported &&
+									    (disp - last_bar_reported >= barstep || last_bar_reported == 0))
+									{
+										last_bar_reported = disp;
+										progress_bar(disp);
+									}
 								}
 							}
 						}
@@ -372,8 +380,18 @@ void CtffindRunnerMpi::run()
 							long int done_rank = (long int)thread_results[tid].size();
 							long int est_total = XMIPP_MAX(1L, (n_mics + node->size - 1) / node->size);
 							long int rstep = XMIPP_MAX(1L, est_total / 60);
-							if (tid == 0 && (done_rank % rstep == 0))
-								progress_bar(XMIPP_MIN(done_rank * n_workers, est_total));
+							if (tid == 0)
+							{
+								const long int disp = (est_total > 1)
+									? XMIPP_MIN(done_rank * n_workers, est_total - 1)
+									: est_total;
+								if (disp > last_bar_reported &&
+								    (disp - last_bar_reported >= rstep || last_bar_reported == 0))
+								{
+									last_bar_reported = disp;
+									progress_bar(disp);
+								}
+							}
 						}
 					}
 					catch (...)
@@ -384,6 +402,7 @@ void CtffindRunnerMpi::run()
 							{
 								caught_ex = std::current_exception();
 								has_error.store(true, std::memory_order_relaxed);
+								shm->abort_flag.store(2, std::memory_order_release);
 							}
 						}
 						break;
@@ -403,12 +422,14 @@ void CtffindRunnerMpi::run()
 
 			if (caught_ex)
 			{
-				std::rethrow_exception(caught_ex);
+				rank_ex = caught_ex;
 			}
-
-			for (int w = 0; w < n_workers; w++)
+			else
 			{
-				local_results.insert(local_results.end(), thread_results[w].begin(), thread_results[w].end());
+				for (int w = 0; w < n_workers; w++)
+				{
+					local_results.insert(local_results.end(), thread_results[w].begin(), thread_results[w].end());
+				}
 			}
 		}
 		else
@@ -433,9 +454,8 @@ void CtffindRunnerMpi::run()
 			}
 		}
 
-		const bool was_aborted = (shm->abort_flag.load(std::memory_order_relaxed) != 0);
-
 		MPI_Barrier(shm_comm);
+		const int abort_val = shm->abort_flag.load(std::memory_order_acquire);
 		if (local_rank == 0)
 		{
 			sem_destroy(&shm->io_sem);
@@ -443,7 +463,17 @@ void CtffindRunnerMpi::run()
 		MPI_Win_free(&shm_win);
 		MPI_Comm_free(&shm_comm);
 
-		if (was_aborted)
+		if (rank_ex)
+		{
+			cleanupStageDir();
+			std::rethrow_exception(rank_ex);
+		}
+		if (abort_val == 2)
+		{
+			cleanupStageDir();
+			MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_FAILURE);
+		}
+		if (abort_val == 1)
 		{
 			cleanupStageDir();
 			MPI_Abort(MPI_COMM_WORLD, RELION_EXIT_ABORTED);

@@ -608,11 +608,27 @@ void ZernikeHelper::AnisoBasisOptimisation::deallocateTempStorage(void *ts)
 
 
 
+namespace
+{
+int multiAnisoOptMode()
+{
+	const char* sp = std::getenv("RELION_STOCK_PARITY");
+	if (sp && sp[0] != '\0' && std::atoi(sp) != 0)
+		return 0;
+	const char* env = std::getenv("RELION_TOMO_CTF_CACHE");
+	if (!env || env[0] == '\0')
+		return 1;
+	int v = std::atoi(env);
+	return v < 0 ? 0 : (v > 2 ? 2 : v);
+}
+}
+
 ZernikeHelper::MultiAnisoBasisOptimisation::MultiAnisoBasisOptimisation(const BufferedImage<dComplex>& xy,
 		const BufferedImage<Tensor2x2<double>>& A,
 		const BufferedImage<double>& basis,
 		double lambda,
-		bool L1)
+		bool L1,
+		int num_threads)
 :
 	w(xy.xdim),
 	h(xy.ydim),
@@ -622,74 +638,196 @@ ZernikeHelper::MultiAnisoBasisOptimisation::MultiAnisoBasisOptimisation(const Bu
 	xy(xy),
 	A(A),
 	basis(basis),
-	L1(L1)
+	L1(L1),
+	num_threads(std::max(1, num_threads)),
+	opt_mode(multiAnisoOptMode()),
+	use_compact(false),
+	self_check_done(false)
 {
+	if (opt_mode >= 1 && cc == 3 && fc > 0 && w > 0 && h > 0)
+	{
+		active_per_frame.resize(static_cast<size_t>(fc));
+		#pragma omp parallel for num_threads(this->num_threads) schedule(static) if(this->num_threads > 1 && fc > 1)
+		for (int f = 0; f < fc; f++)
+		{
+			std::vector<ActiveAstigPix> list;
+			list.reserve(static_cast<size_t>(w) * static_cast<size_t>(h) / 4 + 16);
+			for (int yy = 0; yy < h; yy++)
+			for (int xx = 0; xx < w; xx++)
+			{
+				const Tensor2x2<double>& At = A(xx, yy, f);
+				if (At.xx == 0.0 && At.xy == 0.0 && At.yy == 0.0)
+					continue;
+				ActiveAstigPix p;
+				p.xy_r = xy(xx, yy, f).real;
+				p.xy_i = xy(xx, yy, f).imag;
+				p.Axx  = At.xx;
+				p.Axy  = At.xy;
+				p.Ayy  = At.yy;
+				p.b0   = basis(xx, yy, 0);
+				p.b1   = basis(xx, yy, 1);
+				p.b2   = basis(xx, yy, 2);
+				list.push_back(p);
+			}
+			active_per_frame[static_cast<size_t>(f)] = std::move(list);
+		}
+		use_compact = true;
+	}
 }
 
 double ZernikeHelper::MultiAnisoBasisOptimisation::gradAndValue(const std::vector<double> &x, std::vector<double> &gradDest) const
 {
-	BufferedImage<double> recomb(w,h);
-	recomb.fill(0.0);
+	auto computeStock = [&](std::vector<double>& gOut) -> double
+	{
+		BufferedImage<double> recomb(w, h);
+		for (size_t i = 0; i < gOut.size(); i++)
+			gOut[i] = 0.0;
 
-	for (int i = 0; i < gradDest.size(); i++)
+		double sum = 0.0;
+
+		for (int f = 0; f < fc; f++)
+		{
+			recomb.fill(0.0);
+
+			for (int c  = 0; c < cc; c++)
+			for (int yy = 0; yy < h; yy++)
+			for (int xx = 0; xx < w; xx++)
+			{
+				recomb(xx,yy) += x[3*f + c + 3] * basis(xx,yy,c);
+			}
+
+			for (int yy = 0; yy < h; yy++)
+			for (int xx = 0; xx < w; xx++)
+			{
+				const dComplex rot(cos(recomb(xx,yy)), sin(recomb(xx,yy)));
+				const dComplex e(rot.real - xy(xx,yy,f).real, rot.imag - xy(xx,yy,f).imag);
+
+				sum +=
+							A(xx,yy,f).xx * e.real * e.real
+					+ 2.0 * A(xx,yy,f).xy * e.real * e.imag
+					+       A(xx,yy,f).yy * e.imag * e.imag;
+
+				const dComplex drot_drecomb(-sin(recomb(xx,yy)), cos(recomb(xx,yy)));
+
+				const dComplex dsum_de(
+					2.0 * (A(xx,yy,f).xx * e.real + A(xx,yy,f).xy * e.imag),
+					2.0 * (A(xx,yy,f).yy * e.imag + A(xx,yy,f).xy * e.real));
+
+				const double dsum_drecomb =
+						  dsum_de.real * drot_drecomb.real
+						+ dsum_de.imag * drot_drecomb.imag;
+
+				for (int c  = 0; c < cc; c++)
+				{
+					gOut[3*f + c + 3] += dsum_drecomb * basis(xx,yy,c);
+				}
+			}
+		}
+
+		for (size_t i = 3; i < gOut.size(); i++)
+		{
+			const double d = x[i] - x[i%3];
+			const double q = lambda * w * h / 1e6;
+
+			sum += q * d * d;
+
+			gOut[i]   += 2.0 * q * d;
+			gOut[i%3] -= 2.0 * q * d;
+		}
+		return sum;
+	};
+
+	if (!use_compact)
+	{
+		return computeStock(gradDest);
+	}
+
+	for (size_t i = 0; i < gradDest.size(); i++)
 	{
 		gradDest[i] = 0.0;
 	}
 
-	double sum = 0.0;
+	std::vector<double> frame_sums(static_cast<size_t>(fc), 0.0);
 
+	#pragma omp parallel for num_threads(num_threads) schedule(dynamic, 1) if(num_threads > 1 && fc > 1)
 	for (int f = 0; f < fc; f++)
 	{
-		recomb.fill(0.0);
+		const double x0 = x[3*f + 3];
+		const double x1 = x[3*f + 4];
+		const double x2 = x[3*f + 5];
+		double g0 = 0.0, g1 = 0.0, g2 = 0.0;
+		double fsum = 0.0;
 
-		for (int c  = 0; c < cc; c++)
-		for (int yy = 0; yy < h; yy++)
-		for (int xx = 0; xx < w; xx++)
+		const auto& list = active_per_frame[static_cast<size_t>(f)];
+		const size_t n = list.size();
+		for (size_t k = 0; k < n; k++)
 		{
-			recomb(xx,yy) += x[3*f + c + 3] * basis(xx,yy,c);
+			const ActiveAstigPix& p = list[k];
+			const double r = x0 * p.b0 + x1 * p.b1 + x2 * p.b2;
+			double sr, cr;
+			sincos(r, &sr, &cr);
+			const double er = cr - p.xy_r;
+			const double ei = sr - p.xy_i;
+
+			fsum += p.Axx * er * er + 2.0 * p.Axy * er * ei + p.Ayy * ei * ei;
+
+			const double de_r = 2.0 * (p.Axx * er + p.Axy * ei);
+			const double de_i = 2.0 * (p.Ayy * ei + p.Axy * er);
+			const double dsum_dr = de_i * cr - de_r * sr;
+
+			g0 += dsum_dr * p.b0;
+			g1 += dsum_dr * p.b1;
+			g2 += dsum_dr * p.b2;
 		}
 
-		for (int yy = 0; yy < h; yy++)
-		for (int xx = 0; xx < w; xx++)
-		{
-			const dComplex rot(cos(recomb(xx,yy)), sin(recomb(xx,yy)));
-			const dComplex e(rot.real - xy(xx,yy,f).real, rot.imag - xy(xx,yy,f).imag);
-
-			sum +=
-						A(xx,yy,f).xx * e.real * e.real
-				+ 2.0 * A(xx,yy,f).xy * e.real * e.imag
-				+       A(xx,yy,f).yy * e.imag * e.imag;
-
-			// drecomb_dx[3*f + c + 3] = basis(xp,yp,c)
-
-			const dComplex drot_drecomb(-sin(recomb(xx,yy)), cos(recomb(xx,yy)));
-
-			// de_drot = 1, 1
-
-			const dComplex dsum_de(
-				2.0 * (A(xx,yy,f).xx * e.real + A(xx,yy,f).xy * e.imag),
-				2.0 * (A(xx,yy,f).yy * e.imag + A(xx,yy,f).xy * e.real));
-
-			const double dsum_drecomb =
-					  dsum_de.real * drot_drecomb.real
-					+ dsum_de.imag * drot_drecomb.imag;
-
-			for (int c  = 0; c < cc; c++)
-			{
-				gradDest[3*f + c + 3] += dsum_drecomb * basis(xx,yy,c);
-			}
-		}
+		frame_sums[static_cast<size_t>(f)] = fsum;
+		gradDest[3*f + 3] = g0;
+		gradDest[3*f + 4] = g1;
+		gradDest[3*f + 5] = g2;
 	}
 
-	for (int i = 3; i < gradDest.size(); i++)
+	double sum = 0.0;
+	for (int f = 0; f < fc; f++)
+	{
+		sum += frame_sums[static_cast<size_t>(f)];
+	}
+
+	const double q = lambda * w * h / 1e6;
+	for (size_t i = 3; i < gradDest.size(); i++)
 	{
 		const double d = x[i] - x[i%3];
-		const double q = lambda * w * h / 1e6;
 
 		sum += q * d * d;
 
 		gradDest[i]   += 2.0 * q * d;
 		gradDest[i%3] -= 2.0 * q * d;
+	}
+
+	if (opt_mode == 2 && !self_check_done)
+	{
+		self_check_done = true;
+		std::vector<double> refGrad(gradDest.size(), 0.0);
+		const double refSum = computeStock(refGrad);
+		if (!std::isfinite(sum) || !std::isfinite(refSum))
+		{
+			REPORT_ERROR_STR("MultiAnisoBasisOptimisation live self-check non-finite sum: sum="
+				<< sum << ", refSum=" << refSum);
+		}
+		double max_rel = std::abs(sum - refSum) / std::max(1.0, std::abs(refSum));
+		for (size_t i = 0; i < gradDest.size(); i++)
+		{
+			if (!std::isfinite(gradDest[i]) || !std::isfinite(refGrad[i]))
+			{
+				REPORT_ERROR_STR("MultiAnisoBasisOptimisation live self-check non-finite grad at i="
+					<< i << ": grad=" << gradDest[i] << ", refGrad=" << refGrad[i]);
+			}
+			const double r = std::abs(gradDest[i] - refGrad[i]) / std::max(1.0, std::abs(refGrad[i]));
+			if (r > max_rel) max_rel = r;
+		}
+		if (!(max_rel <= 1e-11))
+		{
+			REPORT_ERROR_STR("MultiAnisoBasisOptimisation live self-check failed: max_rel=" << max_rel);
+		}
 	}
 
 	return sum;

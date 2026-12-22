@@ -15,6 +15,10 @@
 #include <src/jaz/tomography/motion/modular_alignment/linear_2D_deformation_model.h>
 #include <src/jaz/tomography/motion/proto_alignment.h>
 #include <src/jaz/optimization/lbfgs.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
+#ifdef _CUDA_ENABLED
+#include <src/jaz/cuda/tomo_align_gpu.h>
+#endif
 #include <vector>
 
 #include "refinement.h"
@@ -34,12 +38,13 @@ class AlignProgram : public RefinementProgram
 				do_motion, shiftOnly, globalShift,
 				whiten, whiten_abs, outputShiftedCCs,
 				do_anisotropy, per_tilt_anisotropy,
-				do_deformation, debug;
+				do_deformation, debug,
+				do_gpu, use_gpu;
 
 			double padding, hiPass_px, sig2RampPower, freqCutoffFract;
-			int range, num_iters, min_frame, max_frame;
+			int range, num_iters, min_frame, max_frame, gpu_device_id;
 			
-			std::string deformationType;
+			std::string deformationType, gpu_ids;
 
 			ModularAlignmentSettings alignmentSettings;
 			GPMotionModel::Parameters motionParameters;
@@ -56,6 +61,12 @@ class AlignProgram : public RefinementProgram
 		void parseInput();
 
 		void initialise();
+
+		bool initGpuDevice(
+				int mpi_rank,
+				int mpi_size,
+				const char* prog_name,
+				bool verbose);
 
 		void finalise();
 
@@ -181,6 +192,58 @@ void AlignProgram::performAlignment(
 	}
 }
 
+#ifdef _CUDA_ENABLED
+namespace align_program_gpu_detail
+{
+
+inline bool fillMotionDesc(const GPMotionModel& m, relion_tomo::AlignGpuMotionDesc& d)
+{
+	d.hasMotion = (m.bc > 0 && m.pc > 0);
+	d.bc = m.bc;
+	d.basis = m.deformationBasis.data();
+	return true;
+}
+
+inline bool fillMotionDesc(const NoMotionModel&, relion_tomo::AlignGpuMotionDesc& d)
+{
+	d.hasMotion = false;
+	d.bc = 0;
+	d.basis = nullptr;
+	return true;
+}
+
+inline bool fillDeformDesc(const No2DDeformationModel&, relion_tomo::AlignGpuDeformDesc& d)
+{
+	d.type = relion_tomo::AlignGpuDeformType::None;
+	return true;
+}
+
+inline bool fillDeformDesc(const Linear2DDeformationModel& m, relion_tomo::AlignGpuDeformDesc& d)
+{
+	d.type = relion_tomo::AlignGpuDeformType::Linear;
+	d.imageCentreX = m.imageCentre.x;
+	d.imageCentreY = m.imageCentre.y;
+	return true;
+}
+
+inline bool fillDeformDesc(const Spline2DDeformationModel& m, relion_tomo::AlignGpuDeformDesc& d)
+{
+	d.type = relion_tomo::AlignGpuDeformType::Spline;
+	d.gridWidth = m.gridSize.x;
+	d.gridHeight = m.gridSize.y;
+	d.gridSpacingX = m.gridSpacing.x;
+	d.gridSpacingY = m.gridSpacing.y;
+	return true;
+}
+
+inline bool fillDeformDesc(const Fourier2DDeformationModel&, relion_tomo::AlignGpuDeformDesc&)
+{
+	return false;
+}
+
+} // namespace align_program_gpu_detail
+#endif
+
 template<class MotionModel, class DeformationModel>
 void AlignProgram::performAlignment(
 		MotionModel& motionModel,
@@ -199,6 +262,19 @@ void AlignProgram::performAlignment(
 		progress_bar_offset, num_threads,
 		per_tomogram_progress && verbosity > 0,
 		min_frame, max_frame);
+
+#ifdef _CUDA_ENABLED
+	if (use_gpu && !relion_tomo::stockBugCompat() && relion_tomo::alignGpuMode() > 0)
+	{
+		relion_tomo::AlignGpuMotionDesc motionDesc;
+		relion_tomo::AlignGpuDeformDesc deformDesc;
+		if (align_program_gpu_detail::fillMotionDesc(motionModel, motionDesc) &&
+		    align_program_gpu_detail::fillDeformDesc(deformationModel, deformDesc))
+		{
+			alignment.enableGpu(motionDesc, deformDesc, per_tomogram_progress && verbosity > 0);
+		}
+	}
+#endif
 
     std::vector<double> initial = alignment.originalCoefficients;
 

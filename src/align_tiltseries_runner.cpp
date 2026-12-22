@@ -414,13 +414,15 @@ void AlignTiltseriesRunner::executeIMOD(long idx_tomo, int rank)
         }
         int binned_patch_size = ROUND( (10. * patch_size) / (pixel_size * mybestbinning) );
 
+        int thickness_pix = ROUND(mythickness * 10. / pixel_size);
+
         fhadoc << my_adoc_template;
         fhadoc << "setupset.copyarg.rotation = " << rotangle << std::endl;
         fhadoc << "setupset.copyarg.pixel = " << pixel_size/10. << std::endl;
         fhadoc << "comparam.prenewst.newstack.BinByFactor = " << mybestbinning << std::endl;
         fhadoc << "comparam.xcorr_pt.tiltxcorr.SizeOfPatchesXandY = " << binned_patch_size << "," << binned_patch_size << std::endl;
         fhadoc << "comparam.xcorr_pt.tiltxcorr.OverlapOfPatchesXandY = " << patch_overlap/100. << "," << patch_overlap/100. << std::endl;
-        fhadoc << "comparam.tilt.tilt.THICKNESS = " << tomogram_thickness * 10. << std::endl;
+        fhadoc << "comparam.tilt.tilt.THICKNESS = " << thickness_pix << std::endl;
     }
     else
     {
@@ -722,7 +724,8 @@ bool AlignTiltseriesRunner::readIMODResults(long idx_tomo, std::string &error_me
         tomogramSet.tomogramTables[idx_tomo].setValue(EMDL_TOMO_YSHIFT_ANGST, -image_shifts(1) * angpix, f);
 
         // get in-plane rotation (zrot)
-        RFLOAT myzrot = RAD2DEG(acos(A(0, 0)));
+        RFLOAT cos_zrot = XMIPP_MIN(1.0, XMIPP_MAX(-1.0, A(0, 0)));
+        RFLOAT myzrot = RAD2DEG(acos(cos_zrot));
         RFLOAT inizrot;
         tomogramSet.tomogramTables[idx_tomo].getValue(EMDL_TOMO_NOMINAL_TILT_AXIS_ANGLE, inizrot, f);
         RFLOAT diff = fabs(inizrot - myzrot);
@@ -867,7 +870,7 @@ bool AlignTiltseriesRunner::readAreTomoResults(long idx_tomo, std::string &error
                 integerToString(rot.size()) + " (expected: " + integerToString(fc) + " - " + integerToString(dark_frames.size()) + " dark frames )";
         return false;
     }
-    if (fc = dark_frames.size())
+    if (fc == static_cast<int>(dark_frames.size()))
     {
         error_message = " ERROR: all frames are dark; inspect AreTomo2 logs for: " + fn_log;
         return false;
@@ -996,8 +999,24 @@ void AlignTiltseriesRunner::joinResults()
     std::string error_message;
     MetaDataTable MDpower;
     std::vector<std::string> failed_tomograms;
+
+    std::vector<bool> include_tomo(tomogramSet.size(), false);
+    for (size_t i = 0; i < idx_tomograms_all.size(); i++)
+    {
+        long itomo = idx_tomograms_all[i];
+        if (itomo >= 0 && itomo < tomogramSet.size())
+            include_tomo[itomo] = true;
+    }
+    std::vector<std::string> skipped_tomograms;
     for (long itomo = 0; itomo < tomogramSet.size(); itomo++)
     {
+        if (!include_tomo[itomo])
+            skipped_tomograms.push_back(tomogramSet.getTomogramName(itomo));
+    }
+
+    for (size_t i = 0; i < idx_tomograms_all.size(); i++)
+    {
+        long itomo = idx_tomograms_all[i];
         if (do_aretomo)
         {
             if (!readAreTomoResults(itomo, error_message))
@@ -1032,7 +1051,7 @@ void AlignTiltseriesRunner::joinResults()
 
     if (failed_tomograms.size() > 0)
     {
-        if (failed_tomograms.size() == tomogramSet.size())
+        if (failed_tomograms.size() == idx_tomograms_all.size())
             REPORT_ERROR("ERROR: all tomograms failed alignment, exiting now... ");
 
         std::cout << " !!! WARNING: there have been " << failed_tomograms.size() << " tomograms for which alignment has failed. " << std::endl;
@@ -1048,6 +1067,11 @@ void AlignTiltseriesRunner::joinResults()
         }
     }
 
+    for (size_t i = 0; i < skipped_tomograms.size(); i++)
+    {
+        tomogramSet.removeTomogram(skipped_tomograms[i]);
+    }
+
     FileName fnt = (do_aretomo && do_aretomo_reconstruct) ? fn_out+"tomograms.star" : fn_out+"aligned_tilt_series.star";
     tomogramSet.write(fnt);
 
@@ -1061,7 +1085,7 @@ void AlignTiltseriesRunner::joinResults()
 
     if (verb > 0)
     {
-        std::cout << " Written out: " << fn_out <<  "aligned_tilt_series.star" << std::endl;
+        std::cout << " Written out: " << fnt << std::endl;
     }
 
 

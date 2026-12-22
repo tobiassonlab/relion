@@ -15,6 +15,11 @@
 
 class CTF;
 
+namespace relion_tomo
+{
+	class TomoCtfRefineGpuContext;
+}
+
 class CtfRefinementProgram : public RefinementProgram
 {
 	public:
@@ -29,6 +34,10 @@ class CtfRefinementProgram : public RefinementProgram
 
 			int deltaSteps, n_even, n_odd, min_frame, max_frame;
 			double minDelta, maxDelta, lambda_reg, k_min_Ang, freqCutoffFract;
+
+			bool do_gpu, use_gpu;
+			std::string gpu_ids;
+			int gpu_device_id;
 			
 		void run();
 		
@@ -37,12 +46,22 @@ class CtfRefinementProgram : public RefinementProgram
 
 		void parseInput();
 
+		bool initGpuDevice(
+				int mpi_rank,
+				int mpi_size,
+				const char* prog_name,
+				bool verbose);
+
 		void initTempDirectories();
 
 		void processTomograms(
 				const std::vector<int>& tomoIndices,
 				const AberrationsCache& aberrationsCache,
-				bool per_tomogram_progress);
+				bool per_tomogram_progress,
+				relion_tomo::TomoCtfRefineGpuContext* externalGpuCtx = nullptr,
+				bool* externalSelfChecks = nullptr);
+
+		bool isTomogramFinished(int t);
 
 		void finalise();
 
@@ -56,7 +75,9 @@ class CtfRefinementProgram : public RefinementProgram
 				const BufferedImage<float>& doseWeights,
 				const BufferedImage<int>& xRanges,
 				double k_min_px,
-				int verbosity);
+				int verbosity,
+				relion_tomo::TomoCtfRefineGpuContext* gpuCtx = nullptr,
+				bool* selfCheckDone = nullptr);
 
 		void updateScale(
 				int t,
@@ -64,7 +85,9 @@ class CtfRefinementProgram : public RefinementProgram
 				const AberrationsCache& aberrationsCache,
 				const BufferedImage<float>& freqWeights,
 				const BufferedImage<float>& doseWeights,
-				int verbosity);
+				int verbosity,
+				relion_tomo::TomoCtfRefineGpuContext* gpuCtx = nullptr,
+				bool* selfCheckDone = nullptr);
 
 		void updateAberrations(
 				int t,
@@ -73,7 +96,9 @@ class CtfRefinementProgram : public RefinementProgram
 				const BufferedImage<float>& freqWeights,
 				const BufferedImage<float>& doseWeights,
 				const BufferedImage<int>& xRanges,
-				int verbosity);
+				int verbosity,
+				relion_tomo::TomoCtfRefineGpuContext* gpuCtx = nullptr,
+				bool* selfCheckDone = nullptr);
 
 
 		void collectDefocus();
@@ -108,7 +133,8 @@ class CtfRefinementProgram : public RefinementProgram
 				double initialDeltaZ,
 				double pixelSize,
 				double lambda_reg,
-				double k_min_px);
+				double k_min_px,
+				int num_threads = 1);
 
 
 		std::string getDefocusTempFilenameRoot(

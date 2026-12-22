@@ -39,6 +39,7 @@
 #include <deque>
 #include <exception>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <queue>
@@ -361,6 +362,8 @@ namespace
 
 inline bool isNoGpuPreprocessEnvSet()
 {
+	if (isPreprocessStockParityEnvSet())
+		return true;
 	const char *env = std::getenv("RELION_NO_GPU_PREPROCESS");
 	if (env == NULL || env[0] == '\0')
 		return false;
@@ -1056,6 +1059,162 @@ inline void rescaleAligned2D(
 	fftw_execute_dft_c2r(plan_c2r, ft_out, out_real);
 }
 
+// Fused CTF multiplication + Fourier rescale for interior particles when ctf_extract_size == extract_size.
+// Eliminates the redundant intermediate Z2D(extract_size) + D2Z(extract_size) round-trip.
+template <typename CtfT>
+inline void fusedCtfAndRescaleAligned2D(
+	double *in_real,
+	int in_dim,
+	const CtfT *fctf,
+	fftw_complex *ft_in,
+	fftw_complex *ft_out,
+	double *out_real,
+	int out_dim,
+	fftw_plan plan_r2c,
+	fftw_plan plan_c2r)
+{
+	fftw_execute_dft_r2c(plan_r2c, in_real, ft_in);
+
+	const int in_hx = in_dim / 2 + 1;
+	const int out_hx = out_dim / 2 + 1;
+	const double inv_n2 = 1.0 / (static_cast<double>(in_dim) * static_cast<double>(in_dim));
+
+	if (out_dim == in_dim)
+	{
+		const size_t n = static_cast<size_t>(in_dim) * static_cast<size_t>(in_hx);
+		for (size_t k = 0; k < n; k++)
+		{
+			const double f = static_cast<double>(fctf[k]) * inv_n2;
+			ft_out[k][0] = ft_in[k][0] * f;
+			ft_out[k][1] = ft_in[k][1] * f;
+		}
+	}
+	else if (out_hx <= in_hx)
+	{
+		for (int i = 0; i < out_dim; i++)
+		{
+			const int ip = (i < out_hx) ? i : (i - out_dim);
+			const int ii = (ip < 0) ? (ip + in_dim) : ip;
+			const fftw_complex *src = ft_in + static_cast<size_t>(ii) * static_cast<size_t>(in_hx);
+			const CtfT *fc_row = fctf + static_cast<size_t>(ii) * static_cast<size_t>(in_hx);
+			fftw_complex *dst = ft_out + static_cast<size_t>(i) * static_cast<size_t>(out_hx);
+			for (int j = 0; j < out_hx; j++)
+			{
+				const double f = static_cast<double>(fc_row[j]) * inv_n2;
+				dst[j][0] = src[j][0] * f;
+				dst[j][1] = src[j][1] * f;
+			}
+		}
+	}
+	else
+	{
+		std::memset(ft_out, 0, static_cast<size_t>(out_dim) * static_cast<size_t>(out_hx) * sizeof(fftw_complex));
+		const long long max_r2 = static_cast<long long>(in_hx - 1) * static_cast<long long>(in_hx - 1);
+		for (int i = 0; i < in_dim; i++)
+		{
+			const int ip = (i < in_hx) ? i : (i - in_dim);
+			const long long rem = max_r2 - static_cast<long long>(ip) * static_cast<long long>(ip);
+			if (rem < 0) continue;
+			const int oi = (ip < 0) ? (ip + out_dim) : ip;
+			const fftw_complex *src = ft_in + static_cast<size_t>(i) * static_cast<size_t>(in_hx);
+			const CtfT *fc_row = fctf + static_cast<size_t>(i) * static_cast<size_t>(in_hx);
+			fftw_complex *dst = ft_out + static_cast<size_t>(oi) * static_cast<size_t>(out_hx);
+			for (int j = 0; j < in_hx && static_cast<long long>(j) * static_cast<long long>(j) <= rem; j++)
+			{
+				const double f = static_cast<double>(fc_row[j]) * inv_n2;
+				dst[j][0] = src[j][0] * f;
+				dst[j][1] = src[j][1] * f;
+			}
+		}
+	}
+
+	fftw_execute_dft_c2r(plan_c2r, ft_out, out_real);
+}
+
+// Live differential self-check helper for RELION_PREPROCESS_OPT=2 (GPU vs CPU output verification)
+inline void verifyGpuVsCpuChunkOutput(
+	const char *context_label,
+	int n_slices,
+	size_t out_pix,
+	bool write_float16,
+	const unsigned char *gpu_buf,
+	const relion_io::MrcsBufferedStackWriter::SliceStats *gpu_stats,
+	const int *gpu_skip_norm,
+	const unsigned char *cpu_buf,
+	const relion_io::MrcsBufferedStackWriter::SliceStats *cpu_stats,
+	const int *cpu_skip_norm)
+{
+	const size_t total_vals = static_cast<size_t>(n_slices) * out_pix;
+	double max_pix_abs = 0.0;
+	double max_pix_ref = 1.0;
+
+	if (write_float16)
+	{
+		const uint16_t *g16 = reinterpret_cast<const uint16_t *>(gpu_buf);
+		const uint16_t *c16 = reinterpret_cast<const uint16_t *>(cpu_buf);
+		for (size_t k = 0; k < total_vals; k++)
+		{
+			const double gv = static_cast<double>(half2float(g16[k]));
+			const double cv = static_cast<double>(half2float(c16[k]));
+			if (!std::isfinite(gv) || !std::isfinite(cv))
+				REPORT_ERROR(std::string("RELION_PREPROCESS_OPT=2 ") + context_label + " self-check FAILED: non-finite float16 pixel.");
+			const double d = std::fabs(gv - cv);
+			if (d > max_pix_abs) max_pix_abs = d;
+			const double a = std::fabs(cv);
+			if (a > max_pix_ref) max_pix_ref = a;
+		}
+	}
+	else
+	{
+		const float *g32 = reinterpret_cast<const float *>(gpu_buf);
+		const float *c32 = reinterpret_cast<const float *>(cpu_buf);
+		for (size_t k = 0; k < total_vals; k++)
+		{
+			const double gv = static_cast<double>(g32[k]);
+			const double cv = static_cast<double>(c32[k]);
+			if (!std::isfinite(gv) || !std::isfinite(cv))
+				REPORT_ERROR(std::string("RELION_PREPROCESS_OPT=2 ") + context_label + " self-check FAILED: non-finite float32 pixel.");
+			const double d = std::fabs(gv - cv);
+			if (d > max_pix_abs) max_pix_abs = d;
+			const double a = std::fabs(cv);
+			if (a > max_pix_ref) max_pix_ref = a;
+		}
+	}
+
+	const double pix_tol = write_float16 ? (1e-2 * max_pix_ref + 1e-2) : (1e-4 * max_pix_ref + 1e-4);
+	if (max_pix_abs > pix_tol)
+	{
+		std::ostringstream oss;
+		oss << "RELION_PREPROCESS_OPT=2 " << context_label
+		    << " self-check FAILED: pixel max_abs=" << max_pix_abs << " > tol=" << pix_tol;
+		REPORT_ERROR(oss.str());
+	}
+
+	for (int p = 0; p < n_slices; p++)
+	{
+		if (gpu_skip_norm[p] != cpu_skip_norm[p])
+			REPORT_ERROR(std::string("RELION_PREPROCESS_OPT=2 ") + context_label + " self-check FAILED: skip_norm mismatch.");
+		const double vals[10] = {
+			gpu_stats[p].min_val, gpu_stats[p].max_val, gpu_stats[p].sum_val, gpu_stats[p].sum2_val, gpu_stats[p].slice_std,
+			cpu_stats[p].min_val, cpu_stats[p].max_val, cpu_stats[p].sum_val, cpu_stats[p].sum2_val, cpu_stats[p].slice_std
+		};
+		for (int vi = 0; vi < 10; vi++)
+		{
+			if (!std::isfinite(vals[vi]))
+				REPORT_ERROR(std::string("RELION_PREPROCESS_OPT=2 ") + context_label + " self-check FAILED: non-finite slice stat.");
+		}
+		const double std_diff = std::fabs(gpu_stats[p].slice_std - cpu_stats[p].slice_std);
+		const double std_tol = 1e-5 * std::max(1.0, std::fabs(cpu_stats[p].slice_std));
+		if (std_diff > std_tol)
+		{
+			std::ostringstream oss;
+			oss << "RELION_PREPROCESS_OPT=2 " << context_label
+			    << " self-check FAILED: slice_std diff=" << std_diff << " > tol=" << std_tol;
+			REPORT_ERROR(oss.str());
+		}
+	}
+}
+
 // Real-space 2D rewindow matching stock rewindow() (preserving exact src_xinit/src_yinit even after rescale!)
 inline void rewindow2D(
 	const double *src,
@@ -1653,8 +1812,9 @@ void Preprocessing::initialise()
 	}
 
 	// Resolve opt-in GPU device ONLY when --gpu was explicitly passed AND eligible!
-	// Check RELION_NO_GPU_PREPROCESS BEFORE any CUDA runtime/driver call!
+	// Check RELION_NO_GPU_PREPROCESS / RELION_STOCK_PARITY BEFORE any CUDA runtime/driver call!
 	gpu_dev_id = 0;
+	gpu_dev_ids.clear();
 	if (do_gpu)
 	{
 		if (isNoGpuPreprocessEnvSet())
@@ -1663,12 +1823,13 @@ void Preprocessing::initialise()
 		}
 		else
 		{
+			const int opt_mode = getPreprocessOptMode();
 			const bool eligible_extract = do_extract && (dimensionality == 2) && !do_extract_helix
-			                            && (do_rescale || do_phase_flip || do_premultiply_ctf);
+			                            && ((opt_mode >= 1) || do_rescale || do_phase_flip || do_premultiply_ctf);
 			const bool eligible_operate = (!do_extract && fn_operate_in != "") && do_rescale;
 			if (!eligible_extract && !eligible_operate)
 			{
-				// Non-FFT I/O-bound full-res extraction, helical, or 3D subtomograms stay on CPU --j (zero CUDA calls!)
+				// Helical, 3D subtomograms, or legacy non-FFT extraction stay on CPU --j (zero CUDA calls!)
 				do_gpu = false;
 			}
 			else
@@ -1684,6 +1845,7 @@ void Preprocessing::initialise()
 				}
 				else
 				{
+					gpu_dev_ids = devs;
 					gpu_dev_id = devs[static_cast<size_t>(std::max(0, mpi_rank)) % devs.size()];
 				}
 #else
@@ -1735,8 +1897,11 @@ void Preprocessing::joinAllStarFiles()
 	                                && static_cast<long int>(cached_mic_mdts.size()) == nr_mics);
 
 	// Read any non-cached _extract.star files (all of them in MPI, or only --only_do_unfinished skipped ones in non-MPI)
-	// in parallel using bounded I/O threads (min(4, nr_threads)) into indexed vector<MetaDataTable>(nr_mics).
-	const int io_threads = std::min(4, std::max(1, nr_threads));
+	// in parallel into indexed vector<MetaDataTable>(nr_mics), merging in exact imic order below.
+	const int opt_mode = getPreprocessOptMode();
+	const int io_threads = (opt_mode >= 1 && nr_mics >= 16)
+		? std::min(8, std::max(nr_threads, 4))
+		: std::min(4, std::max(1, nr_threads));
 	const bool parallel_io = (io_threads > 1 && nr_mics >= 4 && (!can_use_ram_cache || only_extract_unfinished));
 	std::exception_ptr io_err = nullptr;
 	std::mutex err_mtx;
@@ -2028,12 +2193,14 @@ void Preprocessing::extractAssignedMicrographs(
 	const std::vector<long int> &mic_indices,
 	bool retain_mdts_in_ram,
 	std::vector<uint8_t> *out_mic_used,
-	bool show_progress)
+	bool show_progress,
+	DynamicMicWorkSource *dyn_src)
 {
 	const size_t nr_todo = mic_indices.size();
 	if (nr_todo == 0)
 		return;
 
+	const int opt_mode = getPreprocessOptMode();
 	const int my_extract_size = (do_phase_flip || do_premultiply_ctf) ? premultiply_ctf_extract_size : extract_size;
 	const int post_rescale_size = do_rescale ? scale : extract_size;
 	const int out_size = do_rewindow ? window : post_rescale_size;
@@ -2141,30 +2308,68 @@ void Preprocessing::extractAssignedMicrographs(
 		}
 	}
 
-	// 3D subtomogram path: run cleanly synchronously with ScopedFftwPlanThreads(1)
+	// 3D subtomogram path: run cleanly synchronously per tomogram (particles inside are OpenMP-parallelized)
 	if (dimensionality == 3)
 	{
 		ScopedFftwPlanThreads fftw_guard(1);
 		const long int barstep = XMIPP_MAX(1L, static_cast<long int>(nr_todo) / 60);
-		for (size_t idx = 0; idx < nr_todo; idx++)
+		if (dyn_src != NULL && dyn_src->shm_counter != NULL)
 		{
-			if (pipeline_control_check_abort_job())
-				abortJob(RELION_EXIT_ABORTED);
-
-			const MicStaticMeta &m = jobs[idx];
-			angpix = m.angpix;
-			output_angpix = m.output_angpix;
-			if (show_progress && (static_cast<long int>(idx) % barstep == 0))
-				progress_bar(static_cast<long int>(idx));
-
-			const bool used = extractParticlesFromFieldOfView(m.fn_mic, m.imic);
-			if (out_mic_used && m.imic >= 0 && m.imic < static_cast<long int>(out_mic_used->size()))
-				(*out_mic_used)[m.imic] = used ? 1 : 0;
-			if (retain_mdts_in_ram && used && exists(m.fn_star) &&
-				m.imic >= 0 && m.imic < static_cast<long int>(cached_mic_mdts.size()))
+			long int next_bar = 0;
+			while (true)
 			{
-				cached_mic_mdts[m.imic].read(m.fn_star);
-				has_cached_mic_mdt[m.imic] = 1;
+				if (pipeline_control_check_abort_job())
+					abortJob(RELION_EXIT_ABORTED);
+
+				const uint64_t idx = __atomic_fetch_add(dyn_src->shm_counter, 1ULL, __ATOMIC_ACQ_REL);
+				if (idx >= nr_todo)
+					break;
+				if (dyn_src->claimed_mask != NULL)
+					(*dyn_src->claimed_mask)[idx] = 1;
+				dyn_src->local_claimed++;
+
+				const MicStaticMeta &m = jobs[idx];
+				angpix = m.angpix;
+				output_angpix = m.output_angpix;
+				if (show_progress && static_cast<long int>(idx) >= next_bar)
+				{
+					progress_bar(static_cast<long int>(idx));
+					while (next_bar <= static_cast<long int>(idx)) next_bar += barstep;
+				}
+
+				const bool used = extractParticlesFromFieldOfView(m.fn_mic, m.imic);
+				if (out_mic_used && m.imic >= 0 && m.imic < static_cast<long int>(out_mic_used->size()))
+					(*out_mic_used)[m.imic] = used ? 1 : 0;
+				if (retain_mdts_in_ram && used && exists(m.fn_star) &&
+					m.imic >= 0 && m.imic < static_cast<long int>(cached_mic_mdts.size()))
+				{
+					cached_mic_mdts[m.imic].read(m.fn_star);
+					has_cached_mic_mdt[m.imic] = 1;
+				}
+			}
+		}
+		else
+		{
+			for (size_t idx = 0; idx < nr_todo; idx++)
+			{
+				if (pipeline_control_check_abort_job())
+					abortJob(RELION_EXIT_ABORTED);
+
+				const MicStaticMeta &m = jobs[idx];
+				angpix = m.angpix;
+				output_angpix = m.output_angpix;
+				if (show_progress && (static_cast<long int>(idx) % barstep == 0))
+					progress_bar(static_cast<long int>(idx));
+
+				const bool used = extractParticlesFromFieldOfView(m.fn_mic, m.imic);
+				if (out_mic_used && m.imic >= 0 && m.imic < static_cast<long int>(out_mic_used->size()))
+					(*out_mic_used)[m.imic] = used ? 1 : 0;
+				if (retain_mdts_in_ram && used && exists(m.fn_star) &&
+					m.imic >= 0 && m.imic < static_cast<long int>(cached_mic_mdts.size()))
+				{
+					cached_mic_mdts[m.imic].read(m.fn_star);
+					has_cached_mic_mdt[m.imic] = 1;
+				}
 			}
 		}
 		return;
@@ -2199,109 +2404,25 @@ void Preprocessing::extractAssignedMicrographs(
 		plan_res_c2r = relion_fftw::AlignedPlanCache2D::getC2R(scale, scale);
 	}
 
-	// Optional opt-in exact-FP64 CUDA context (RAII destroyed on scope exit before MPI_Barrier)
-#ifdef _CUDA_ENABLED
-	struct GpuCtxGuard
+	const size_t max_real_elems = static_cast<size_t>(std::max(std::max(extract_size, my_extract_size), std::max(post_rescale_size, out_size)))
+	                            * static_cast<size_t>(std::max(std::max(extract_size, my_extract_size), std::max(post_rescale_size, out_size)));
+	const size_t ctf_ft_elems = do_ctf ? (static_cast<size_t>(my_extract_size) * static_cast<size_t>(my_extract_size / 2 + 1)) : 0ULL;
+	const size_t ext_ft_elems = do_rescale ? (static_cast<size_t>(extract_size) * static_cast<size_t>(extract_size / 2 + 1)) : 0ULL;
+	const size_t sc_ft_elems  = do_rescale ? (static_cast<size_t>(scale) * static_cast<size_t>(scale / 2 + 1)) : 0ULL;
+	const size_t out_pix = static_cast<size_t>(out_size) * static_cast<size_t>(out_size);
+	const size_t slice_bytes = out_pix * (write_float16 ? 2ULL : 4ULL);
+	const size_t max_inram_stack_bytes = 256ULL << 20;
+
+	// Persistent per-thread aligned FFTW scratch buffers reused across ALL micrographs (including final_buf!)
+	struct ThreadFftWork
 	{
-		CudaPreprocess2DContext *ctx = NULL;
-		~GpuCtxGuard()
-		{
-			if (ctx)
-			{
-				cudaPreprocess2DDestroy(ctx);
-				ctx = NULL;
-			}
-		}
-	} gpu_guard;
-
-	if (do_gpu && !do_extract_helix && (do_rescale || do_ctf))
-	{
-		CudaPreprocess2DConfig gcfg{};
-		gcfg.gpu_dev_id = gpu_dev_id;
-		gcfg.min_free_bytes = min_free_gpu_bytes;
-		gcfg.extract_size = extract_size;
-		gcfg.ctf_extract_size = my_extract_size;
-		gcfg.scale = do_rescale ? scale : extract_size;
-		gcfg.window = do_rewindow ? window : gcfg.scale;
-		gcfg.out_size = out_size;
-		gcfg.do_ctf = do_ctf ? 1 : 0;
-		gcfg.do_phase_flip = do_phase_flip ? 1 : 0;
-		gcfg.do_ctf_intact_first_peak = do_ctf_intact_first_peak ? 1 : 0;
-		gcfg.do_rescale = do_rescale ? 1 : 0;
-		gcfg.do_rewindow = do_rewindow ? 1 : 0;
-		gcfg.do_normalise = do_normalise ? 1 : 0;
-		gcfg.do_ramp = do_ramp ? 1 : 0;
-		gcfg.do_invert_contrast = do_invert_contrast ? 1 : 0;
-		gcfg.bg_radius = bg_radius;
-		gcfg.white_dust_stddev = white_dust_stddev;
-		gcfg.black_dust_stddev = black_dust_stddev;
-		gcfg.write_float16 = write_float16 ? 1 : 0;
-		gcfg.init_mic_pixels = (mic_xdim_est > 0 && mic_ydim_est > 0)
-			? (static_cast<size_t>(mic_xdim_est) * static_cast<size_t>(mic_ydim_est))
-			: 0ULL;
-		gcfg.is_operate_mode = 0;
-
-		std::vector<CudaPreprocess2DOpticsHost> optics_host;
-		if (do_ctf)
-		{
-			ObservationModel *ctf_obs = (fn_data != "" && data_star_has_ctf && !keep_ctf_from_micrographs)
-				? &obsModelPart : &obsModelMic;
-			const int n_og = ctf_obs->numberOfOpticsGroups();
-			optics_host.resize(n_og);
-			for (int og = 0; og < n_og; og++)
-			{
-				optics_host[og].has_mag = ctf_obs->hasMagMatrices ? 1 : 0;
-				if (ctf_obs->hasMagMatrices)
-				{
-					const Matrix2D<RFLOAT> &M = ctf_obs->getMagMatrix(og);
-					optics_host[og].m00 = M(0, 0);
-					optics_host[og].m01 = M(0, 1);
-					optics_host[og].m10 = M(1, 0);
-					optics_host[og].m11 = M(1, 1);
-				}
-				else
-				{
-					optics_host[og].m00 = 1.0; optics_host[og].m01 = 0.0;
-					optics_host[og].m10 = 0.0; optics_host[og].m11 = 1.0;
-				}
-				if (ctf_obs->hasEvenZernike)
-				{
-					const BufferedImage<RFLOAT> &goff = ctf_obs->getGammaOffset(og, my_extract_size);
-					optics_host[og].gamma_offset = &goff[0];
-				}
-				else
-				{
-					optics_host[og].gamma_offset = NULL;
-				}
-			}
-		}
-
-		std::string fail_reason;
-		gpu_guard.ctx = cudaPreprocess2DCreate(
-			gcfg,
-			optics_host.empty() ? NULL : optics_host.data(),
-			static_cast<int>(optics_host.size()),
-			fail_reason);
-		if (!gpu_guard.ctx && verb > 0)
-		{
-			std::cerr << " + WARNING: GPU extraction unavailable (" << fail_reason
-			          << "); falling back to CPU (--j " << nr_threads << ")." << std::endl;
-		}
-	}
-#endif
-
-	// Dynamically bound prefetch depth by available RAM and active rank count (62 GiB zero-swap safe)
-	const size_t est_mic_bytes = (mic_xdim_est > 0 && mic_ydim_est > 0)
-		? (static_cast<size_t>(mic_xdim_est) * static_cast<size_t>(mic_ydim_est) * sizeof(float))
-		: (64ULL << 20);
-	const uint64_t avail_ram = relion_io::getAvailableRamBytes();
-	const uint64_t per_rank_budget = std::min<uint64_t>(
-		avail_ram / static_cast<uint64_t>(std::max(1, mpi_active_ranks) * 4),
-		1024ULL << 20);
-	const int read_q_cap = (nr_todo > 1 && est_mic_bytes > 0 && est_mic_bytes <= per_rank_budget)
-		? ((est_mic_bytes * 3 <= per_rank_budget && mpi_active_ranks < 4) ? 2 : 1)
-		: 0;
-	const int write_q_cap = (nr_todo > 1) ? 1 : 0;
+		relion_fftw::AlignedBuffer<double> real_a;
+		relion_fftw::AlignedBuffer<double> real_b;
+		relion_fftw::AlignedBuffer<double> final_buf;
+		relion_fftw::AlignedBuffer<fftw_complex> ft_a;
+		relion_fftw::AlignedBuffer<fftw_complex> ft_b;
+		MultidimArray<RFLOAT> local_Fctf;
+	};
 
 	struct LoadedMicSlot
 	{
@@ -2331,7 +2452,86 @@ void Preprocessing::extractAssignedMicrographs(
 		bool retain_mdt = false;
 	};
 
-	// Helper to load one micrograph + coordinates in a single NAS open (fusing --recenter / helix dims!)
+#ifdef _CUDA_ENABLED
+	struct GpuCtxGuard
+	{
+		CudaPreprocess2DContext *ctx = NULL;
+		~GpuCtxGuard()
+		{
+			if (ctx)
+			{
+				cudaPreprocess2DDestroy(ctx);
+				ctx = NULL;
+			}
+		}
+	};
+
+	std::vector<CudaPreprocess2DOpticsHost> optics_host;
+	if (do_gpu && !do_extract_helix && do_ctf)
+	{
+		ObservationModel *ctf_obs = (fn_data != "" && data_star_has_ctf && !keep_ctf_from_micrographs)
+			? &obsModelPart : &obsModelMic;
+		const int n_og = ctf_obs->numberOfOpticsGroups();
+		optics_host.resize(n_og);
+		for (int og = 0; og < n_og; og++)
+		{
+			optics_host[og].has_mag = ctf_obs->hasMagMatrices ? 1 : 0;
+			if (ctf_obs->hasMagMatrices)
+			{
+				const Matrix2D<RFLOAT> &M = ctf_obs->getMagMatrix(og);
+				optics_host[og].m00 = M(0, 0);
+				optics_host[og].m01 = M(0, 1);
+				optics_host[og].m10 = M(1, 0);
+				optics_host[og].m11 = M(1, 1);
+			}
+			else
+			{
+				optics_host[og].m00 = 1.0; optics_host[og].m01 = 0.0;
+				optics_host[og].m10 = 0.0; optics_host[og].m11 = 1.0;
+			}
+			if (ctf_obs->hasEvenZernike)
+			{
+				const BufferedImage<RFLOAT> &goff = ctf_obs->getGammaOffset(og, my_extract_size);
+				optics_host[og].gamma_offset = &goff[0];
+			}
+			else
+			{
+				optics_host[og].gamma_offset = NULL;
+			}
+		}
+	}
+
+	auto makeGpuConfig = [&](int dev_id) -> CudaPreprocess2DConfig
+	{
+		CudaPreprocess2DConfig gcfg{};
+		gcfg.gpu_dev_id = dev_id;
+		gcfg.min_free_bytes = min_free_gpu_bytes;
+		gcfg.extract_size = extract_size;
+		gcfg.ctf_extract_size = my_extract_size;
+		gcfg.scale = do_rescale ? scale : extract_size;
+		gcfg.window = do_rewindow ? window : gcfg.scale;
+		gcfg.out_size = out_size;
+		gcfg.do_ctf = do_ctf ? 1 : 0;
+		gcfg.do_phase_flip = do_phase_flip ? 1 : 0;
+		gcfg.do_ctf_intact_first_peak = do_ctf_intact_first_peak ? 1 : 0;
+		gcfg.do_rescale = do_rescale ? 1 : 0;
+		gcfg.do_rewindow = do_rewindow ? 1 : 0;
+		gcfg.do_normalise = do_normalise ? 1 : 0;
+		gcfg.do_ramp = do_ramp ? 1 : 0;
+		gcfg.do_invert_contrast = do_invert_contrast ? 1 : 0;
+		gcfg.bg_radius = bg_radius;
+		gcfg.white_dust_stddev = white_dust_stddev;
+		gcfg.black_dust_stddev = black_dust_stddev;
+		gcfg.write_float16 = write_float16 ? 1 : 0;
+		gcfg.init_mic_pixels = (mic_xdim_est > 0 && mic_ydim_est > 0)
+			? (static_cast<size_t>(mic_xdim_est) * static_cast<size_t>(mic_ydim_est))
+			: 0ULL;
+		gcfg.is_operate_mode = 0;
+		return gcfg;
+	};
+#endif
+
+	// Helper to load one micrograph + coordinates in a single NAS open (thread-safe across readers/workers)
 	auto loadOneMic = [&](size_t jidx) -> LoadedMicSlot
 	{
 		LoadedMicSlot slot;
@@ -2360,14 +2560,11 @@ void Preprocessing::extractAssignedMicrographs(
 
 			if (fn_data != "")
 			{
-				// Build re-extract table via O(1) Aho-Corasick lookup WITHOUT opening micrograph yet!
 				slot.MDin = buildReextractTableForMic(m.imic, m.fn_mic, m.angpix, /*apply_recenter_bounds=*/false);
 				if (slot.MDin.numberOfObjects() > 0 && do_recenter)
 				{
-					// Single open: read micrograph once, then apply --recenter bounds using loaded dims!
 					if (!readMicImage())
 					{
-						// Match stock openFile error when do_recenter tries to read missing micrograph
 						Image<RFLOAT> dummy;
 						dummy.read(m.fn_mic, false);
 					}
@@ -2396,7 +2593,6 @@ void Preprocessing::extractAssignedMicrographs(
 						slot.valid = false;
 						return slot;
 					}
-					// Single open: read micrograph once and pass its dims into helical coordinate parser
 					readMicImage();
 					mic_loaded = true;
 					if (slot.use_double_mic)
@@ -2486,116 +2682,6 @@ void Preprocessing::extractAssignedMicrographs(
 		return slot;
 	};
 
-	// Strict RAII 3-stage pipeline guard: destructor ALWAYS cancels, wakes all CVs, and joins threads
-	struct AsyncPipeline3Stage
-	{
-		std::atomic<bool> cancel{false};
-
-		// Reader queue
-		std::mutex rq_mtx;
-		std::condition_variable rq_cv;
-		std::deque<LoadedMicSlot> rq;
-		bool rq_done = false;
-		std::thread reader_thr;
-
-		// Writer queue
-		std::mutex wq_mtx;
-		std::condition_variable wq_cv;
-		std::deque<FinishedMicSlot> wq;
-		bool wq_closed = false;
-		bool wq_busy = false;
-		std::thread writer_thr;
-		std::mutex werr_mtx;
-		std::exception_ptr writer_err = nullptr;
-
-		void shutdownAndJoin()
-		{
-			cancel.store(true, std::memory_order_release);
-			{
-				std::lock_guard<std::mutex> lk(rq_mtx);
-				rq_done = true;
-			}
-			rq_cv.notify_all();
-			{
-				std::lock_guard<std::mutex> lk(wq_mtx);
-				wq_closed = true;
-			}
-			wq_cv.notify_all();
-			if (reader_thr.joinable()) reader_thr.join();
-			if (writer_thr.joinable()) writer_thr.join();
-		}
-
-		void drainWriter()
-		{
-			if (!writer_thr.joinable()) return;
-			std::unique_lock<std::mutex> lk(wq_mtx);
-			wq_cv.wait(lk, [&]() { return (wq.empty() && !wq_busy) || cancel.load(std::memory_order_acquire); });
-		}
-
-		void finishWriterAndJoin()
-		{
-			if (writer_thr.joinable())
-			{
-				{
-					std::lock_guard<std::mutex> lk(wq_mtx);
-					wq_closed = true;
-				}
-				wq_cv.notify_all();
-				writer_thr.join();
-			}
-			if (reader_thr.joinable())
-			{
-				cancel.store(true, std::memory_order_release);
-				rq_cv.notify_all();
-				reader_thr.join();
-			}
-		}
-
-		void checkWriterError()
-		{
-			std::lock_guard<std::mutex> lk(werr_mtx);
-			if (writer_err)
-			{
-				std::exception_ptr e = writer_err;
-				writer_err = nullptr;
-				std::rethrow_exception(e);
-			}
-		}
-
-		~AsyncPipeline3Stage()
-		{
-			shutdownAndJoin();
-		}
-	} pipe;
-
-	// Launch Stage 1 (1-ahead async micrograph reader)
-	if (read_q_cap > 0)
-	{
-		pipe.reader_thr = std::thread([&]() {
-			for (size_t j = 0; j < nr_todo; j++)
-			{
-				if (pipe.cancel.load(std::memory_order_acquire))
-					break;
-				LoadedMicSlot slot = loadOneMic(j);
-				std::unique_lock<std::mutex> lk(pipe.rq_mtx);
-				pipe.rq_cv.wait(lk, [&]() {
-					return static_cast<int>(pipe.rq.size()) < read_q_cap || pipe.cancel.load(std::memory_order_acquire);
-				});
-				if (pipe.cancel.load(std::memory_order_acquire))
-					break;
-				pipe.rq.push_back(std::move(slot));
-				lk.unlock();
-				pipe.rq_cv.notify_all();
-			}
-			{
-				std::lock_guard<std::mutex> lk(pipe.rq_mtx);
-				pipe.rq_done = true;
-			}
-			pipe.rq_cv.notify_all();
-		});
-	}
-
-	// Launch Stage 3 (1-behind async stack + atomic STAR writer)
 	auto writeFinishedSlot = [&](FinishedMicSlot &ws)
 	{
 		// 1. Write complete contiguous .mrcs stack and strictly verify ::close(fd) == 0 FIRST!
@@ -2618,127 +2704,41 @@ void Preprocessing::extractAssignedMicrographs(
 		}
 	};
 
-	if (write_q_cap > 0)
+	// Shared per-micrograph 2D extraction engine (used by both 3-stage pipeline and multi-GPU workers)
+	auto processLoadedMic = [&](
+		LoadedMicSlot &slot,
+#ifdef _CUDA_ENABLED
+		CudaPreprocess2DContext *gpu_ctx,
+#endif
+		std::vector<ThreadFftWork> &local_twork,
+		int local_omp_max,
+		std::mutex *io_mtx,
+		const std::function<void(FinishedMicSlot &&)> &submit_finished,
+		const std::function<void()> &prepare_streaming_write,
+		const std::function<void()> &on_fatal_error)
 	{
-		pipe.writer_thr = std::thread([&]() {
-			try
+		auto logStderr = [&](const std::string &msg) {
+			if (msg.empty()) return;
+			if (io_mtx)
 			{
-				while (true)
-				{
-					FinishedMicSlot ws;
-					{
-						std::unique_lock<std::mutex> lk(pipe.wq_mtx);
-						pipe.wq_cv.wait(lk, [&]() {
-							return !pipe.wq.empty() || pipe.wq_closed || pipe.cancel.load(std::memory_order_acquire);
-						});
-						if (pipe.cancel.load(std::memory_order_acquire))
-							break;
-						if (pipe.wq.empty())
-						{
-							if (pipe.wq_closed) break;
-							continue;
-						}
-						ws = std::move(pipe.wq.front());
-						pipe.wq.pop_front();
-						pipe.wq_busy = true;
-					}
-					pipe.wq_cv.notify_all();
-					writeFinishedSlot(ws);
-					{
-						std::lock_guard<std::mutex> lk(pipe.wq_mtx);
-						pipe.wq_busy = false;
-					}
-					pipe.wq_cv.notify_all();
-				}
+				std::lock_guard<std::mutex> lk(*io_mtx);
+				std::cerr << msg;
 			}
-			catch (...)
+			else
 			{
-				{
-					std::lock_guard<std::mutex> lk(pipe.wq_mtx);
-					pipe.wq_busy = false;
-				}
-				{
-					std::lock_guard<std::mutex> lk(pipe.werr_mtx);
-					if (!pipe.writer_err) pipe.writer_err = std::current_exception();
-				}
-				pipe.cancel.store(true, std::memory_order_release);
-				pipe.rq_cv.notify_all();
-				pipe.wq_cv.notify_all();
+				std::cerr << msg;
 			}
-		});
-	}
+		};
 
-	// Persistent per-thread aligned FFTW scratch buffers reused across ALL micrographs
-	struct ThreadFftWork
-	{
-		relion_fftw::AlignedBuffer<double> real_a;
-		relion_fftw::AlignedBuffer<double> real_b;
-		relion_fftw::AlignedBuffer<fftw_complex> ft_a;
-		relion_fftw::AlignedBuffer<fftw_complex> ft_b;
-		MultidimArray<RFLOAT> local_Fctf;
-	};
-	const int max_omp = std::max(1, nr_threads);
-	std::vector<ThreadFftWork> twork(max_omp);
-	const size_t max_real_elems = static_cast<size_t>(std::max(std::max(extract_size, my_extract_size), std::max(post_rescale_size, out_size)))
-	                            * static_cast<size_t>(std::max(std::max(extract_size, my_extract_size), std::max(post_rescale_size, out_size)));
-	const size_t ctf_ft_elems = do_ctf ? (static_cast<size_t>(my_extract_size) * static_cast<size_t>(my_extract_size / 2 + 1)) : 0ULL;
-	const size_t ext_ft_elems = do_rescale ? (static_cast<size_t>(extract_size) * static_cast<size_t>(extract_size / 2 + 1)) : 0ULL;
-	const size_t sc_ft_elems  = do_rescale ? (static_cast<size_t>(scale) * static_cast<size_t>(scale / 2 + 1)) : 0ULL;
-
-	const size_t out_pix = static_cast<size_t>(out_size) * static_cast<size_t>(out_size);
-	const size_t slice_bytes = out_pix * (write_float16 ? 2ULL : 4ULL);
-	const size_t max_inram_stack_bytes = 256ULL << 20;
-
-	const long int barstep = XMIPP_MAX(1L, static_cast<long int>(nr_todo) / 60);
-
-	// Stage 2: Main compute loop (processes micrographs in exact order 0 .. nr_todo - 1)
-	for (size_t j = 0; j < nr_todo; j++)
-	{
-		// Check pipeline abort cleanly (join background threads BEFORE abortJob!)
-		if (pipeline_control_check_abort_job())
-		{
-			pipe.shutdownAndJoin();
-			abortJob(RELION_EXIT_ABORTED);
-		}
-		pipe.checkWriterError();
-
-		if (show_progress && (static_cast<long int>(j) % barstep == 0))
-			progress_bar(static_cast<long int>(j));
-
-		LoadedMicSlot slot;
-		if (read_q_cap > 0)
-		{
-			std::unique_lock<std::mutex> lk(pipe.rq_mtx);
-			pipe.rq_cv.wait(lk, [&]() {
-				return !pipe.rq.empty() || pipe.rq_done || pipe.cancel.load(std::memory_order_acquire);
-			});
-			pipe.checkWriterError();
-			if (pipe.rq.empty())
-				break;
-			slot = std::move(pipe.rq.front());
-			pipe.rq.pop_front();
-			lk.unlock();
-			pipe.rq_cv.notify_all();
-		}
-		else
-		{
-			slot = loadOneMic(j);
-		}
-
-		if (slot.err)
-		{
-			pipe.shutdownAndJoin();
-			std::rethrow_exception(slot.err);
-		}
 		if (!slot.warn_msg.empty())
-			std::cerr << slot.warn_msg;
+			logStderr(slot.warn_msg);
 
 		const MicStaticMeta &m = jobs[slot.job_idx];
 		if (!slot.valid)
 		{
 			if (out_mic_used && m.imic >= 0 && m.imic < static_cast<long int>(out_mic_used->size()))
 				(*out_mic_used)[m.imic] = 0;
-			continue;
+			return;
 		}
 
 		MetaDataTable &MD = slot.MDin;
@@ -2763,9 +2763,10 @@ void Preprocessing::extractAssignedMicrographs(
 		if (do_normalise && do_extract_helix && (2.0 * (bg_helical_radius + 1.0)) > out_size)
 			REPORT_ERROR("normalise ERROR: Diameter of helical tube is larger than image size!");
 
-		// Pre-extract per-particle POD parameters on main thread + exact upfront out-of-bounds validation
+		// Pre-extract per-particle POD parameters + exact upfront out-of-bounds validation + border scan
 		std::vector<ParticleExtractPOD> pods(npos);
 		bool any_oob_recenter = false;
+		bool any_border_touch = false;
 		bool ctf_all_same = true;
 		const bool use_part_ctf = (MDin_has_ctf && !keep_ctf_from_micrographs);
 		CTF mic_ctf_eff = m.mic_ctf;
@@ -2790,13 +2791,18 @@ void Preprocessing::extractAssignedMicrographs(
 			const long int y0 = pd.ypos + FIRST_XMIPP_INDEX(my_extract_size);
 			const long int yF = pd.ypos + LAST_XMIPP_INDEX(my_extract_size);
 
+			if (x0 < 0 || xF >= nx_mic || y0 < 0 || yF >= ny_mic)
+				any_border_touch = true;
+
 			if (!do_recenter)
 			{
 				if (yF < 0 || y0 >= ny_mic || xF < 0 || x0 >= nx_mic)
 				{
-					pipe.shutdownAndJoin();
-					std::cerr << " micrograph x,y,z,n-size= " << nx_mic << " , " << ny_mic << " , " << nz_mic << " , " << nn_mic << std::endl;
-					std::cerr << " particle position= " << pd.xpos << " , " << pd.ypos << std::endl;
+					if (on_fatal_error) on_fatal_error();
+					std::ostringstream es;
+					es << " micrograph x,y,z,n-size= " << nx_mic << " , " << ny_mic << " , " << nz_mic << " , " << nn_mic << "\n"
+					   << " particle position= " << pd.xpos << " , " << pd.ypos << "\n";
+					logStderr(es.str());
 					REPORT_ERROR("Preprocessing::extractParticlesFromOneFrame ERROR: particle" + integerToString(ipos + 1) + " lies completely outside micrograph " + m.fn_mic);
 				}
 			}
@@ -2846,16 +2852,34 @@ void Preprocessing::extractAssignedMicrographs(
 			}
 		}
 
-		// Compute micrograph average ONLY when actually needed (skip wasted scan on non-CTF full-size mics!)
+		// P3: Skip full-micrograph computeMicAvgOmp scan whenever all particles are strictly interior!
 		double mic_avg = 0.0;
-		const bool need_mic_avg = do_ctf || any_oob_recenter || (nx_mic < extract_size) || (ny_mic < extract_size);
+		const bool need_mic_avg = (opt_mode >= 1)
+			? ((do_ctf && any_border_touch) || any_oob_recenter)
+			: (do_ctf || any_oob_recenter || (nx_mic < extract_size) || (ny_mic < extract_size));
 		if (need_mic_avg)
 		{
 			const size_t mic_npix = static_cast<size_t>(nx_mic) * static_cast<size_t>(ny_mic);
 			if (slot.use_double_mic)
-				mic_avg = computeMicAvgOmp(MULTIDIM_ARRAY(slot.Imic_d()), mic_npix, nr_threads);
+				mic_avg = computeMicAvgOmp(MULTIDIM_ARRAY(slot.Imic_d()), mic_npix, local_omp_max);
 			else
-				mic_avg = computeMicAvgOmp(MULTIDIM_ARRAY(slot.Imic_f()), mic_npix, nr_threads);
+				mic_avg = computeMicAvgOmp(MULTIDIM_ARRAY(slot.Imic_f()), mic_npix, local_omp_max);
+		}
+		else if (opt_mode == 2)
+		{
+			// Verify invariant: if mic_avg was skipped, no particle can require mic_avg fill
+			const long int half = my_extract_size / 2;
+			for (int ipos = 0; ipos < npos; ipos++)
+			{
+				const long int x0 = pods[ipos].xpos - half;
+				const long int xF = pods[ipos].xpos + half - 1;
+				const long int y0 = pods[ipos].ypos - half;
+				const long int yF = pods[ipos].ypos + half - 1;
+				if (do_ctf && (x0 < 0 || xF >= nx_mic || y0 < 0 || yF >= ny_mic))
+					REPORT_ERROR("RELION_PREPROCESS_OPT=2 self-check FAILED: computeMicAvgOmp skipped for border CTF particle.");
+				if (!do_ctf && !(x0 < nx_mic && xF >= 0 && y0 < ny_mic && yF >= 0))
+					REPORT_ERROR("RELION_PREPROCESS_OPT=2 self-check FAILED: computeMicAvgOmp skipped for non-overlapping particle.");
+			}
 		}
 
 		// Precompute micrograph-constant Fctf ONCE when shared across all particles
@@ -2876,23 +2900,26 @@ void Preprocessing::extractAssignedMicrographs(
 				shared_Fctf_fp64[k] = static_cast<double>(fp[k]);
 		}
 
-		// Helper that extracts a particle range [p_begin, p_begin + n_chunk) into out_payload / out_stats / out_skip_norm
+		const bool can_fuse_ctf_rescale = (opt_mode >= 1) && do_ctf && do_rescale && (my_extract_size == extract_size);
+#ifdef _CUDA_ENABLED
 		bool gpu_uploaded_this_mic = false;
+#endif
+
 		auto processChunkCpu = [&](int p_begin, int n_chunk,
 		                           unsigned char *out_buf,
 		                           relion_io::MrcsBufferedStackWriter::SliceStats *out_stats,
 		                           int *out_skip_norm)
 		{
-			// Ensure per-thread aligned scratch buffers
-			const int nt = std::min(max_omp, std::max(1, n_chunk));
+			const int nt = std::min(local_omp_max, std::max(1, n_chunk));
 			for (int t = 0; t < nt; t++)
 			{
-				twork[t].real_a.ensure(max_real_elems);
-				twork[t].real_b.ensure(max_real_elems);
+				local_twork[t].real_a.ensure(max_real_elems);
+				local_twork[t].real_b.ensure(max_real_elems);
+				local_twork[t].final_buf.ensure(out_pix);
 				if (std::max(ctf_ft_elems, ext_ft_elems) > 0)
-					twork[t].ft_a.ensure(std::max(ctf_ft_elems, ext_ft_elems));
+					local_twork[t].ft_a.ensure(std::max(ctf_ft_elems, ext_ft_elems));
 				if (sc_ft_elems > 0)
-					twork[t].ft_b.ensure(sc_ft_elems);
+					local_twork[t].ft_b.ensure(sc_ft_elems);
 			}
 
 			// Stage 1 helper: crop + optional CTF + clamp + optional rescale + optional rewindow -> dst_fp64
@@ -2912,23 +2939,26 @@ void Preprocessing::extractAssignedMicrographs(
 					cropPatchFromMic2D(MULTIDIM_ARRAY(slot.Imic_f()), nx_mic, ny_mic,
 					                   pd.xpos, pd.ypos, my_extract_size, do_ctf, mic_avg, cur);
 
-				// 2. Stage A: CTF premultiply / phase-flip -> crop to extract_size + exact X-then-Y edge-clamp
-				if (do_ctf)
+				const long int ext_half = extract_size / 2;
+				const bool is_interior = (pd.xpos - ext_half >= 0 && pd.xpos + ext_half - 1 < nx_mic &&
+				                          pd.ypos - ext_half >= 0 && pd.ypos + ext_half - 1 < ny_mic);
+
+				// 2+3. P2 Fused CTF + Fourier rescale for interior particles when ctf_extract_size == extract_size
+				if (can_fuse_ctf_rescale && is_interior)
 				{
-					fftw_complex *ft = tw.ft_a.data();
-					fftw_execute_dft_r2c(plan_ctf_r2c, cur, ft);
 					const int ctf_hx = my_extract_size / 2 + 1;
-					const size_t n_ft = static_cast<size_t>(my_extract_size) * static_cast<size_t>(ctf_hx);
-					const double inv_n2 = 1.0 / (static_cast<double>(my_extract_size) * static_cast<double>(my_extract_size));
+					std::vector<double> crop_backup;
+					if (opt_mode == 2)
+					{
+						const size_t ext_pix = static_cast<size_t>(extract_size) * static_cast<size_t>(extract_size);
+						crop_backup.assign(cur, cur + ext_pix);
+					}
+
 					if (ctf_all_same)
 					{
-						const double *fc = shared_Fctf_fp64.data();
-						for (size_t k = 0; k < n_ft; k++)
-						{
-							const double f = fc[k] * inv_n2;
-							ft[k][0] *= f;
-							ft[k][1] *= f;
-						}
+						fusedCtfAndRescaleAligned2D(
+							cur, extract_size, shared_Fctf_fp64.data(),
+							tw.ft_a.data(), tw.ft_b.data(), alt, scale, plan_ctf_r2c, plan_res_c2r);
 					}
 					else
 					{
@@ -2936,24 +2966,108 @@ void Preprocessing::extractAssignedMicrographs(
 							tw.local_Fctf.resizeNoCp(1, 1, my_extract_size, ctf_hx);
 						pd.ctf.getFftwImage(tw.local_Fctf, my_extract_size, my_extract_size, pd.ctf_angpix,
 						                    false, do_phase_flip, do_ctf_intact_first_peak, true, false);
-						const RFLOAT *fc = MULTIDIM_ARRAY(tw.local_Fctf);
-						for (size_t k = 0; k < n_ft; k++)
-						{
-							const double f = static_cast<double>(fc[k]) * inv_n2;
-							ft[k][0] *= f;
-							ft[k][1] *= f;
-						}
+						fusedCtfAndRescaleAligned2D(
+							cur, extract_size, MULTIDIM_ARRAY(tw.local_Fctf),
+							tw.ft_a.data(), tw.ft_b.data(), alt, scale, plan_ctf_r2c, plan_res_c2r);
 					}
-					fftw_execute_dft_c2r(plan_ctf_c2r, ft, cur);
-					cropAfterCtfAndEdgeClamp2D(cur, my_extract_size, alt, extract_size, pd.xpos, pd.ypos, nx_mic, ny_mic);
 					std::swap(cur, alt);
-				}
 
-				// 3. Stage B: Fourier rescale
-				if (do_rescale)
+					if (opt_mode == 2)
+					{
+						// Verify fused output against exact 2-stage path (max_abs < 1e-11 + std::isfinite)
+						const size_t ext_pix = static_cast<size_t>(extract_size) * static_cast<size_t>(extract_size);
+						const size_t sc_pix = static_cast<size_t>(scale) * static_cast<size_t>(scale);
+						std::vector<double> fused_copy(cur, cur + sc_pix);
+						std::memcpy(alt, crop_backup.data(), ext_pix * sizeof(double));
+						fftw_complex *ft = tw.ft_a.data();
+						fftw_execute_dft_r2c(plan_ctf_r2c, alt, ft);
+						const size_t n_ft = static_cast<size_t>(my_extract_size) * static_cast<size_t>(ctf_hx);
+						const double inv_n2 = 1.0 / static_cast<double>(ext_pix);
+						if (ctf_all_same)
+						{
+							const double *fc = shared_Fctf_fp64.data();
+							for (size_t k = 0; k < n_ft; k++)
+							{
+								const double f = fc[k] * inv_n2;
+								ft[k][0] *= f;
+								ft[k][1] *= f;
+							}
+						}
+						else
+						{
+							const RFLOAT *fc = MULTIDIM_ARRAY(tw.local_Fctf);
+							for (size_t k = 0; k < n_ft; k++)
+							{
+								const double f = static_cast<double>(fc[k]) * inv_n2;
+								ft[k][0] *= f;
+								ft[k][1] *= f;
+							}
+						}
+						fftw_execute_dft_c2r(plan_ctf_c2r, ft, alt);
+						cropAfterCtfAndEdgeClamp2D(alt, extract_size, cur, extract_size, pd.xpos, pd.ypos, nx_mic, ny_mic);
+						rescaleAligned2D(cur, extract_size, tw.ft_a.data(), tw.ft_b.data(), alt, scale, plan_res_r2c, plan_res_c2r);
+						double max_abs = 0.0;
+						for (size_t k = 0; k < sc_pix; k++)
+						{
+							if (!std::isfinite(fused_copy[k]) || !std::isfinite(alt[k]))
+								REPORT_ERROR("RELION_PREPROCESS_OPT=2 CPU fused CTF+rescale self-check FAILED: non-finite value.");
+							const double d = std::fabs(fused_copy[k] - alt[k]);
+							if (d > max_abs) max_abs = d;
+						}
+						if (max_abs >= 1e-11)
+						{
+							std::ostringstream oss;
+							oss << "RELION_PREPROCESS_OPT=2 CPU fused CTF+rescale self-check FAILED: max_abs=" << max_abs << " >= 1e-11";
+							REPORT_ERROR(oss.str());
+						}
+						std::memcpy(cur, fused_copy.data(), sc_pix * sizeof(double));
+					}
+				}
+				else
 				{
-					rescaleAligned2D(cur, extract_size, tw.ft_a.data(), tw.ft_b.data(), alt, scale, plan_res_r2c, plan_res_c2r);
-					std::swap(cur, alt);
+					// 2. Stage A: CTF premultiply / phase-flip -> crop to extract_size + exact X-then-Y edge-clamp
+					if (do_ctf)
+					{
+						fftw_complex *ft = tw.ft_a.data();
+						fftw_execute_dft_r2c(plan_ctf_r2c, cur, ft);
+						const int ctf_hx = my_extract_size / 2 + 1;
+						const size_t n_ft = static_cast<size_t>(my_extract_size) * static_cast<size_t>(ctf_hx);
+						const double inv_n2 = 1.0 / (static_cast<double>(my_extract_size) * static_cast<double>(my_extract_size));
+						if (ctf_all_same)
+						{
+							const double *fc = shared_Fctf_fp64.data();
+							for (size_t k = 0; k < n_ft; k++)
+							{
+								const double f = fc[k] * inv_n2;
+								ft[k][0] *= f;
+								ft[k][1] *= f;
+							}
+						}
+						else
+						{
+							if (tw.local_Fctf.ydim != my_extract_size || tw.local_Fctf.xdim != ctf_hx)
+								tw.local_Fctf.resizeNoCp(1, 1, my_extract_size, ctf_hx);
+							pd.ctf.getFftwImage(tw.local_Fctf, my_extract_size, my_extract_size, pd.ctf_angpix,
+							                    false, do_phase_flip, do_ctf_intact_first_peak, true, false);
+							const RFLOAT *fc = MULTIDIM_ARRAY(tw.local_Fctf);
+							for (size_t k = 0; k < n_ft; k++)
+							{
+								const double f = static_cast<double>(fc[k]) * inv_n2;
+								ft[k][0] *= f;
+								ft[k][1] *= f;
+							}
+						}
+						fftw_execute_dft_c2r(plan_ctf_c2r, ft, cur);
+						cropAfterCtfAndEdgeClamp2D(cur, my_extract_size, alt, extract_size, pd.xpos, pd.ypos, nx_mic, ny_mic);
+						std::swap(cur, alt);
+					}
+
+					// 3. Stage B: Fourier rescale
+					if (do_rescale)
+					{
+						rescaleAligned2D(cur, extract_size, tw.ft_a.data(), tw.ft_b.data(), alt, scale, plan_res_r2c, plan_res_c2r);
+						std::swap(cur, alt);
+					}
 				}
 
 				// 4. Optional real-space rewindow (preserving exact stock xinit = FIRST_XMIPP_INDEX(extract_size))
@@ -2970,7 +3084,7 @@ void Preprocessing::extractAssignedMicrographs(
 
 			if (!has_dust)
 			{
-				// Fast single-pass per particle (zero FP64 batch storage!)
+				// Fast single-pass per particle using persistent tw.final_buf (zero per-micrograph fftw_malloc!)
 				std::exception_ptr omp_err = nullptr;
 				std::mutex omp_err_mtx;
 				#pragma omp parallel num_threads(nt) if(nt > 1)
@@ -2979,9 +3093,8 @@ void Preprocessing::extractAssignedMicrographs(
 #ifdef _OPENMP
 					tid = omp_get_thread_num();
 #endif
-					ThreadFftWork &tw = twork[tid];
-					relion_fftw::AlignedBuffer<double> final_buf;
-					final_buf.ensure(out_pix);
+					ThreadFftWork &tw = local_twork[tid];
+					double *fbuf = tw.final_buf.data();
 
 					#pragma omp for schedule(dynamic, 4)
 					for (int lp = 0; lp < n_chunk; lp++)
@@ -2990,13 +3103,13 @@ void Preprocessing::extractAssignedMicrographs(
 						try
 						{
 							const int pg = p_begin + lp;
-							producePreNorm2D(pg, tw, final_buf.data());
+							producePreNorm2D(pg, tw, fbuf);
 							bool skip_n = false;
 							unsigned char *dst_slice = out_buf + static_cast<size_t>(lp) * slice_bytes;
 							if (do_extract_helix)
 							{
 								fusedPostOpsHelical2D(
-									final_buf.data(), out_size, out_size,
+									fbuf, out_size, out_size,
 									pods[pg].hel_a10, pods[pg].hel_a11, bg_helical_radius,
 									do_normalise, do_ramp, do_invert_contrast, write_float16,
 									dst_slice, out_stats[lp], skip_n);
@@ -3004,7 +3117,7 @@ void Preprocessing::extractAssignedMicrographs(
 							else
 							{
 								fusedPostOpsCircle2D(
-									final_buf.data(), out_size, out_size, bg_geom,
+									fbuf, out_size, out_size, bg_geom,
 									do_normalise, do_ramp, do_invert_contrast, write_float16,
 									dst_slice, out_stats[lp], skip_n);
 							}
@@ -3042,7 +3155,7 @@ void Preprocessing::extractAssignedMicrographs(
 #ifdef _OPENMP
 						tid = omp_get_thread_num();
 #endif
-						ThreadFftWork &tw = twork[tid];
+						ThreadFftWork &tw = local_twork[tid];
 						#pragma omp for schedule(dynamic, 4)
 						for (int k = 0; k < sub_n; k++)
 						{
@@ -3085,9 +3198,7 @@ void Preprocessing::extractAssignedMicrographs(
 					if (omp_err)
 						std::rethrow_exception(omp_err);
 
-					// Phase 2 (Serial on main thread in exact particle 0..sub_n-1 & row-major pixel order):
-					// Draw rnd_gaus(avg, stddev); if white replacement triggers black threshold, insert into
-					// black_coords[k] in sorted row-major order before running black pass!
+					// Phase 2 (Serial in exact particle 0..sub_n-1 & row-major pixel order)
 					for (int k = 0; k < sub_n; k++)
 					{
 						double *img = fp64_batch.data() + static_cast<size_t>(k) * out_pix;
@@ -3164,12 +3275,12 @@ void Preprocessing::extractAssignedMicrographs(
 		                        int *out_skip_norm)
 		{
 #ifdef _CUDA_ENABLED
-			if (gpu_guard.ctx != NULL && !slot.use_double_mic)
+			if (gpu_ctx != NULL && !slot.use_double_mic)
 			{
 				if (!gpu_uploaded_this_mic)
 				{
 					gpu_uploaded_this_mic = cudaPreprocess2DUploadMicrograph(
-						gpu_guard.ctx,
+						gpu_ctx,
 						MULTIDIM_ARRAY(slot.Imic_f()),
 						nx_mic, ny_mic,
 						(do_ctf && ctf_all_same) ? shared_Fctf_fp64.data() : NULL);
@@ -3199,7 +3310,7 @@ void Preprocessing::extractAssignedMicrographs(
 					}
 					std::vector<CudaPreprocess2DSliceStats> gstats(n_chunk);
 					if (cudaPreprocess2DProcessMicrographChunk(
-							gpu_guard.ctx, mic_avg,
+							gpu_ctx, mic_avg,
 							gparts.data(), n_chunk,
 							ctf_all_same,
 							has_dust ? &rnd_gaus : NULL,
@@ -3213,9 +3324,24 @@ void Preprocessing::extractAssignedMicrographs(
 							out_stats[k].sum2_val = gstats[k].sum2_val;
 							out_stats[k].slice_std = gstats[k].slice_std;
 						}
+						if (opt_mode == 2 && !has_dust)
+						{
+							std::vector<unsigned char> cpu_buf(static_cast<size_t>(n_chunk) * slice_bytes);
+							std::vector<relion_io::MrcsBufferedStackWriter::SliceStats> cpu_stats(n_chunk);
+							std::vector<int> cpu_skip(n_chunk, 0);
+							processChunkCpu(p_begin, n_chunk, cpu_buf.data(), cpu_stats.data(), cpu_skip.data());
+							verifyGpuVsCpuChunkOutput(
+								"extract GPU vs CPU", n_chunk, out_pix, write_float16,
+								out_buf, out_stats, out_skip_norm,
+								cpu_buf.data(), cpu_stats.data(), cpu_skip.data());
+						}
 						return;
 					}
-					// Clean fallback to CPU for this chunk if GPU returned false
+					static std::atomic<bool> warned_chunk_fallback{false};
+					if (!warned_chunk_fallback.exchange(true, std::memory_order_relaxed))
+					{
+						logStderr("WARNING: GPU particle extraction chunk failed; falling back to CPU for remaining chunks on this micrograph.\n");
+					}
 					gpu_uploaded_this_mic = false;
 				}
 			}
@@ -3223,7 +3349,6 @@ void Preprocessing::extractAssignedMicrographs(
 			processChunkCpu(p_begin, n_chunk, out_buf, out_stats, out_skip_norm);
 		};
 
-		// Update per-particle MD metadata serially on main thread (exact stock columns & values!)
 		auto populateParticleMetadata = [&](MetaDataTable &MDtab)
 		{
 			FileName fn_img;
@@ -3231,7 +3356,7 @@ void Preprocessing::extractAssignedMicrographs(
 			for (int ipos = 0; ipos < npos; ipos++)
 			{
 				MDtab.goToObject(ipos);
-				fn_img.compose(ipos + 1, m.fn_mrcs); // 1-based stack numbering
+				fn_img.compose(ipos + 1, m.fn_mrcs);
 				MDtab.setValue(EMDL_IMAGE_NAME, fn_img, ipos);
 				MDtab.setValue(EMDL_MICROGRAPH_NAME, m.fn_mic, ipos);
 
@@ -3278,7 +3403,6 @@ void Preprocessing::extractAssignedMicrographs(
 		const size_t total_stack_bytes = static_cast<size_t>(npos) * slice_bytes;
 		if (total_stack_bytes <= max_inram_stack_bytes)
 		{
-			// Standard single-shot path (99.9% of micrographs): assemble contiguous stack -> async writer
 			FinishedMicSlot ws;
 			ws.imic = m.imic;
 			ws.fn_mrcs = m.fn_mrcs;
@@ -3296,44 +3420,24 @@ void Preprocessing::extractAssignedMicrographs(
 
 			processChunk(0, npos, ws.payload.data(), slice_stats.data(), skip_norms.data());
 
-			// Release micrograph memory immediately before serializing/pushing
 			slot.Imic_f.clear();
 			slot.Imic_d.clear();
 
 			for (int ipos = 0; ipos < npos; ipos++)
 			{
 				if (skip_norms[ipos])
-					std::cerr << " WARNING! Stddev of image  is zero! Skipping normalisation..." << std::endl;
+					logStderr(" WARNING! Stddev of image  is zero! Skipping normalisation...\n");
 			}
 
 			reduceStackHeaderStatsRms(slice_stats, out_size, out_size, ws.amin, ws.amax, ws.amean, ws.arms);
 			populateParticleMetadata(MD);
 			ws.MDout = std::move(MD);
 
-			if (write_q_cap > 0)
-			{
-				std::unique_lock<std::mutex> lk(pipe.wq_mtx);
-				pipe.wq_cv.wait(lk, [&]() {
-					return static_cast<int>(pipe.wq.size()) < write_q_cap || pipe.cancel.load(std::memory_order_acquire);
-				});
-				lk.unlock();
-				pipe.checkWriterError();
-				{
-					std::lock_guard<std::mutex> lk2(pipe.wq_mtx);
-					pipe.wq.push_back(std::move(ws));
-				}
-				pipe.wq_cv.notify_all();
-			}
-			else
-			{
-				writeFinishedSlot(ws);
-			}
+			submit_finished(std::move(ws));
 		}
 		else
 		{
-			// Streaming fallback for extreme micrographs (>256 MiB output stack): bounded RAM chunks
-			pipe.drainWriter();
-			pipe.checkWriterError();
+			if (prepare_streaming_write) prepare_streaming_write();
 
 			relion_io::MrcsBufferedStackWriter writer;
 			writer.open(
@@ -3352,16 +3456,14 @@ void Preprocessing::extractAssignedMicrographs(
 				for (int k = 0; k < nc; k++)
 				{
 					if (chunk_skip[k])
-						std::cerr << " WARNING! Stddev of image  is zero! Skipping normalisation..." << std::endl;
+						logStderr(" WARNING! Stddev of image  is zero! Skipping normalisation...\n");
 					writer.appendPreconvertedSlice(chunk_buf.data() + static_cast<size_t>(k) * slice_bytes, chunk_stats[k]);
 				}
 			}
 			slot.Imic_f.clear();
 			slot.Imic_d.clear();
 
-			// Flush + patch header + verify ::close(fd) == 0 BEFORE atomic STAR write!
 			writer.finalize();
-
 			populateParticleMetadata(MD);
 			writeStarAtomically(m.fn_star, MD);
 
@@ -3374,11 +3476,573 @@ void Preprocessing::extractAssignedMicrographs(
 
 		if (out_mic_used && m.imic >= 0 && m.imic < static_cast<long int>(out_mic_used->size()))
 			(*out_mic_used)[m.imic] = 1;
+	};
+
+	// =========================================================================
+	// P5: Standalone Multi-GPU Extraction (1 worker thread per GPU, deterministic outputs)
+	// Keep has_dust on single-GPU path to guarantee exact serial host-RNG draw order across micrographs.
+	// =========================================================================
+#ifdef _CUDA_ENABLED
+	if (!is_mpi && do_gpu && gpu_dev_ids.size() > 1 && !do_extract_helix && !has_dust &&
+		opt_mode >= 1 && nr_todo > 1 && dyn_src == NULL)
+	{
+		const int n_gpus = static_cast<int>(std::min<size_t>(gpu_dev_ids.size(), nr_todo));
+		const int per_gpu_omp = std::max(1, nr_threads / n_gpus);
+		const long int barstep = XMIPP_MAX(1L, static_cast<long int>(nr_todo) / 60);
+
+		if (verb > 0)
+			std::cout << " + Multi-GPU standalone extraction enabled across " << n_gpus << " GPUs." << std::endl;
+
+		std::atomic<size_t> next_j{0};
+		std::atomic<size_t> done_cnt{0};
+		std::atomic<bool> stop_flag{false};
+		std::atomic<bool> aborted_flag{false};
+		std::mutex io_mtx;
+		std::mutex err_mtx;
+		std::exception_ptr first_err = nullptr;
+
+		std::vector<std::thread> gpu_workers;
+		gpu_workers.reserve(static_cast<size_t>(n_gpus));
+
+		for (int w = 0; w < n_gpus; w++)
+		{
+			const int dev_id = gpu_dev_ids[static_cast<size_t>(w)];
+			gpu_workers.emplace_back([&, w, dev_id]() {
+#ifdef _OPENMP
+				omp_set_num_threads(per_gpu_omp);
+#endif
+				try
+				{
+					GpuCtxGuard local_gpu;
+					CudaPreprocess2DConfig gcfg = makeGpuConfig(dev_id);
+					std::string fail_reason;
+					local_gpu.ctx = cudaPreprocess2DCreate(
+						gcfg,
+						optics_host.empty() ? NULL : optics_host.data(),
+						static_cast<int>(optics_host.size()),
+						fail_reason);
+					if (!local_gpu.ctx && verb > 0)
+					{
+						std::lock_guard<std::mutex> lk(io_mtx);
+						std::cerr << " + WARNING: GPU " << dev_id << " unavailable (" << fail_reason
+						          << "); worker falling back to CPU." << std::endl;
+					}
+
+					std::vector<ThreadFftWork> local_twork(per_gpu_omp);
+
+					while (!stop_flag.load(std::memory_order_acquire))
+					{
+						if (pipeline_control_check_abort_job())
+						{
+							aborted_flag.store(true, std::memory_order_release);
+							stop_flag.store(true, std::memory_order_release);
+							break;
+						}
+						const size_t j = next_j.fetch_add(1, std::memory_order_relaxed);
+						if (j >= nr_todo)
+							break;
+
+						LoadedMicSlot slot = loadOneMic(j);
+						if (slot.err)
+							std::rethrow_exception(slot.err);
+
+						processLoadedMic(
+							slot,
+							local_gpu.ctx,
+							local_twork,
+							per_gpu_omp,
+							&io_mtx,
+							[&](FinishedMicSlot &&ws) { writeFinishedSlot(ws); },
+							nullptr,
+							[&]() { stop_flag.store(true, std::memory_order_release); });
+
+						const size_t cur_done = done_cnt.fetch_add(1, std::memory_order_relaxed) + 1;
+						if (show_progress && (static_cast<long int>(cur_done) % barstep == 0))
+						{
+							std::lock_guard<std::mutex> lk(io_mtx);
+							progress_bar(static_cast<long int>(cur_done));
+						}
+					}
+				}
+				catch (...)
+				{
+					{
+						std::lock_guard<std::mutex> lk(err_mtx);
+						if (!first_err) first_err = std::current_exception();
+					}
+					stop_flag.store(true, std::memory_order_release);
+				}
+			});
+		}
+
+		for (auto &t : gpu_workers)
+			if (t.joinable()) t.join();
+
+		if (first_err)
+			std::rethrow_exception(first_err);
+		if (aborted_flag.load(std::memory_order_acquire))
+			abortJob(RELION_EXIT_ABORTED);
+		return;
+	}
+#endif
+
+	// =========================================================================
+	// Standard 2D 3-Stage Pipeline (Single-GPU or CPU, Standalone or MPI, Static or Dynamic SHM)
+	// =========================================================================
+#ifdef _CUDA_ENABLED
+	GpuCtxGuard gpu_guard;
+	if (do_gpu && !do_extract_helix && ((opt_mode >= 1) || do_rescale || do_ctf))
+	{
+		CudaPreprocess2DConfig gcfg = makeGpuConfig(gpu_dev_id);
+		std::string fail_reason;
+		gpu_guard.ctx = cudaPreprocess2DCreate(
+			gcfg,
+			optics_host.empty() ? NULL : optics_host.data(),
+			static_cast<int>(optics_host.size()),
+			fail_reason);
+		if (!gpu_guard.ctx && verb > 0)
+		{
+			std::cerr << " + WARNING: GPU extraction unavailable (" << fail_reason
+			          << "); falling back to CPU (--j " << nr_threads << ")." << std::endl;
+		}
+	}
+#endif
+
+	// Dynamically bound prefetch depth & CPU reader pool by available RAM and active rank count
+	const size_t est_mic_bytes = (mic_xdim_est > 0 && mic_ydim_est > 0)
+		? (static_cast<size_t>(mic_xdim_est) * static_cast<size_t>(mic_ydim_est) * sizeof(float))
+		: (64ULL << 20);
+	const uint64_t avail_ram = relion_io::getAvailableRamBytes();
+	const uint64_t per_rank_budget = std::min<uint64_t>(
+		avail_ram / static_cast<uint64_t>(std::max(1, mpi_active_ranks) * 4),
+		1024ULL << 20);
+
+	int read_q_cap = 0;
+	int n_readers = 0;
+	if (opt_mode >= 1 && nr_threads >= 4 && nr_todo > 1 && est_mic_bytes > 0 && est_mic_bytes <= per_rank_budget)
+	{
+		const int max_ram_slots = static_cast<int>(std::min<uint64_t>(4ULL, per_rank_budget / est_mic_bytes));
+		read_q_cap = std::min<int>(static_cast<int>(nr_todo), std::max(1, max_ram_slots));
+		const int desired_readers = std::min(4, std::max(1, nr_threads / 4));
+		n_readers = std::min(desired_readers, read_q_cap);
+	}
+	else if (nr_todo > 1 && est_mic_bytes > 0 && est_mic_bytes <= per_rank_budget)
+	{
+		read_q_cap = (est_mic_bytes * 3 <= per_rank_budget && mpi_active_ranks < 4) ? 2 : 1;
+		n_readers = 1;
+	}
+	int write_q_cap = (nr_todo > 1) ? 1 : 0;
+
+	const bool use_dyn_shm = (dyn_src != NULL && dyn_src->shm_counter != NULL);
+	std::atomic<long int> dyn_claimed_cnt{0};
+
+	// Strict RAII 3-stage pipeline guard: destructor ALWAYS cancels, wakes all CVs, and joins threads
+	struct AsyncPipeline3Stage
+	{
+		std::atomic<bool> cancel{false};
+
+		// Reader queue (sliding-window ring for ordered static mode; FIFO deque for dynamic SHM mode)
+		std::mutex rq_mtx;
+		std::condition_variable rq_cv;
+		std::vector<LoadedMicSlot> ring;
+		std::vector<uint8_t> ring_ready;
+		size_t next_claim = 0;
+		size_t next_deliver = 0;
+		std::deque<LoadedMicSlot> rq;
+		int rq_inflight = 0;
+		int readers_active = 0;
+		bool rq_done = false;
+		std::vector<std::thread> reader_thrs;
+
+		// Writer queue
+		std::mutex wq_mtx;
+		std::condition_variable wq_cv;
+		std::deque<FinishedMicSlot> wq;
+		bool wq_closed = false;
+		int wq_busy = 0;
+		std::vector<std::thread> writer_thrs;
+		std::mutex werr_mtx;
+		std::exception_ptr writer_err = nullptr;
+
+		void shutdownAndJoin()
+		{
+			cancel.store(true, std::memory_order_release);
+			{
+				std::lock_guard<std::mutex> lk(rq_mtx);
+				rq_done = true;
+			}
+			rq_cv.notify_all();
+			{
+				std::lock_guard<std::mutex> lk(wq_mtx);
+				wq_closed = true;
+			}
+			wq_cv.notify_all();
+			for (auto &rt : reader_thrs)
+				if (rt.joinable()) rt.join();
+			for (auto &wt : writer_thrs)
+				if (wt.joinable()) wt.join();
+		}
+
+		void drainWriter()
+		{
+			if (writer_thrs.empty()) return;
+			std::unique_lock<std::mutex> lk(wq_mtx);
+			wq_cv.wait(lk, [&]() { return (wq.empty() && wq_busy == 0) || cancel.load(std::memory_order_acquire); });
+		}
+
+		void finishWriterAndJoin()
+		{
+			if (!writer_thrs.empty())
+			{
+				{
+					std::lock_guard<std::mutex> lk(wq_mtx);
+					wq_closed = true;
+				}
+				wq_cv.notify_all();
+				for (auto &wt : writer_thrs)
+					if (wt.joinable()) wt.join();
+			}
+			if (!reader_thrs.empty())
+			{
+				cancel.store(true, std::memory_order_release);
+				rq_cv.notify_all();
+				for (auto &rt : reader_thrs)
+					if (rt.joinable()) rt.join();
+			}
+		}
+
+		void checkWriterError()
+		{
+			std::lock_guard<std::mutex> lk(werr_mtx);
+			if (writer_err)
+			{
+				std::exception_ptr e = writer_err;
+				writer_err = nullptr;
+				std::rethrow_exception(e);
+			}
+		}
+
+		~AsyncPipeline3Stage()
+		{
+			shutdownAndJoin();
+		}
+	} pipe;
+
+	// Launch Stage 1 (CPU reader pool: up to 4 readers with exact order preservation in static mode)
+	if (read_q_cap > 0 && n_readers > 0)
+	{
+		pipe.readers_active = n_readers;
+		if (!use_dyn_shm)
+		{
+			pipe.ring.resize(static_cast<size_t>(read_q_cap));
+			pipe.ring_ready.assign(static_cast<size_t>(read_q_cap), 0);
+		}
+		pipe.reader_thrs.reserve(static_cast<size_t>(n_readers));
+		for (int ri = 0; ri < n_readers; ri++)
+		{
+			pipe.reader_thrs.emplace_back([&]() {
+#ifdef _OPENMP
+				omp_set_num_threads(1);
+#endif
+				if (!use_dyn_shm)
+				{
+					while (true)
+					{
+						size_t my_j = 0;
+						{
+							std::unique_lock<std::mutex> lk(pipe.rq_mtx);
+							pipe.rq_cv.wait(lk, [&]() {
+								return pipe.cancel.load(std::memory_order_acquire)
+								    || pipe.next_claim >= nr_todo
+								    || (pipe.next_claim - pipe.next_deliver) < static_cast<size_t>(read_q_cap);
+							});
+							if (pipe.cancel.load(std::memory_order_acquire) || pipe.next_claim >= nr_todo)
+								break;
+							my_j = pipe.next_claim++;
+						}
+						LoadedMicSlot slot = loadOneMic(my_j);
+						{
+							std::lock_guard<std::mutex> lk(pipe.rq_mtx);
+							const size_t ridx = my_j % static_cast<size_t>(read_q_cap);
+							pipe.ring[ridx] = std::move(slot);
+							pipe.ring_ready[ridx] = 1;
+						}
+						pipe.rq_cv.notify_all();
+					}
+				}
+				else
+				{
+					while (true)
+					{
+						uint64_t my_k = 0;
+						{
+							std::unique_lock<std::mutex> lk(pipe.rq_mtx);
+							pipe.rq_cv.wait(lk, [&]() {
+								return pipe.cancel.load(std::memory_order_acquire)
+								    || (static_cast<int>(pipe.rq.size()) + pipe.rq_inflight) < read_q_cap;
+							});
+							if (pipe.cancel.load(std::memory_order_acquire))
+								break;
+							my_k = __atomic_fetch_add(dyn_src->shm_counter, 1ULL, __ATOMIC_ACQ_REL);
+							if (my_k >= nr_todo)
+								break;
+							if (dyn_src->claimed_mask != NULL)
+								(*dyn_src->claimed_mask)[my_k] = 1;
+							dyn_claimed_cnt.fetch_add(1, std::memory_order_relaxed);
+							pipe.rq_inflight++;
+						}
+						LoadedMicSlot slot = loadOneMic(static_cast<size_t>(my_k));
+						{
+							std::lock_guard<std::mutex> lk(pipe.rq_mtx);
+							pipe.rq_inflight--;
+							pipe.rq.push_back(std::move(slot));
+						}
+						pipe.rq_cv.notify_all();
+					}
+				}
+
+				{
+					std::lock_guard<std::mutex> lk(pipe.rq_mtx);
+					pipe.readers_active--;
+					if (pipe.readers_active <= 0)
+						pipe.rq_done = true;
+				}
+				pipe.rq_cv.notify_all();
+			});
+		}
+	}
+
+	// Launch Stage 3 (async stack + atomic STAR writer)
+	if (write_q_cap > 0)
+	{
+		const bool nfs_out = (relion_io::getLocalStageOutMode() >= 1) && relion_cache::isRemotePath(fn_part_dir.empty() ? "." : std::string(fn_part_dir));
+		const int n_writers = nfs_out ? 3 : 1;
+		if (nfs_out && write_q_cap < 2)
+			write_q_cap = 2;
+		pipe.writer_thrs.reserve(static_cast<size_t>(n_writers));
+		for (int wi = 0; wi < n_writers; wi++)
+		{
+			pipe.writer_thrs.emplace_back([&]() {
+#ifdef _OPENMP
+				omp_set_num_threads(1);
+#endif
+				try
+				{
+					while (true)
+					{
+						FinishedMicSlot ws;
+						{
+							std::unique_lock<std::mutex> lk(pipe.wq_mtx);
+							pipe.wq_cv.wait(lk, [&]() {
+								return !pipe.wq.empty() || pipe.wq_closed || pipe.cancel.load(std::memory_order_acquire);
+							});
+							if (pipe.cancel.load(std::memory_order_acquire))
+								break;
+							if (pipe.wq.empty())
+							{
+								if (pipe.wq_closed) break;
+								continue;
+							}
+							ws = std::move(pipe.wq.front());
+							pipe.wq.pop_front();
+							pipe.wq_busy++;
+						}
+						pipe.wq_cv.notify_all();
+						writeFinishedSlot(ws);
+						{
+							std::lock_guard<std::mutex> lk(pipe.wq_mtx);
+							pipe.wq_busy--;
+						}
+						pipe.wq_cv.notify_all();
+					}
+				}
+				catch (...)
+				{
+					{
+						std::lock_guard<std::mutex> lk(pipe.wq_mtx);
+						if (pipe.wq_busy > 0) pipe.wq_busy--;
+					}
+					{
+						std::lock_guard<std::mutex> lk(pipe.werr_mtx);
+						if (!pipe.writer_err) pipe.writer_err = std::current_exception();
+					}
+					pipe.cancel.store(true, std::memory_order_release);
+					pipe.rq_cv.notify_all();
+					pipe.wq_cv.notify_all();
+				}
+			});
+		}
+	}
+
+	const int max_omp = std::max(1, nr_threads);
+	std::vector<ThreadFftWork> twork(max_omp);
+	const long int barstep = XMIPP_MAX(1L, static_cast<long int>(nr_todo) / 60);
+	long int next_dyn_bar = 0;
+
+	auto submitToWriter = [&](FinishedMicSlot &&ws)
+	{
+		if (write_q_cap > 0)
+		{
+			std::unique_lock<std::mutex> lk(pipe.wq_mtx);
+			pipe.wq_cv.wait(lk, [&]() {
+				return static_cast<int>(pipe.wq.size()) < write_q_cap || pipe.cancel.load(std::memory_order_acquire);
+			});
+			lk.unlock();
+			pipe.checkWriterError();
+			{
+				std::lock_guard<std::mutex> lk2(pipe.wq_mtx);
+				pipe.wq.push_back(std::move(ws));
+			}
+			pipe.wq_cv.notify_all();
+		}
+		else
+		{
+			writeFinishedSlot(ws);
+		}
+	};
+
+	auto prepareStreamingWrite = [&]()
+	{
+		pipe.drainWriter();
+		pipe.checkWriterError();
+	};
+
+	auto onFatalError = [&]()
+	{
+		pipe.shutdownAndJoin();
+	};
+
+	// Stage 2: Main compute loop
+	if (!use_dyn_shm)
+	{
+		for (size_t j = 0; j < nr_todo; j++)
+		{
+			if (pipeline_control_check_abort_job())
+			{
+				pipe.shutdownAndJoin();
+				abortJob(RELION_EXIT_ABORTED);
+			}
+			pipe.checkWriterError();
+
+			if (show_progress && (static_cast<long int>(j) % barstep == 0))
+				progress_bar(static_cast<long int>(j));
+
+			LoadedMicSlot slot;
+			if (read_q_cap > 0)
+			{
+				const size_t ridx = j % static_cast<size_t>(read_q_cap);
+				std::unique_lock<std::mutex> lk(pipe.rq_mtx);
+				pipe.rq_cv.wait(lk, [&]() {
+					return pipe.ring_ready[ridx] != 0 || pipe.rq_done || pipe.cancel.load(std::memory_order_acquire);
+				});
+				pipe.checkWriterError();
+				if (pipe.ring_ready[ridx] == 0)
+					break;
+				slot = std::move(pipe.ring[ridx]);
+				pipe.ring_ready[ridx] = 0;
+				pipe.next_deliver = j + 1;
+				lk.unlock();
+				pipe.rq_cv.notify_all();
+			}
+			else
+			{
+				slot = loadOneMic(j);
+			}
+
+			if (slot.err)
+			{
+				pipe.shutdownAndJoin();
+				std::rethrow_exception(slot.err);
+			}
+
+			processLoadedMic(
+				slot,
+#ifdef _CUDA_ENABLED
+				gpu_guard.ctx,
+#endif
+				twork,
+				max_omp,
+				NULL,
+				submitToWriter,
+				prepareStreamingWrite,
+				onFatalError);
+		}
+	}
+	else
+	{
+		while (true)
+		{
+			if (pipeline_control_check_abort_job())
+			{
+				pipe.shutdownAndJoin();
+				abortJob(RELION_EXIT_ABORTED);
+			}
+			pipe.checkWriterError();
+
+			LoadedMicSlot slot;
+			if (read_q_cap > 0)
+			{
+				std::unique_lock<std::mutex> lk(pipe.rq_mtx);
+				pipe.rq_cv.wait(lk, [&]() {
+					return !pipe.rq.empty() || pipe.rq_done || pipe.cancel.load(std::memory_order_acquire);
+				});
+				pipe.checkWriterError();
+				if (pipe.rq.empty())
+					break;
+				slot = std::move(pipe.rq.front());
+				pipe.rq.pop_front();
+				lk.unlock();
+				pipe.rq_cv.notify_all();
+			}
+			else
+			{
+				const uint64_t k = __atomic_fetch_add(dyn_src->shm_counter, 1ULL, __ATOMIC_ACQ_REL);
+				if (k >= nr_todo)
+					break;
+				if (dyn_src->claimed_mask != NULL)
+					(*dyn_src->claimed_mask)[k] = 1;
+				dyn_claimed_cnt.fetch_add(1, std::memory_order_relaxed);
+				slot = loadOneMic(static_cast<size_t>(k));
+			}
+
+			if (slot.err)
+			{
+				pipe.shutdownAndJoin();
+				std::rethrow_exception(slot.err);
+			}
+
+			if (show_progress)
+			{
+				const long int cap = (nr_todo > 1) ? (nr_todo - 1) : nr_todo;
+				const long int g_pos = static_cast<long int>(std::min<uint64_t>(
+					static_cast<uint64_t>(cap), __atomic_load_n(dyn_src->shm_counter, __ATOMIC_RELAXED)));
+				if (g_pos >= next_dyn_bar)
+				{
+					progress_bar(g_pos);
+					while (next_dyn_bar <= g_pos) next_dyn_bar += barstep;
+				}
+			}
+
+			processLoadedMic(
+				slot,
+#ifdef _CUDA_ENABLED
+				gpu_guard.ctx,
+#endif
+				twork,
+				max_omp,
+				NULL,
+				submitToWriter,
+				prepareStreamingWrite,
+				onFatalError);
+		}
 	}
 
 	// Cleanly drain & join writer and reader threads, propagating any deferred I/O errors
 	pipe.finishWriterAndJoin();
 	pipe.checkWriterError();
+
+	if (use_dyn_shm)
+		dyn_src->local_claimed = dyn_claimed_cnt.load(std::memory_order_relaxed);
 }
 
 void Preprocessing::readCoordinates(FileName fn_coord, MetaDataTable &MD)
@@ -3797,6 +4461,384 @@ void Preprocessing::extractParticlesFromOneMicrograph(MetaDataTable &MD,
 			fn_output_img_root + ".mrcs",
 			out_box, out_box, output_angpix, write_float16,
 			relion_io::MrcsBufferedStackWriter::StatsMode::RMS_OF_SLICE_STDDEV);
+	}
+
+	// P3: Parallelize 3D subtomogram extraction across particles with OpenMP (schedule(dynamic, 1))
+	// using per-thread FourierTransformer instances when nr_threads > 1 && RELION_PREPROCESS_OPT >= 1.
+	const int opt_mode = getPreprocessOptMode();
+	const int npos_total = static_cast<int>(MD.numberOfObjects());
+	if (dimensionality == 3 && nr_threads > 1 && opt_mode >= 1 && npos_total > 1)
+	{
+		ScopedFftwPlanThreads fftw_guard_3d(1);
+
+		struct SubtomoJob
+		{
+			long int xpos = 0, ypos = 0, zpos = 0;
+			long int x0 = 0, xF = 0, y0 = 0, yF = 0, z0 = 0, zF = 0;
+			RFLOAT tilt_deg = 0., psi_deg = 0.;
+		};
+		std::vector<SubtomoJob> sjobs(static_cast<size_t>(npos_total));
+		for (int p = 0; p < npos_total; p++)
+		{
+			SubtomoJob &jb = sjobs[static_cast<size_t>(p)];
+			RFLOAT dxpos = 0., dypos = 0., dzpos = 0.;
+			MD.getValue(EMDL_IMAGE_COORD_X, dxpos, p);
+			MD.getValue(EMDL_IMAGE_COORD_Y, dypos, p);
+			MD.getValue(EMDL_IMAGE_COORD_Z, dzpos, p);
+			jb.xpos = static_cast<long int>(dxpos);
+			jb.ypos = static_cast<long int>(dypos);
+			jb.zpos = static_cast<long int>(dzpos);
+			jb.x0 = jb.xpos + FIRST_XMIPP_INDEX(my_extract_size);
+			jb.xF = jb.xpos + LAST_XMIPP_INDEX(my_extract_size);
+			jb.y0 = jb.ypos + FIRST_XMIPP_INDEX(my_extract_size);
+			jb.yF = jb.ypos + LAST_XMIPP_INDEX(my_extract_size);
+			jb.z0 = jb.zpos + FIRST_XMIPP_INDEX(extract_size);
+			jb.zF = jb.zpos + LAST_XMIPP_INDEX(extract_size);
+
+			if (!do_recenter)
+			{
+				if (jb.yF < 0 || jb.y0 >= YSIZE(Imic()) || jb.xF < 0 || jb.x0 >= XSIZE(Imic()) ||
+					jb.zF < 0 || jb.z0 >= ZSIZE(Imic()))
+				{
+					std::cerr << " micrograph x,y,z,n-size= " << XSIZE(Imic()) << " , " << YSIZE(Imic()) << " , " << ZSIZE(Imic()) << " , " << NSIZE(Imic()) << std::endl;
+					std::cerr << " particle position= " << jb.xpos << " , " << jb.ypos << " , " << jb.zpos << std::endl;
+					REPORT_ERROR("Preprocessing::extractParticlesFromOneFrame ERROR: particle" + integerToString(p + 1) + " lies completely outside micrograph " + fn_mic);
+				}
+			}
+
+			if (do_extract_helix)
+			{
+				MD.getValue(EMDL_ORIENT_TILT_PRIOR, jb.tilt_deg, p);
+				MD.getValue(EMDL_ORIENT_PSI_PRIOR, jb.psi_deg, p);
+			}
+		}
+
+		RFLOAT bg_helical_radius = (helical_tube_outer_diameter * 0.5) / angpix;
+		if (do_rescale)
+			bg_helical_radius *= scale / extract_size;
+		const bool has_dust = do_normalise && (white_dust_stddev > 0.0 || black_dust_stddev > 0.0);
+		const int nt = std::min(nr_threads, npos_total);
+
+		auto extractPreNorm3D = [&](int p, const SubtomoJob &jb, Image<RFLOAT> &Iloc,
+		                            FourierTransformer &fwd_tr, FourierTransformer &inv_tr,
+		                            MultidimArray<Complex> &FT_loc, MultidimArray<Complex> &FT2_loc)
+		{
+			Imic().window(Iloc(), jb.z0, jb.y0, jb.x0, jb.zF, jb.yF, jb.xF);
+			Iloc().setXmippOrigin();
+
+			if (jb.x0 < 0 || jb.xF >= XSIZE(Imic()))
+			{
+				FOR_ALL_ELEMENTS_IN_ARRAY3D(Iloc())
+				{
+					if (j + jb.xpos < 0)
+						A3D_ELEM(Iloc(), k, i, j) = A3D_ELEM(Iloc(), k, i, -jb.xpos);
+					else if (j + jb.xpos >= XSIZE(Imic()))
+						A3D_ELEM(Iloc(), k, i, j) = A3D_ELEM(Iloc(), k, i, XSIZE(Imic()) - jb.xpos - 1);
+				}
+			}
+			if (jb.y0 < 0 || jb.yF >= YSIZE(Imic()))
+			{
+				FOR_ALL_ELEMENTS_IN_ARRAY3D(Iloc())
+				{
+					if (i + jb.ypos < 0)
+						A3D_ELEM(Iloc(), k, i, j) = A3D_ELEM(Iloc(), k, -jb.ypos, j);
+					else if (i + jb.ypos >= YSIZE(Imic()))
+						A3D_ELEM(Iloc(), k, i, j) = A3D_ELEM(Iloc(), k, YSIZE(Imic()) - jb.ypos - 1, j);
+				}
+			}
+			if (jb.z0 < 0 || jb.zF >= ZSIZE(Imic()))
+			{
+				FOR_ALL_ELEMENTS_IN_ARRAY3D(Iloc())
+				{
+					if (k + jb.zpos < 0)
+						A3D_ELEM(Iloc(), k, i, j) = A3D_ELEM(Iloc(), -jb.zpos, i, j);
+					else if (k + jb.zpos >= ZSIZE(Imic()))
+						A3D_ELEM(Iloc(), k, i, j) = A3D_ELEM(Iloc(), ZSIZE(Imic()) - jb.zpos - 1, i, j);
+				}
+			}
+
+			if (do_project_3d)
+			{
+				Image<RFLOAT> Iproj(YSIZE(Iloc()), XSIZE(Iloc()));
+				Iproj().setXmippOrigin();
+				FOR_ALL_DIRECT_ELEMENTS_IN_ARRAY3D(Iloc())
+				{
+					DIRECT_A2D_ELEM(Iproj(), i, j) += DIRECT_A3D_ELEM(Iloc(), k, i, j);
+				}
+				Iloc = Iproj;
+			}
+
+			Iloc().setXmippOrigin();
+			if (do_rescale)
+			{
+				Image<RFLOAT> Iref_copy;
+				if (opt_mode == 2 && p == 0)
+					Iref_copy = Iloc;
+
+				fwd_tr.FourierTransform(Iloc(), FT_loc, false);
+				windowFourierTransform(FT_loc, FT2_loc, scale);
+				if (Iloc().getDim() == 2)
+					Iloc().resize(scale, scale);
+				else if (Iloc().getDim() == 3)
+					Iloc().resize(scale, scale, scale);
+				inv_tr.inverseFourierTransform(FT2_loc, Iloc());
+
+				if (opt_mode == 2 && p == 0)
+				{
+					rescale(Iref_copy, scale);
+					const size_t nv = static_cast<size_t>(NZYXSIZE(Iloc()));
+					const RFLOAT *a = MULTIDIM_ARRAY(Iloc());
+					const RFLOAT *b = MULTIDIM_ARRAY(Iref_copy());
+					double max_abs = 0.0;
+					for (size_t vi = 0; vi < nv; vi++)
+					{
+						if (!std::isfinite(static_cast<double>(a[vi])) || !std::isfinite(static_cast<double>(b[vi])))
+							REPORT_ERROR("RELION_PREPROCESS_OPT=2 3D subtomogram self-check FAILED: non-finite voxel.");
+						const double d = std::fabs(static_cast<double>(a[vi]) - static_cast<double>(b[vi]));
+						if (d > max_abs) max_abs = d;
+					}
+					if (max_abs >= 1e-11)
+					{
+						std::ostringstream oss;
+						oss << "RELION_PREPROCESS_OPT=2 3D subtomogram rescale self-check FAILED: max_abs=" << max_abs;
+						REPORT_ERROR(oss.str());
+					}
+				}
+			}
+			if (do_rewindow)
+				rewindow(Iloc, window);
+			Iloc().setXmippOrigin();
+		};
+
+		auto writeSubtomoMrc3D = [&](int p, Image<RFLOAT> &Iloc)
+		{
+			RFLOAT avg, stddev, minval, maxval;
+			Iloc().computeStats(avg, stddev, minval, maxval);
+			if (opt_mode == 2 && (!std::isfinite(static_cast<double>(avg)) || !std::isfinite(static_cast<double>(stddev))
+			                      || !std::isfinite(static_cast<double>(minval)) || !std::isfinite(static_cast<double>(maxval))))
+			{
+				REPORT_ERROR("RELION_PREPROCESS_OPT=2 3D subtomogram self-check FAILED: non-finite stats.");
+			}
+			Iloc.MDMainHeader.setValue(EMDL_IMAGE_STATS_MIN, minval);
+			Iloc.MDMainHeader.setValue(EMDL_IMAGE_STATS_MAX, maxval);
+			Iloc.MDMainHeader.setValue(EMDL_IMAGE_STATS_AVG, avg);
+			Iloc.MDMainHeader.setValue(EMDL_IMAGE_STATS_STDDEV, stddev);
+			Iloc.setSamplingRateInHeader(output_angpix);
+			FileName fn_img;
+			fn_img.compose(fn_output_img_root, my_current_nr_images + p + 1, "mrc");
+			Iloc.write(fn_img, -1, false, WRITE_OVERWRITE, write_float16 ? Float16 : Float);
+		};
+
+		std::exception_ptr omp_err = nullptr;
+		std::mutex omp_err_mtx;
+
+		if (!has_dust && !output_is_2d_stack)
+		{
+			// Full parallel 3D subtomogram extraction & per-volume .mrc output
+			#pragma omp parallel num_threads(nt)
+			{
+				FourierTransformer fwd_tr, inv_tr;
+				MultidimArray<Complex> FT_loc, FT2_loc;
+				Image<RFLOAT> Iloc;
+
+				#pragma omp for schedule(dynamic, 1)
+				for (int p = 0; p < npos_total; p++)
+				{
+					if (omp_err != nullptr) continue;
+					try
+					{
+						const SubtomoJob &jb = sjobs[static_cast<size_t>(p)];
+						extractPreNorm3D(p, jb, Iloc, fwd_tr, inv_tr, FT_loc, FT2_loc);
+						if (do_normalise)
+						{
+							normalise(Iloc, bg_radius, white_dust_stddev, black_dust_stddev, do_ramp,
+							          do_extract_helix, bg_helical_radius, jb.tilt_deg, jb.psi_deg);
+						}
+						if (do_invert_contrast)
+							invert_contrast(Iloc);
+						writeSubtomoMrc3D(p, Iloc);
+					}
+					catch (...)
+					{
+						std::lock_guard<std::mutex> lk(omp_err_mtx);
+						if (!omp_err) omp_err = std::current_exception();
+					}
+				}
+			}
+			if (omp_err)
+				std::rethrow_exception(omp_err);
+		}
+		else
+		{
+			// Bounded-RAM chunked parallel extraction + exact serial RNG/stack-append order
+			const int chunk_sz = std::max(1, std::min(npos_total, nt * 2));
+			std::vector<Image<RFLOAT>> chunk_imgs(static_cast<size_t>(chunk_sz));
+
+			for (int p0 = 0; p0 < npos_total; p0 += chunk_sz)
+			{
+				const int nc = std::min(chunk_sz, npos_total - p0);
+				const int chunk_nt = std::min(nt, nc);
+
+				#pragma omp parallel num_threads(chunk_nt) if(chunk_nt > 1)
+				{
+					FourierTransformer fwd_tr, inv_tr;
+					MultidimArray<Complex> FT_loc, FT2_loc;
+
+					#pragma omp for schedule(dynamic, 1)
+					for (int k = 0; k < nc; k++)
+					{
+						if (omp_err != nullptr) continue;
+						try
+						{
+							const int p = p0 + k;
+							const SubtomoJob &jb = sjobs[static_cast<size_t>(p)];
+							Image<RFLOAT> &Iloc = chunk_imgs[static_cast<size_t>(k)];
+							extractPreNorm3D(p, jb, Iloc, fwd_tr, inv_tr, FT_loc, FT2_loc);
+							if (!has_dust)
+							{
+								if (do_normalise)
+								{
+									normalise(Iloc, bg_radius, white_dust_stddev, black_dust_stddev, do_ramp,
+									          do_extract_helix, bg_helical_radius, jb.tilt_deg, jb.psi_deg);
+								}
+								if (do_invert_contrast)
+									invert_contrast(Iloc);
+							}
+						}
+						catch (...)
+						{
+							std::lock_guard<std::mutex> lk(omp_err_mtx);
+							if (!omp_err) omp_err = std::current_exception();
+						}
+					}
+				}
+				if (omp_err)
+					std::rethrow_exception(omp_err);
+
+				for (int k = 0; k < nc; k++)
+				{
+					const int p = p0 + k;
+					const SubtomoJob &jb = sjobs[static_cast<size_t>(p)];
+					Image<RFLOAT> &Iloc = chunk_imgs[static_cast<size_t>(k)];
+					if (has_dust)
+					{
+						if (do_normalise)
+						{
+							normalise(Iloc, bg_radius, white_dust_stddev, black_dust_stddev, do_ramp,
+							          do_extract_helix, bg_helical_radius, jb.tilt_deg, jb.psi_deg);
+						}
+						if (do_invert_contrast)
+							invert_contrast(Iloc);
+					}
+					if (output_is_2d_stack)
+					{
+						if (sizeof(RFLOAT) == sizeof(double))
+						{
+							stack_writer.appendSliceFromFP64(reinterpret_cast<const double *>(MULTIDIM_ARRAY(Iloc())));
+						}
+						else
+						{
+							const size_t np = static_cast<size_t>(NZYXSIZE(Iloc()));
+							std::vector<double> tmp(np);
+							const RFLOAT *src = MULTIDIM_ARRAY(Iloc());
+							for (size_t vi = 0; vi < np; vi++) tmp[vi] = static_cast<double>(src[vi]);
+							stack_writer.appendSliceFromFP64(tmp.data());
+						}
+					}
+					else
+					{
+						writeSubtomoMrc3D(p, Iloc);
+					}
+					Iloc.clear();
+				}
+			}
+		}
+
+		// Populate MD metadata serially in exact particle order
+		for (int p = 0; p < npos_total; p++)
+		{
+			MD.goToObject(p);
+			FileName fn_img;
+			if (!output_is_2d_stack)
+				fn_img.compose(fn_output_img_root, my_current_nr_images + p + 1, "mrc");
+			else
+				fn_img.compose(my_current_nr_images + p + 1, fn_output_img_root + ".mrcs");
+			MD.setValue(EMDL_IMAGE_NAME, fn_img);
+			MD.setValue(EMDL_MICROGRAPH_NAME, fn_mic);
+
+			if (!MDin_has_optics_group)
+			{
+				int og_1b;
+				MDmics.getValue(EMDL_IMAGE_OPTICS_GROUP, og_1b, imic);
+				MD.setValue(EMDL_IMAGE_OPTICS_GROUP, og_1b);
+			}
+			if (mic_star_has_ctf)
+			{
+				if (!MDin_has_ctf || keep_ctf_from_micrographs)
+				{
+					RFLOAT maxres, fom;
+					if (MDmics.containsLabel(EMDL_CTF_MAXRES))
+					{
+						MDmics.getValue(EMDL_CTF_MAXRES, maxres, imic);
+						MD.setValue(EMDL_CTF_MAXRES, maxres);
+					}
+					if (MDmics.containsLabel(EMDL_CTF_FOM))
+					{
+						MDmics.getValue(EMDL_CTF_FOM, fom, imic);
+						MD.setValue(EMDL_CTF_FOM, fom);
+					}
+					ctf.write(MD);
+				}
+				if (!MDin_has_beamtilt || keep_ctf_from_micrographs)
+				{
+					RFLOAT tilt_x, tilt_y;
+					if (MDmics.containsLabel(EMDL_IMAGE_BEAMTILT_X))
+					{
+						MDmics.getValue(EMDL_IMAGE_BEAMTILT_X, tilt_x, imic);
+						MD.setValue(EMDL_IMAGE_BEAMTILT_X, tilt_x);
+					}
+					if (MDmics.containsLabel(EMDL_IMAGE_BEAMTILT_Y))
+					{
+						MDmics.getValue(EMDL_IMAGE_BEAMTILT_Y, tilt_y, imic);
+						MD.setValue(EMDL_IMAGE_BEAMTILT_Y, tilt_y);
+					}
+				}
+				if (!MDin_has_tiltgroup && MDmics.containsLabel(EMDL_PARTICLE_BEAM_TILT_CLASS))
+				{
+					int tilt_class;
+					MDmics.getValue(EMDL_PARTICLE_BEAM_TILT_CLASS, tilt_class, imic);
+					MD.setValue(EMDL_PARTICLE_BEAM_TILT_CLASS, tilt_class);
+				}
+			}
+			if (MDmics.containsLabel(EMDL_MICROGRAPH_TILT_ANGLE) && (!MDin_has_mic_tilt_angle || keep_ctf_from_micrographs))
+			{
+				RFLOAT tilt_ang;
+				if (MDmics.getValue(EMDL_MICROGRAPH_TILT_ANGLE, tilt_ang, imic))
+					MD.setValue(EMDL_MICROGRAPH_TILT_ANGLE, tilt_ang);
+			}
+			if (MDmics.containsLabel(EMDL_MICROGRAPH_TILT_AXIS_DIRECTION) && (!MDin_has_mic_tilt_axis || keep_ctf_from_micrographs))
+			{
+				RFLOAT tilt_axis;
+				if (MDmics.getValue(EMDL_MICROGRAPH_TILT_AXIS_DIRECTION, tilt_axis, imic))
+					MD.setValue(EMDL_MICROGRAPH_TILT_AXIS_DIRECTION, tilt_axis);
+			}
+			if (MDmics.containsLabel(EMDL_MICROGRAPH_ICE_THICKNESS) && (!MDin_has_mic_ice_thickness || keep_ctf_from_micrographs))
+			{
+				RFLOAT ice_thick;
+				if (MDmics.getValue(EMDL_MICROGRAPH_ICE_THICKNESS, ice_thick, imic))
+					MD.setValue(EMDL_MICROGRAPH_ICE_THICKNESS, ice_thick);
+			}
+			if (do_premultiply_ctf && MD.containsLabel(EMDL_CTF_SCALEFACTOR))
+			{
+				RFLOAT sc = 1.0;
+				if (MD.getValue(EMDL_CTF_SCALEFACTOR, sc) && sc != 1.0)
+					MD.setValue(EMDL_CTF_SCALEFACTOR, static_cast<RFLOAT>(1.0));
+			}
+		}
+
+		if (output_is_2d_stack)
+			stack_writer.finalize();
+		return;
 	}
 
 	MultidimArray<Complex> FT;
@@ -4219,6 +5261,7 @@ void Preprocessing::runOperateOnInputFile()
 	}
 #endif
 
+	const int opt_mode = getPreprocessOptMode();
 	const FileName fn_out_mrcs = fn_operate_out.withoutExtension() + ".mrcs";
 	relion_io::MrcsBufferedStackWriter writer;
 	writer.open(
@@ -4228,18 +5271,16 @@ void Preprocessing::runOperateOnInputFile()
 	const size_t max_in_batch_bytes = 64ULL << 20;
 	const int batch_cap = std::max(1, std::min<int>(256, static_cast<int>(max_in_batch_bytes / std::max<size_t>(1, in_pix * sizeof(float)))));
 
-	std::vector<float> in_batch_f32(static_cast<size_t>(batch_cap) * in_pix);
-	std::vector<uint8_t> raw_scratch;
-	std::vector<unsigned char> out_batch(static_cast<size_t>(batch_cap) * out_slice_bytes);
-	std::vector<relion_io::MrcsBufferedStackWriter::SliceStats> batch_stats(batch_cap);
-	std::vector<int> batch_skip_norm(batch_cap, 0);
+	// Persistent FD cache for sequential MRCS reads (eliminates per-batch open/fstat/header-parse/close!)
+	MrcsFastReader::MrcsFdCache fd_cache(4);
 
-	// Per-thread aligned scratch
+	// Per-thread aligned scratch (including persistent final_buf - zero per-batch fftw_malloc/fftw_free!)
 	const int max_omp = std::max(1, nr_threads);
 	struct OpThreadWork
 	{
 		relion_fftw::AlignedBuffer<double> real_a;
 		relion_fftw::AlignedBuffer<double> real_b;
+		relion_fftw::AlignedBuffer<double> final_buf;
 		relion_fftw::AlignedBuffer<fftw_complex> ft_a;
 		relion_fftw::AlignedBuffer<fftw_complex> ft_b;
 	};
@@ -4249,6 +5290,7 @@ void Preprocessing::runOperateOnInputFile()
 	{
 		twork[t].real_a.ensure(max_real);
 		twork[t].real_b.ensure(max_real);
+		twork[t].final_buf.ensure(out_pix);
 		if (do_rescale)
 		{
 			twork[t].ft_a.ensure(static_cast<size_t>(in_ny) * static_cast<size_t>(in_nx / 2 + 1));
@@ -4256,22 +5298,195 @@ void Preprocessing::runOperateOnInputFile()
 		}
 	}
 
-	// Open fallback fImageHandler once if non-MRC
-	fImageHandler hFileFallback;
-	if (!use_fast_mrcs_in)
-		hFileFallback.openFile(fn_operate_in, WRITE_READONLY);
-
-	init_progress_bar(Nimg);
-	const long int barstep = XMIPP_MAX(1L, Nimg / 120);
-	long int next_bar = 0;
-
-	for (long int i0 = 0; i0 < Nimg; i0 += batch_cap)
+	auto computeBatchCpu = [&](
+		const float *in_f32,
+		int nb,
+		unsigned char *out_buf,
+		relion_io::MrcsBufferedStackWriter::SliceStats *out_stats,
+		int *out_skip_norm)
 	{
-		const int nb = static_cast<int>(std::min<long int>(batch_cap, Nimg - i0));
+		const int nt = std::min(max_omp, nb);
+		auto prepOneSlice = [&](int k, OpThreadWork &tw, double *dst_fp64)
+		{
+			double *cur = tw.real_a.data();
+			double *alt = tw.real_b.data();
+			const float *src = in_f32 + static_cast<size_t>(k) * in_pix;
+			for (size_t p = 0; p < in_pix; p++)
+				cur[p] = static_cast<double>(src[p]);
+			if (do_rescale)
+			{
+				rescaleAligned2D(cur, in_nx, tw.ft_a.data(), tw.ft_b.data(), alt, scale, plan_res_r2c, plan_res_c2r);
+				std::swap(cur, alt);
+			}
+			if (do_rewindow)
+			{
+				rewindow2D(cur, post_res_ny, post_res_nx,
+				           FIRST_XMIPP_INDEX(in_ny), FIRST_XMIPP_INDEX(in_nx),
+				           dst_fp64, window);
+			}
+			else if (dst_fp64 != cur)
+			{
+				std::memcpy(dst_fp64, cur, out_pix * sizeof(double));
+			}
+		};
 
-		// Read batch of float32 slices sequentially
+		if (!has_dust)
+		{
+			#pragma omp parallel num_threads(nt) if(nt > 1)
+			{
+				int tid = 0;
+#ifdef _OPENMP
+				tid = omp_get_thread_num();
+#endif
+				OpThreadWork &tw = twork[tid];
+				double *fbuf = tw.final_buf.data();
+				#pragma omp for schedule(dynamic, 4)
+				for (int k = 0; k < nb; k++)
+				{
+					prepOneSlice(k, tw, fbuf);
+					bool skip_n = false;
+					fusedPostOpsCircle2D(
+						fbuf, out_ny, out_nx, bg_geom,
+						do_normalise, do_ramp, do_invert_contrast, write_float16,
+						out_buf + static_cast<size_t>(k) * out_slice_bytes,
+						out_stats[k], skip_n);
+					out_skip_norm[k] = skip_n ? 1 : 0;
+				}
+			}
+		}
+		else
+		{
+			std::vector<double> fp64_batch(static_cast<size_t>(nb) * out_pix);
+			std::vector<double> init_avg(nb), init_std(nb);
+			std::vector<std::vector<int>> white_coords(nb), black_coords(nb);
+
+			#pragma omp parallel num_threads(nt) if(nt > 1)
+			{
+				int tid = 0;
+#ifdef _OPENMP
+				tid = omp_get_thread_num();
+#endif
+				OpThreadWork &tw = twork[tid];
+				#pragma omp for schedule(dynamic, 4)
+				for (int k = 0; k < nb; k++)
+				{
+					double *img = fp64_batch.data() + static_cast<size_t>(k) * out_pix;
+					prepOneSlice(k, tw, img);
+					double avg = 0.0, sd = 0.0;
+					computeBgAvgStddevCircle2D(img, bg_geom, avg, sd);
+					init_avg[k] = avg;
+					init_std[k] = sd;
+					const double w_thr = white_dust_stddev * sd;
+					const double b_thr = -black_dust_stddev * sd;
+					const bool do_w = (white_dust_stddev > 0.0);
+					const bool do_b = (black_dust_stddev > 0.0);
+					for (int idx = 0; idx < static_cast<int>(out_pix); idx++)
+					{
+						const double diff = img[idx] - avg;
+						if (do_w && diff > w_thr)
+							white_coords[k].push_back(idx);
+						else if (do_b && diff < b_thr)
+							black_coords[k].push_back(idx);
+					}
+				}
+			}
+
+			for (int k = 0; k < nb; k++)
+			{
+				double *img = fp64_batch.data() + static_cast<size_t>(k) * out_pix;
+				const double avg = init_avg[k];
+				const double sd = init_std[k];
+				const double b_thr = -black_dust_stddev * sd;
+				if (white_dust_stddev > 0.0)
+				{
+					for (int idx : white_coords[k])
+					{
+						const double nv = static_cast<double>(rnd_gaus(static_cast<float>(avg), static_cast<float>(sd)));
+						img[idx] = nv;
+						if (black_dust_stddev > 0.0 && (nv - avg) < b_thr)
+						{
+							auto it = std::lower_bound(black_coords[k].begin(), black_coords[k].end(), idx);
+							black_coords[k].insert(it, idx);
+						}
+					}
+				}
+				if (black_dust_stddev > 0.0)
+				{
+					for (int idx : black_coords[k])
+						img[idx] = static_cast<double>(rnd_gaus(static_cast<float>(avg), static_cast<float>(sd)));
+				}
+			}
+
+			#pragma omp parallel for num_threads(nt) schedule(dynamic, 4) if(nt > 1)
+			for (int k = 0; k < nb; k++)
+			{
+				bool skip_n = false;
+				fusedPostOpsCircle2D(
+					fp64_batch.data() + static_cast<size_t>(k) * out_pix,
+					out_ny, out_nx, bg_geom,
+					do_normalise, do_ramp, do_invert_contrast, write_float16,
+					out_buf + static_cast<size_t>(k) * out_slice_bytes,
+					out_stats[k], skip_n);
+				out_skip_norm[k] = skip_n ? 1 : 0;
+			}
+		}
+	};
+
+	auto computeBatch = [&](
+		const float *in_f32,
+		int nb,
+		unsigned char *out_buf,
+		relion_io::MrcsBufferedStackWriter::SliceStats *out_stats,
+		int *out_skip_norm)
+	{
+		bool done_on_gpu = false;
+#ifdef _CUDA_ENABLED
+		if (gpu_op.ctx != NULL)
+		{
+			std::vector<CudaPreprocess2DSliceStats> gstats(nb);
+			if (cudaPreprocess2DProcessOperateChunk(
+					gpu_op.ctx, in_f32, nb,
+					has_dust ? &rnd_gaus : NULL,
+					out_buf, gstats.data(), out_skip_norm))
+			{
+				for (int k = 0; k < nb; k++)
+				{
+					out_stats[k].min_val = gstats[k].min_val;
+					out_stats[k].max_val = gstats[k].max_val;
+					out_stats[k].sum_val = gstats[k].sum_val;
+					out_stats[k].sum2_val = gstats[k].sum2_val;
+					out_stats[k].slice_std = gstats[k].slice_std;
+				}
+				if (opt_mode == 2 && !has_dust)
+				{
+					std::vector<unsigned char> cpu_buf(static_cast<size_t>(nb) * out_slice_bytes);
+					std::vector<relion_io::MrcsBufferedStackWriter::SliceStats> cpu_stats(nb);
+					std::vector<int> cpu_skip(nb, 0);
+					computeBatchCpu(in_f32, nb, cpu_buf.data(), cpu_stats.data(), cpu_skip.data());
+					verifyGpuVsCpuChunkOutput(
+						"operate_on GPU vs CPU", nb, out_pix, write_float16,
+						out_buf, out_stats, out_skip_norm,
+						cpu_buf.data(), cpu_stats.data(), cpu_skip.data());
+				}
+				done_on_gpu = true;
+			}
+		}
+#endif
+		if (!done_on_gpu)
+			computeBatchCpu(in_f32, nb, out_buf, out_stats, out_skip_norm);
+	};
+
+	auto readBatchSlices = [&](
+		long int i0,
+		int nb,
+		bool &fast_flag,
+		fImageHandler &fallback_fh,
+		bool &fallback_opened,
+		std::vector<uint8_t> &raw_scratch,
+		float *dst_f32)
+	{
 		bool read_ok = false;
-		if (use_fast_mrcs_in)
+		if (fast_flag)
 		{
 			std::vector<MrcsFastReader::SliceRequest> reqs(nb);
 			for (int k = 0; k < nb; k++)
@@ -4285,194 +5500,365 @@ void Preprocessing::runOperateOnInputFile()
 				{
 					MrcsFastReader::decodeSlice<float>(
 						raw_ptr, in_pix, meta.mode, meta.swap,
-						in_batch_f32.data() + dst_idx * in_pix);
+						dst_f32 + dst_idx * in_pix);
 					return true;
-				});
+				},
+				/*advise_dontneed=*/false,
+				/*max_coalesce_bytes=*/(8ULL << 20),
+				&fd_cache);
 		}
 		if (!read_ok)
 		{
-			if (use_fast_mrcs_in)
+			if (fast_flag)
+				fast_flag = false;
+			if (!fallback_opened)
 			{
-				use_fast_mrcs_in = false;
-				hFileFallback.openFile(fn_operate_in, WRITE_READONLY);
+				fallback_fh.openFile(fn_operate_in, WRITE_READONLY);
+				fallback_opened = true;
 			}
 			Image<float> If;
 			for (int k = 0; k < nb; k++)
 			{
 				If.clear();
-				if (hFileFallback.isTiff || hFileFallback.fimg == NULL)
+				if (fallback_fh.isTiff || fallback_fh.fimg == NULL)
 					If.read(fn_operate_in, true, i0 + k);
 				else
-					If.readFromOpenFile(fn_operate_in, hFileFallback, i0 + k);
-				std::memcpy(in_batch_f32.data() + static_cast<size_t>(k) * in_pix,
+					If.readFromOpenFile(fn_operate_in, fallback_fh, i0 + k);
+				std::memcpy(dst_f32 + static_cast<size_t>(k) * in_pix,
 				            MULTIDIM_ARRAY(If()), in_pix * sizeof(float));
 			}
 		}
+	};
 
-		bool done_on_gpu = false;
-#ifdef _CUDA_ENABLED
-		if (gpu_op.ctx != NULL)
+	init_progress_bar(Nimg);
+	const long int barstep = XMIPP_MAX(1L, Nimg / 120);
+	long int next_bar = 0;
+
+	// P4: Async 3-stage pipeline (Reader -> Compute -> Writer) with persistent MrcsFdCache for --operate_on
+	if (opt_mode >= 1 && Nimg > batch_cap)
+	{
+		struct OpReadSlot
 		{
-			std::vector<CudaPreprocess2DSliceStats> gstats(nb);
-			if (cudaPreprocess2DProcessOperateChunk(
-					gpu_op.ctx, in_batch_f32.data(), nb,
-					has_dust ? &rnd_gaus : NULL,
-					out_batch.data(), gstats.data(), batch_skip_norm.data()))
+			long int i0 = 0;
+			int nb = 0;
+			std::vector<float> in_f32;
+			std::exception_ptr err = nullptr;
+		};
+
+		struct OpWriteSlot
+		{
+			long int i0 = 0;
+			int nb = 0;
+			std::vector<unsigned char> out_bytes;
+			std::vector<relion_io::MrcsBufferedStackWriter::SliceStats> stats;
+			std::vector<int> skip_norm;
+		};
+
+		const int q_cap = 2;
+
+		struct OpAsyncPipe3Stage
+		{
+			std::atomic<bool> cancel{false};
+
+			std::mutex rq_mtx;
+			std::condition_variable rq_cv;
+			std::deque<OpReadSlot> rq;
+			std::vector<std::vector<float>> rq_free;
+			bool rq_done = false;
+			std::thread reader_thr;
+
+			std::mutex wq_mtx;
+			std::condition_variable wq_cv;
+			std::deque<OpWriteSlot> wq;
+			std::vector<std::vector<unsigned char>> wq_free;
+			bool wq_closed = false;
+			std::thread writer_thr;
+			std::mutex werr_mtx;
+			std::exception_ptr writer_err = nullptr;
+
+			void shutdownAndJoin()
 			{
-				for (int k = 0; k < nb; k++)
+				cancel.store(true, std::memory_order_release);
 				{
-					batch_stats[k].min_val = gstats[k].min_val;
-					batch_stats[k].max_val = gstats[k].max_val;
-					batch_stats[k].sum_val = gstats[k].sum_val;
-					batch_stats[k].sum2_val = gstats[k].sum2_val;
-					batch_stats[k].slice_std = gstats[k].slice_std;
+					std::lock_guard<std::mutex> lk(rq_mtx);
+					rq_done = true;
 				}
-				done_on_gpu = true;
+				rq_cv.notify_all();
+				{
+					std::lock_guard<std::mutex> lk(wq_mtx);
+					wq_closed = true;
+				}
+				wq_cv.notify_all();
+				if (reader_thr.joinable()) reader_thr.join();
+				if (writer_thr.joinable()) writer_thr.join();
 			}
-		}
-#endif
 
-		if (!done_on_gpu)
-		{
-			const int nt = std::min(max_omp, nb);
-			auto prepOneSlice = [&](int k, OpThreadWork &tw, double *dst_fp64)
+			void finishAndJoin()
 			{
-				double *cur = tw.real_a.data();
-				double *alt = tw.real_b.data();
-				const float *src = in_batch_f32.data() + static_cast<size_t>(k) * in_pix;
-				for (size_t p = 0; p < in_pix; p++)
-					cur[p] = static_cast<double>(src[p]);
-				if (do_rescale)
+				if (writer_thr.joinable())
 				{
-					rescaleAligned2D(cur, in_nx, tw.ft_a.data(), tw.ft_b.data(), alt, scale, plan_res_r2c, plan_res_c2r);
-					std::swap(cur, alt);
+					{
+						std::lock_guard<std::mutex> lk(wq_mtx);
+						wq_closed = true;
+					}
+					wq_cv.notify_all();
+					writer_thr.join();
 				}
-				if (do_rewindow)
+				if (reader_thr.joinable())
 				{
-					rewindow2D(cur, post_res_ny, post_res_nx,
-					           FIRST_XMIPP_INDEX(in_ny), FIRST_XMIPP_INDEX(in_nx),
-					           dst_fp64, window);
+					cancel.store(true, std::memory_order_release);
+					rq_cv.notify_all();
+					reader_thr.join();
 				}
-				else if (dst_fp64 != cur)
-				{
-					std::memcpy(dst_fp64, cur, out_pix * sizeof(double));
-				}
-			};
+			}
 
-			if (!has_dust)
+			void checkWriterError()
 			{
-				#pragma omp parallel num_threads(nt) if(nt > 1)
+				std::lock_guard<std::mutex> lk(werr_mtx);
+				if (writer_err)
 				{
-					int tid = 0;
+					std::exception_ptr e = writer_err;
+					writer_err = nullptr;
+					std::rethrow_exception(e);
+				}
+			}
+
+			~OpAsyncPipe3Stage() { shutdownAndJoin(); }
+		} op_pipe;
+
+		// Stage 1: Async sequential batch reader with persistent MrcsFdCache
+		op_pipe.reader_thr = std::thread([&]() {
 #ifdef _OPENMP
-					tid = omp_get_thread_num();
+			omp_set_num_threads(1);
 #endif
-					OpThreadWork &tw = twork[tid];
-					relion_fftw::AlignedBuffer<double> final_buf;
-					final_buf.ensure(out_pix);
-					#pragma omp for schedule(dynamic, 4)
-					for (int k = 0; k < nb; k++)
-					{
-						prepOneSlice(k, tw, final_buf.data());
-						bool skip_n = false;
-						fusedPostOpsCircle2D(
-							final_buf.data(), out_ny, out_nx, bg_geom,
-							do_normalise, do_ramp, do_invert_contrast, write_float16,
-							out_batch.data() + static_cast<size_t>(k) * out_slice_bytes,
-							batch_stats[k], skip_n);
-						batch_skip_norm[k] = skip_n ? 1 : 0;
-					}
-				}
-			}
-			else
+			bool r_fast = use_fast_mrcs_in;
+			fImageHandler r_fallback_fh;
+			bool r_fallback_opened = false;
+			std::vector<uint8_t> r_raw_scratch;
+
+			for (long int i0 = 0; i0 < Nimg; i0 += batch_cap)
 			{
-				std::vector<double> fp64_batch(static_cast<size_t>(nb) * out_pix);
-				std::vector<double> init_avg(nb), init_std(nb);
-				std::vector<std::vector<int>> white_coords(nb), black_coords(nb);
+				if (op_pipe.cancel.load(std::memory_order_acquire))
+					break;
+				const int nb = static_cast<int>(std::min<long int>(batch_cap, Nimg - i0));
+				OpReadSlot rs;
+				rs.i0 = i0;
+				rs.nb = nb;
 
-				#pragma omp parallel num_threads(nt) if(nt > 1)
+				// Acquire recycled float32 buffer (or allocate up to q_cap + 1 total)
 				{
-					int tid = 0;
+					std::unique_lock<std::mutex> lk(op_pipe.rq_mtx);
+					op_pipe.rq_cv.wait(lk, [&]() {
+						return static_cast<int>(op_pipe.rq.size()) < q_cap || op_pipe.cancel.load(std::memory_order_acquire);
+					});
+					if (op_pipe.cancel.load(std::memory_order_acquire))
+						break;
+					if (!op_pipe.rq_free.empty())
+					{
+						rs.in_f32 = std::move(op_pipe.rq_free.back());
+						op_pipe.rq_free.pop_back();
+					}
+				}
+				const size_t need = static_cast<size_t>(nb) * in_pix;
+				if (rs.in_f32.size() < need)
+					rs.in_f32.resize(static_cast<size_t>(batch_cap) * in_pix);
+
+				try
+				{
+					readBatchSlices(i0, nb, r_fast, r_fallback_fh, r_fallback_opened, r_raw_scratch, rs.in_f32.data());
+				}
+				catch (...)
+				{
+					rs.err = std::current_exception();
+				}
+
+				{
+					std::lock_guard<std::mutex> lk(op_pipe.rq_mtx);
+					op_pipe.rq.push_back(std::move(rs));
+				}
+				op_pipe.rq_cv.notify_all();
+				if (op_pipe.cancel.load(std::memory_order_acquire))
+					break;
+			}
+			{
+				std::lock_guard<std::mutex> lk(op_pipe.rq_mtx);
+				op_pipe.rq_done = true;
+			}
+			op_pipe.rq_cv.notify_all();
+		});
+
+		// Stage 3: Async stack writer
+		op_pipe.writer_thr = std::thread([&]() {
 #ifdef _OPENMP
-					tid = omp_get_thread_num();
+			omp_set_num_threads(1);
 #endif
-					OpThreadWork &tw = twork[tid];
-					#pragma omp for schedule(dynamic, 4)
-					for (int k = 0; k < nb; k++)
-					{
-						double *img = fp64_batch.data() + static_cast<size_t>(k) * out_pix;
-						prepOneSlice(k, tw, img);
-						double avg = 0.0, sd = 0.0;
-						computeBgAvgStddevCircle2D(img, bg_geom, avg, sd);
-						init_avg[k] = avg;
-						init_std[k] = sd;
-						const double w_thr = white_dust_stddev * sd;
-						const double b_thr = -black_dust_stddev * sd;
-						const bool do_w = (white_dust_stddev > 0.0);
-						const bool do_b = (black_dust_stddev > 0.0);
-						for (int idx = 0; idx < static_cast<int>(out_pix); idx++)
-						{
-							const double diff = img[idx] - avg;
-							if (do_w && diff > w_thr)
-								white_coords[k].push_back(idx);
-							else if (do_b && diff < b_thr)
-								black_coords[k].push_back(idx);
-						}
-					}
-				}
-
-				for (int k = 0; k < nb; k++)
+			try
+			{
+				while (true)
 				{
-					double *img = fp64_batch.data() + static_cast<size_t>(k) * out_pix;
-					const double avg = init_avg[k];
-					const double sd = init_std[k];
-					const double b_thr = -black_dust_stddev * sd;
-					if (white_dust_stddev > 0.0)
+					OpWriteSlot ws;
 					{
-						for (int idx : white_coords[k])
+						std::unique_lock<std::mutex> lk(op_pipe.wq_mtx);
+						op_pipe.wq_cv.wait(lk, [&]() {
+							return !op_pipe.wq.empty() || op_pipe.wq_closed || op_pipe.cancel.load(std::memory_order_acquire);
+						});
+						if (op_pipe.cancel.load(std::memory_order_acquire))
+							break;
+						if (op_pipe.wq.empty())
 						{
-							const double nv = static_cast<double>(rnd_gaus(static_cast<float>(avg), static_cast<float>(sd)));
-							img[idx] = nv;
-							if (black_dust_stddev > 0.0 && (nv - avg) < b_thr)
-							{
-								auto it = std::lower_bound(black_coords[k].begin(), black_coords[k].end(), idx);
-								black_coords[k].insert(it, idx);
-							}
+							if (op_pipe.wq_closed) break;
+							continue;
 						}
+						ws = std::move(op_pipe.wq.front());
+						op_pipe.wq.pop_front();
 					}
-					if (black_dust_stddev > 0.0)
-					{
-						for (int idx : black_coords[k])
-							img[idx] = static_cast<double>(rnd_gaus(static_cast<float>(avg), static_cast<float>(sd)));
-					}
-				}
+					op_pipe.wq_cv.notify_all();
 
-				#pragma omp parallel for num_threads(nt) schedule(dynamic, 4) if(nt > 1)
-				for (int k = 0; k < nb; k++)
-				{
-					bool skip_n = false;
-					fusedPostOpsCircle2D(
-						fp64_batch.data() + static_cast<size_t>(k) * out_pix,
-						out_ny, out_nx, bg_geom,
-						do_normalise, do_ramp, do_invert_contrast, write_float16,
-						out_batch.data() + static_cast<size_t>(k) * out_slice_bytes,
-						batch_stats[k], skip_n);
-					batch_skip_norm[k] = skip_n ? 1 : 0;
+					for (int k = 0; k < ws.nb; k++)
+					{
+						if (ws.skip_norm[k])
+							std::cerr << " WARNING! Stddev of image " << fn_operate_in << " is zero! Skipping normalisation..." << std::endl;
+						writer.appendPreconvertedSlice(ws.out_bytes.data() + static_cast<size_t>(k) * out_slice_bytes, ws.stats[k]);
+					}
+
+					{
+						std::lock_guard<std::mutex> lk(op_pipe.wq_mtx);
+						if (op_pipe.wq_free.size() < 3)
+							op_pipe.wq_free.push_back(std::move(ws.out_bytes));
+					}
+					op_pipe.wq_cv.notify_all();
 				}
+			}
+			catch (...)
+			{
+				{
+					std::lock_guard<std::mutex> lk(op_pipe.werr_mtx);
+					if (!op_pipe.writer_err) op_pipe.writer_err = std::current_exception();
+				}
+				op_pipe.cancel.store(true, std::memory_order_release);
+				op_pipe.rq_cv.notify_all();
+				op_pipe.wq_cv.notify_all();
+			}
+		});
+
+		// Stage 2: Main GPU/CPU compute loop
+		while (true)
+		{
+			if (pipeline_control_check_abort_job())
+			{
+				op_pipe.shutdownAndJoin();
+				abortJob(RELION_EXIT_ABORTED);
+			}
+			op_pipe.checkWriterError();
+			OpReadSlot rs;
+			{
+				std::unique_lock<std::mutex> lk(op_pipe.rq_mtx);
+				op_pipe.rq_cv.wait(lk, [&]() {
+					return !op_pipe.rq.empty() || op_pipe.rq_done || op_pipe.cancel.load(std::memory_order_acquire);
+				});
+				op_pipe.checkWriterError();
+				if (op_pipe.rq.empty())
+					break;
+				rs = std::move(op_pipe.rq.front());
+				op_pipe.rq.pop_front();
+			}
+			op_pipe.rq_cv.notify_all();
+
+			if (rs.err)
+			{
+				op_pipe.shutdownAndJoin();
+				std::rethrow_exception(rs.err);
+			}
+
+			OpWriteSlot ws;
+			ws.i0 = rs.i0;
+			ws.nb = rs.nb;
+			ws.stats.resize(static_cast<size_t>(rs.nb));
+			ws.skip_norm.assign(static_cast<size_t>(rs.nb), 0);
+			{
+				std::unique_lock<std::mutex> lk(op_pipe.wq_mtx);
+				op_pipe.wq_cv.wait(lk, [&]() {
+					return static_cast<int>(op_pipe.wq.size()) < q_cap || op_pipe.cancel.load(std::memory_order_acquire);
+				});
+				if (!op_pipe.wq_free.empty())
+				{
+					ws.out_bytes = std::move(op_pipe.wq_free.back());
+					op_pipe.wq_free.pop_back();
+				}
+			}
+			op_pipe.checkWriterError();
+			const size_t need_out = static_cast<size_t>(rs.nb) * out_slice_bytes;
+			if (ws.out_bytes.size() < need_out)
+				ws.out_bytes.resize(static_cast<size_t>(batch_cap) * out_slice_bytes);
+
+			computeBatch(rs.in_f32.data(), rs.nb, ws.out_bytes.data(), ws.stats.data(), ws.skip_norm.data());
+
+			// Recycle input buffer back to reader
+			{
+				std::lock_guard<std::mutex> lk(op_pipe.rq_mtx);
+				if (op_pipe.rq_free.size() < 3)
+					op_pipe.rq_free.push_back(std::move(rs.in_f32));
+			}
+			op_pipe.rq_cv.notify_all();
+
+			const long int done_after = rs.i0 + rs.nb;
+			{
+				std::lock_guard<std::mutex> lk(op_pipe.wq_mtx);
+				op_pipe.wq.push_back(std::move(ws));
+			}
+			op_pipe.wq_cv.notify_all();
+
+			if (done_after >= next_bar)
+			{
+				const long int disp = (Nimg > 1) ? XMIPP_MIN(done_after, Nimg - 1) : done_after;
+				progress_bar(disp);
+				while (next_bar <= done_after) next_bar += barstep;
 			}
 		}
 
-		for (int k = 0; k < nb; k++)
+		op_pipe.finishAndJoin();
+		op_pipe.checkWriterError();
+	}
+	else
+	{
+		// Synchronous fallback (single batch or RELION_PREPROCESS_OPT=0), still using persistent MrcsFdCache + final_buf
+		std::vector<float> in_batch_f32(static_cast<size_t>(batch_cap) * in_pix);
+		std::vector<uint8_t> raw_scratch;
+		std::vector<unsigned char> out_batch(static_cast<size_t>(batch_cap) * out_slice_bytes);
+		std::vector<relion_io::MrcsBufferedStackWriter::SliceStats> batch_stats(batch_cap);
+		std::vector<int> batch_skip_norm(batch_cap, 0);
+
+		fImageHandler hFileFallback;
+		bool fallback_opened = false;
+		if (!use_fast_mrcs_in)
 		{
-			if (batch_skip_norm[k])
-				std::cerr << " WARNING! Stddev of image " << fn_operate_in << " is zero! Skipping normalisation..." << std::endl;
-			writer.appendPreconvertedSlice(out_batch.data() + static_cast<size_t>(k) * out_slice_bytes, batch_stats[k]);
+			hFileFallback.openFile(fn_operate_in, WRITE_READONLY);
+			fallback_opened = true;
 		}
 
-		if (i0 + nb >= next_bar)
+		for (long int i0 = 0; i0 < Nimg; i0 += batch_cap)
 		{
-			progress_bar(i0 + nb);
-			while (next_bar <= i0 + nb) next_bar += barstep;
+			if (pipeline_control_check_abort_job())
+			{
+				abortJob(RELION_EXIT_ABORTED);
+			}
+			const int nb = static_cast<int>(std::min<long int>(batch_cap, Nimg - i0));
+			readBatchSlices(i0, nb, use_fast_mrcs_in, hFileFallback, fallback_opened, raw_scratch, in_batch_f32.data());
+			computeBatch(in_batch_f32.data(), nb, out_batch.data(), batch_stats.data(), batch_skip_norm.data());
+
+			for (int k = 0; k < nb; k++)
+			{
+				if (batch_skip_norm[k])
+					std::cerr << " WARNING! Stddev of image " << fn_operate_in << " is zero! Skipping normalisation..." << std::endl;
+				writer.appendPreconvertedSlice(out_batch.data() + static_cast<size_t>(k) * out_slice_bytes, batch_stats[k]);
+			}
+
+			if (i0 + nb >= next_bar)
+			{
+				const long int disp = (Nimg > 1) ? XMIPP_MIN(i0 + nb, Nimg - 1) : (i0 + nb);
+				progress_bar(disp);
+				while (next_bar <= i0 + nb) next_bar += barstep;
+			}
 		}
 	}
 

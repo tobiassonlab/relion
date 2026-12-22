@@ -52,6 +52,10 @@ public:
     FileName cached_fsc_mask_fn;
     MultidimArray<RFLOAT> cached_fsc_mask;
 
+    // Hardware-adaptive MPI metadata (queried once across local node / followers)
+    int mpi_max_follower_gpu_thr = 0;
+    int mpi_local_node_ranks = 0;
+
 	/** Destructor, calls MPI_Finalize */
     ~MlOptimiserMpi()
     {

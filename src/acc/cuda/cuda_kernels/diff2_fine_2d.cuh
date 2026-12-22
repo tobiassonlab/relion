@@ -1121,11 +1121,9 @@ cuda_kernel_wavg_2d_multi(
 		__syncthreads();
 
 		const int nsig = s_nsig;
-		if (nsig == 0)
-			continue;
 		const XFLOAT sum_w = s_sum_w;
 
-		if (pix_active)
+		if (nsig > 0 && pix_active)
 		{
 			const XFLOAT xp = s_eul[0] * (XFLOAT)x + s_eul[1] * (XFLOAT)y;
 			const XFLOAT yp = s_eul[2] * (XFLOAT)x + s_eul[3] * (XFLOAT)y;

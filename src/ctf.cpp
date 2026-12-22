@@ -48,11 +48,15 @@
 #include "src/metadata_table.h"
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/jaz/gravis/t2Matrix.h>
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <utility>
+#include <vector>
 
 using namespace gravis;
 
@@ -171,6 +175,133 @@ private:
 	std::mutex mtx_;
 	std::map<std::pair<int, int>, PlanPair> plans_;
 };
+
+// CPU-SA3: Thread-safe precomputed (-0.5 / d0(u^2)) LUT cache for CTF::getFftwImage dose damping.
+// Eliminates per-pixel pow(u2, -0.8325) across STA Mode A tilt series.
+struct CtfDoseDampLutKey
+{
+	int rydim;
+	int rxdim;
+	int orixdim;
+	int oriydim;
+	int y_cutoff; // (rydim/2 + 1) for hasEvenZernike, rxdim for standard FFTW indexing
+	uint64_t angpix_bits;
+
+	bool operator<(const CtfDoseDampLutKey &o) const
+	{
+		if (rydim != o.rydim) return rydim < o.rydim;
+		if (rxdim != o.rxdim) return rxdim < o.rxdim;
+		if (orixdim != o.orixdim) return orixdim < o.orixdim;
+		if (oriydim != o.oriydim) return oriydim < o.oriydim;
+		if (y_cutoff != o.y_cutoff) return y_cutoff < o.y_cutoff;
+		return angpix_bits < o.angpix_bits;
+	}
+	bool operator==(const CtfDoseDampLutKey &o) const
+	{
+		return rydim == o.rydim && rxdim == o.rxdim &&
+		       orixdim == o.orixdim && oriydim == o.oriydim &&
+		       y_cutoff == o.y_cutoff && angpix_bits == o.angpix_bits;
+	}
+};
+
+class CtfDoseDampLutCache
+{
+public:
+	static CtfDoseDampLutCache &instance()
+	{
+		static CtfDoseDampLutCache *cache = new CtfDoseDampLutCache();
+		return *cache;
+	}
+
+	std::shared_ptr<const std::vector<RFLOAT> > getOrBuild(
+			int rydim, int rxdim, int orixdim, int oriydim, int y_cutoff, RFLOAT angpix)
+	{
+		uint64_t ap_bits = 0;
+		const double ap_d = (double)angpix;
+		std::memcpy(&ap_bits, &ap_d, sizeof(uint64_t));
+		const CtfDoseDampLutKey key{rydim, rxdim, orixdim, oriydim, y_cutoff, ap_bits};
+
+		// Fast lock-free thread-local 1-entry hot cache
+		thread_local bool tl_valid = false;
+		thread_local CtfDoseDampLutKey tl_key{};
+		thread_local std::shared_ptr<const std::vector<RFLOAT> > tl_val;
+		if (tl_valid && tl_key == key && tl_val)
+			return tl_val;
+
+		{
+			std::lock_guard<std::mutex> lock(mtx_);
+			auto it = cache_.find(key);
+			if (it != cache_.end())
+			{
+				tl_valid = true;
+				tl_key = key;
+				tl_val = it->second;
+				return it->second;
+			}
+		}
+
+		// Build outside mutex so concurrent threads do not stall on cache miss
+		const RFLOAT inv_xs = (RFLOAT)1.0 / ((RFLOAT)orixdim * angpix);
+		const RFLOAT inv_ys = (RFLOAT)1.0 / ((RFLOAT)oriydim * angpix);
+		auto lut = std::make_shared<std::vector<RFLOAT> >((size_t)rydim * (size_t)rxdim);
+		RFLOAT *dst = lut->data();
+		for (int i = 0; i < rydim; i++)
+		{
+			const RFLOAT y = (i < y_cutoff) ? ((RFLOAT)i * inv_ys) : ((RFLOAT)(i - rydim) * inv_ys);
+			const RFLOAT y2 = y * y;
+			RFLOAT *row = dst + (size_t)i * (size_t)rxdim;
+			for (int j = 0; j < rxdim; j++)
+			{
+				const RFLOAT x = (RFLOAT)j * inv_xs;
+				const RFLOAT u2 = x * x + y2;
+				if (u2 > (RFLOAT)0.0)
+				{
+					const RFLOAT d0 = (RFLOAT)0.245 * pow(u2, (RFLOAT)-0.8325) + (RFLOAT)2.81;
+					row[j] = (RFLOAT)-0.5 / d0;
+				}
+				else
+				{
+					row[j] = (RFLOAT)0.0;
+				}
+			}
+		}
+
+		std::shared_ptr<const std::vector<RFLOAT> > res = lut;
+		{
+			std::lock_guard<std::mutex> lock(mtx_);
+			if (cache_.size() >= 32)
+				cache_.clear();
+			auto ins = cache_.emplace(key, res);
+			res = ins.first->second;
+		}
+		tl_valid = true;
+		tl_key = key;
+		tl_val = res;
+		return res;
+	}
+
+	size_t size() const
+	{
+		std::lock_guard<std::mutex> lock(mtx_);
+		return cache_.size();
+	}
+
+private:
+	mutable std::mutex mtx_;
+	std::map<CtfDoseDampLutKey, std::shared_ptr<const std::vector<RFLOAT> > > cache_;
+};
+
+inline int ctfPrepMode()
+{
+	const char *sp = std::getenv("RELION_STOCK_PARITY");
+	if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
+		return 0;
+	const char *p = std::getenv("RELION_CPU_SKIP_ALIGN_PREP");
+	if (p == nullptr || p[0] == '\0')
+		return 1;
+	const int m = std::atoi(p);
+	return (m < 0) ? 0 : ((m > 2) ? 2 : m);
+}
 
 CtfPadPlanCache &getCtfPadPlanCache()
 {
@@ -735,11 +866,22 @@ void CTF::getFftwImage(MultidimArray<RFLOAT> &result, int orixdim, int oriydim, 
 			}
 			else
 			{
+				const int prep_m = ctfPrepMode();
+				std::shared_ptr<const std::vector<RFLOAT> > dose_lut;
+				const RFLOAT *dose_lut_p = nullptr;
+				if (apply_dose_damp && !hasMag && prep_m > 0)
+				{
+					dose_lut = CtfDoseDampLutCache::instance().getOrBuild(
+						rydim, rxdim, orixdim, oriydim, half_y + 1, angpix);
+					dose_lut_p = dose_lut->data();
+				}
+
 				for (int y1 = 0; y1 < rydim; y1++)
 				{
 					const RFLOAT y_raw = (y1 <= half_y) ? (y1 * inv_ys) : ((y1 - rydim) * inv_ys);
 					const int y0 = (y1 <= half_y) ? y1 : (gammaOffset.ydim + y1 - rydim);
 					RFLOAT* out_row = &DIRECT_A2D_ELEM(result, y1, 0);
+					const RFLOAT *lut_row = (dose_lut_p != nullptr) ? (dose_lut_p + (size_t)y1 * (size_t)rxdim) : nullptr;
 					for (int x1 = 0; x1 < rxdim; x1++)
 					{
 						RFLOAT x = x1 * inv_xs;
@@ -760,8 +902,29 @@ void CTF::getFftwImage(MultidimArray<RFLOAT> &result, int orixdim, int oriydim, 
 							retval = -sin(gamma);
 						if (apply_dose_damp)
 						{
-							RFLOAT d0 = 0.245 * pow(u2, -0.8325) + 2.81;
-							retval *= exp(-0.5 * dose / d0);
+							if (lut_row != nullptr)
+							{
+								const RFLOAT damp_lut = exp(dose * lut_row[x1]);
+								if (prep_m == 2)
+								{
+									const RFLOAT d0_ref = 0.245 * pow(u2, -0.8325) + 2.81;
+									const RFLOAT damp_ref = exp(-0.5 * dose / d0_ref);
+									const double diff = std::fabs((double)damp_lut - (double)damp_ref);
+#ifdef RELION_SINGLE_PRECISION
+									const double tol = 1e-5;
+#else
+									const double tol = 1e-12;
+#endif
+									if (!std::isfinite((double)damp_lut) || diff > tol)
+										REPORT_ERROR("RELION_CPU_SKIP_ALIGN_PREP=2 self-check FAILED: CTF dose-damp LUT mismatch");
+								}
+								retval *= damp_lut;
+							}
+							else
+							{
+								RFLOAT d0 = 0.245 * pow(u2, -0.8325) + 2.81;
+								retval *= exp(-0.5 * dose / d0);
+							}
 						}
 						else if (apply_bfac_damp)
 						{
@@ -807,11 +970,22 @@ void CTF::getFftwImage(MultidimArray<RFLOAT> &result, int orixdim, int oriydim, 
 			}
 			else
 			{
+				const int prep_m = ctfPrepMode();
+				std::shared_ptr<const std::vector<RFLOAT> > dose_lut;
+				const RFLOAT *dose_lut_p = nullptr;
+				if (apply_dose_damp && !hasMag && prep_m > 0)
+				{
+					dose_lut = CtfDoseDampLutCache::instance().getOrBuild(
+						(int)rydim, (int)rxdim, orixdim, oriydim, (int)rxdim, angpix);
+					dose_lut_p = dose_lut->data();
+				}
+
 				for (long int i = 0; i < rydim; i++)
 				{
 					const long int ip = (i < rxdim) ? i : (i - rydim);
 					const RFLOAT y_raw = (RFLOAT)ip * inv_ys;
 					RFLOAT* out_row = &DIRECT_A2D_ELEM(result, i, 0);
+					const RFLOAT *lut_row = (dose_lut_p != nullptr) ? (dose_lut_p + (size_t)i * (size_t)rxdim) : nullptr;
 					for (long int j = 0; j < rxdim; j++)
 					{
 						RFLOAT x = (RFLOAT)j * inv_xs;
@@ -832,8 +1006,29 @@ void CTF::getFftwImage(MultidimArray<RFLOAT> &result, int orixdim, int oriydim, 
 							retval = -sin(gamma);
 						if (apply_dose_damp)
 						{
-							RFLOAT d0 = 0.245 * pow(u2, -0.8325) + 2.81;
-							retval *= exp(-0.5 * dose / d0);
+							if (lut_row != nullptr)
+							{
+								const RFLOAT damp_lut = exp(dose * lut_row[j]);
+								if (prep_m == 2)
+								{
+									const RFLOAT d0_ref = 0.245 * pow(u2, -0.8325) + 2.81;
+									const RFLOAT damp_ref = exp(-0.5 * dose / d0_ref);
+									const double diff = std::fabs((double)damp_lut - (double)damp_ref);
+#ifdef RELION_SINGLE_PRECISION
+									const double tol = 1e-5;
+#else
+									const double tol = 1e-12;
+#endif
+									if (!std::isfinite((double)damp_lut) || diff > tol)
+										REPORT_ERROR("RELION_CPU_SKIP_ALIGN_PREP=2 self-check FAILED: CTF dose-damp LUT mismatch");
+								}
+								retval *= damp_lut;
+							}
+							else
+							{
+								RFLOAT d0 = 0.245 * pow(u2, -0.8325) + 2.81;
+								retval *= exp(-0.5 * dose / d0);
+							}
 						}
 						else if (apply_bfac_damp)
 						{
@@ -1153,4 +1348,9 @@ void CTF::setDefocusMatrix(double axx, double axy, double ayy)
 	Axx = axx;
 	Axy = axy;
 	Ayy = ayy;
+}
+
+size_t CTF::getDoseDampLutCacheSize()
+{
+	return CtfDoseDampLutCache::instance().size();
 }

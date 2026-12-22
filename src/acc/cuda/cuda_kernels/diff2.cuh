@@ -14,6 +14,7 @@
 #include "src/acc/acc_projector.h"
 #include "src/acc/acc_projectorkernel_impl.h"
 #include "src/acc/cuda/cuda_settings.h"
+#include "src/acc/cuda/architecture_policy.h"
 #include "src/acc/cuda/cuda_kernels/cuda_device_utils.cuh"
 #ifdef _CUDA_ENABLED
 #include "src/acc/cuda/custom_allocator.cuh"
@@ -41,7 +42,9 @@ __global__ void cuda_kernel_diff2_coarse(
 		XFLOAT *g_corr,
 		XFLOAT *g_diff2s,
 		int translation_num,
-		int image_size
+		int image_size,
+		const unsigned * __restrict__ g_active_idx = nullptr,
+		int active_num = 0
 		)
 {
 	const int tid = threadIdx.x;
@@ -91,16 +94,18 @@ __global__ void cuda_kernel_diff2_coarse(
 
 	const int p_local = tid / prefetch_fraction;
 	const int p_lane  = tid % prefetch_fraction;
+	const int n_pix = (DATA3D && g_active_idx != nullptr) ? active_num : image_size;
 
-	// Step through data up to image_size (skip trailing empty sub-passes)
-	for (int init_pixel = 0; init_pixel < image_size; init_pixel += PREFETCH_PIXELS)
+	// Step through data up to n_pix (skip trailing empty sub-passes)
+	for (int init_pixel = 0; init_pixel < n_pix; init_pixel += PREFETCH_PIXELS)
 	{
 		__syncthreads();
 
 		// Prefetch block-fraction-wise reference projections and cache (x, y[, z]) once
-		const int pix = init_pixel + p_local;
-		if (pix < image_size)
+		const int slot = init_pixel + p_local;
+		if (slot < n_pix)
 		{
+			const int pix = (DATA3D && g_active_idx != nullptr) ? (int)__ldg(&g_active_idx[slot]) : slot;
 			int x, y, z = 0;
 			if (DATA3D)
 			{
@@ -168,11 +173,12 @@ __global__ void cuda_kernel_diff2_coarse(
 
 		// Prefetch block-wise particle data
 		const int block_offset = init_pixel % block_sz;
-		if (block_offset == 0 && init_pixel + tid < image_size)
+		if (block_offset == 0 && init_pixel + tid < n_pix)
 		{
-			s_real[tid] = g_real[init_pixel + tid];
-			s_imag[tid] = g_imag[init_pixel + tid];
-			s_corr[tid] = g_corr[init_pixel + tid] * (XFLOAT)0.5;
+			const int pix_d = (DATA3D && g_active_idx != nullptr) ? (int)__ldg(&g_active_idx[init_pixel + tid]) : (init_pixel + tid);
+			s_real[tid] = g_real[pix_d];
+			s_imag[tid] = g_imag[pix_d];
+			s_corr[tid] = g_corr[pix_d] * (XFLOAT)0.5;
 		}
 
 		__syncthreads();
@@ -181,7 +187,7 @@ __global__ void cuda_kernel_diff2_coarse(
 		{
 			for (int i = group_id; i < PREFETCH_PIXELS; i += num_groups)
 			{
-				if ((init_pixel + i) >= image_size) break;
+				if ((init_pixel + i) >= n_pix) break;
 
 				const int x = (int)s_x[i];
 				const int y = (int)s_y[i];
@@ -277,7 +283,9 @@ __global__ void cuda_kernel_diff2_fine(
 		unsigned long *d_rot_idx,
 		unsigned long *d_trans_idx,
 		unsigned long *d_job_idx,
-		unsigned long *d_job_num
+		unsigned long *d_job_num,
+		const unsigned * __restrict__ g_active_idx = nullptr,
+		int active_num = 0
 		)
 {
 	const int bid = blockIdx.x;
@@ -327,13 +335,15 @@ __global__ void cuda_kernel_diff2_fine(
 		step_y = block_sz / imgX;
 	}
 
-	const unsigned pass_num = (unsigned)ceilfracf(image_size, block_sz);
+	const unsigned n_pix = (DATA3D && g_active_idx != nullptr) ? (unsigned)active_num : image_size;
+	const unsigned pass_num = (unsigned)ceilfracf(n_pix, block_sz);
 	for (unsigned pass = 0; pass < pass_num; pass++)
 	{
-		const unsigned pixel = (pass * block_sz) + tid;
+		const unsigned slot = (pass * block_sz) + tid;
 
-		if (pixel < image_size)
+		if (slot < n_pix)
 		{
+			const unsigned pixel = (DATA3D && g_active_idx != nullptr) ? __ldg(&g_active_idx[slot]) : slot;
 			int x, y, z = 0;
 			if (DATA3D)
 			{
@@ -1794,7 +1804,7 @@ inline unsigned buildCompactShiftMap(
 	std::vector<uint16_t> &h_shift_ids,
 	std::vector<uint16_t> &h_orig_to_compact)
 {
-	if (translation_num >= 0xFFFFu)
+	if (translation_num >= 0xFFFEu)
 	{
 		h_shift_ids.clear();
 		h_orig_to_compact.clear();
@@ -1952,7 +1962,8 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2(
 	const fd2fine::FineGroupTask * __restrict__ d_tasks,
 	const uint16_t * __restrict__ d_task_shifts,
 	unsigned act_n,
-	float sum_init)
+	float sum_init,
+	unsigned swizzle_w = 0u)
 {
 	static_assert(BLOCK_SZ % 32 == 0, "BLOCK_SZ must be a multiple of 32");
 	constexpr int NWARPS = BLOCK_SZ / 32;
@@ -1963,7 +1974,20 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2(
 	__shared__ float s_red[NWARPS][OG * TW];
 
 	const unsigned tid = threadIdx.x;
-	const fd2fine::FineGroupTask &task = d_tasks[blockIdx.x];
+	unsigned task_id = blockIdx.x;
+	unsigned k_slice = blockIdx.y;
+	if (swizzle_w > 0u && gridDim.y > 1u && gridDim.x > swizzle_w)
+	{
+		const unsigned bid = blockIdx.y * gridDim.x + blockIdx.x;
+		const unsigned tile_sz = swizzle_w * gridDim.y;
+		const unsigned tile = bid / tile_sz;
+		const unsigned t_base = tile * swizzle_w;
+		const unsigned w_cur = min(swizzle_w, gridDim.x - t_base);
+		const unsigned rem = bid - tile * tile_sz;
+		k_slice = rem / w_cur;
+		task_id = t_base + (rem - k_slice * w_cur);
+	}
+	const fd2fine::FineGroupTask &task = d_tasks[task_id];
 	const int ng = (int)task.ng;
 	const int nt = (int)task.nt;
 	const uint32_t shift_off = task.shift_off;
@@ -1983,7 +2007,7 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2(
 	__syncthreads();
 
 	const unsigned pix_per_split = (act_n + gridDim.y - 1u) / gridDim.y;
-	const unsigned p_beg = blockIdx.y * pix_per_split;
+	const unsigned p_beg = k_slice * pix_per_split;
 	const unsigned p_end = min(act_n, p_beg + pix_per_split);
 
 	float acc[OG][TW];
@@ -2159,7 +2183,7 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2(
 		{
 			g_diff2s[out_idx] += sum + sum_init;
 		}
-		else if (blockIdx.y == 0u)
+		else if (k_slice == 0u)
 		{
 			atomicAdd(&g_diff2s[out_idx], sum + sum_init);
 		}
@@ -2186,7 +2210,8 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2_tiled(
 	const fd2fine::FineGroupTask * __restrict__ d_tasks,
 	const uint16_t * __restrict__ d_task_shifts,
 	unsigned act_n,
-	float sum_init)
+	float sum_init,
+	unsigned swizzle_w = 0u)
 {
 	static_assert(BLOCK_SZ == 128, "tiled kernel requires BLOCK_SZ == 128");
 	static_assert(TWARPS == 2 || TWARPS == 4, "TWARPS must be 2 or 4");
@@ -2204,7 +2229,20 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2_tiled(
 	__shared__ float2 s_ref[PC * REF_STRIDE];   // aliased with s_red after main loop
 
 	const unsigned tid = threadIdx.x;
-	const fd2fine::FineGroupTask &task = d_tasks[blockIdx.x];
+	unsigned task_id = blockIdx.x;
+	unsigned k_slice = blockIdx.y;
+	if (swizzle_w > 0u && gridDim.y > 1u && gridDim.x > swizzle_w)
+	{
+		const unsigned bid = blockIdx.y * gridDim.x + blockIdx.x;
+		const unsigned tile_sz = swizzle_w * gridDim.y;
+		const unsigned tile = bid / tile_sz;
+		const unsigned t_base = tile * swizzle_w;
+		const unsigned w_cur = min(swizzle_w, gridDim.x - t_base);
+		const unsigned rem = bid - tile * tile_sz;
+		k_slice = rem / w_cur;
+		task_id = t_base + (rem - k_slice * w_cur);
+	}
+	const fd2fine::FineGroupTask &task = d_tasks[task_id];
 	const int ng = (int)task.ng;
 	const int nt = (int)task.nt;
 	const uint32_t shift_off = task.shift_off;
@@ -2224,7 +2262,7 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2_tiled(
 	__syncthreads();
 
 	const unsigned pix_per_split = (act_n + gridDim.y - 1u) / gridDim.y;
-	const unsigned p_beg = blockIdx.y * pix_per_split;
+	const unsigned p_beg = k_slice * pix_per_split;
 	const unsigned p_end = min(act_n, p_beg + pix_per_split);
 
 	const int lane = (int)(tid & 31u);
@@ -2420,7 +2458,7 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2_tiled(
 								const size_t out_idx = (size_t)s_out_base[o] + (size_t)(t0 + t);
 								if (gridDim.y == 1u)
 									g_diff2s[out_idx] += v + sum_init;
-								else if (blockIdx.y == 0u)
+								else if (k_slice == 0u)
 									atomicAdd(&g_diff2s[out_idx], v + sum_init);
 								else if (p_beg < p_end)
 									atomicAdd(&g_diff2s[out_idx], v);
@@ -2472,7 +2510,7 @@ __global__ void __launch_bounds__(BLOCK_SZ) cuda_kernel_diff2_fine_v2_tiled(
 			const size_t out_idx = (size_t)s_out_base[o] + (size_t)t;
 			if (gridDim.y == 1u)
 				g_diff2s[out_idx] += sum + sum_init;
-			else if (blockIdx.y == 0u)
+			else if (k_slice == 0u)
 				atomicAdd(&g_diff2s[out_idx], sum + sum_init);
 			else if (p_beg < p_end)
 				atomicAdd(&g_diff2s[out_idx], sum);
@@ -2555,6 +2593,8 @@ inline bool launchDiff2FineV2(
 	}
 
 	// Step 1: Merge consecutive jobs sharing the same rot_idx & contiguous output range.
+	// If h_orig_to_compact marks out-of-chunk translations with 0xFFFEu (chunked T > 256 STA mode),
+	// emit maximal contiguous sub-runs belonging to the current shift chunk.
 	struct OrientSpan
 	{
 		uint32_t rot;
@@ -2572,15 +2612,60 @@ inline bool launchDiff2FineV2(
 		const unsigned long rot = h_rot_idx[w0];
 		if (w0 + cnt > (unsigned long)UINT32_MAX || rot > (unsigned long)UINT32_MAX)
 			return false;
-		if (!spans.empty() &&
-		    spans.back().rot == (uint32_t)rot &&
-		    (unsigned long)spans.back().w_start + (unsigned long)spans.back().w_len == w0)
+		if (h_orig_to_compact == nullptr)
 		{
-			spans.back().w_len += (uint32_t)cnt;
+			if (!spans.empty() &&
+			    spans.back().rot == (uint32_t)rot &&
+			    (unsigned long)spans.back().w_start + (unsigned long)spans.back().w_len == w0)
+			{
+				spans.back().w_len += (uint32_t)cnt;
+			}
+			else
+			{
+				spans.push_back(OrientSpan{(uint32_t)rot, (uint32_t)w0, (uint32_t)cnt});
+			}
 		}
 		else
 		{
-			spans.push_back(OrientSpan{(uint32_t)rot, (uint32_t)w0, (uint32_t)cnt});
+			unsigned long run_start = 0;
+			unsigned long run_len = 0;
+			for (unsigned long k = 0; k < cnt; k++)
+			{
+				const unsigned long orig_t = h_trans_idx[w0 + k];
+				if (orig_t >= translation_num)
+					return false;
+				const uint16_t cs = h_orig_to_compact[orig_t];
+				if (cs == (uint16_t)0xFFFFu)
+					return false;
+				if (cs == (uint16_t)0xFFFEu)
+				{
+					if (run_len > 0)
+					{
+						if (!spans.empty() &&
+						    spans.back().rot == (uint32_t)rot &&
+						    (unsigned long)spans.back().w_start + (unsigned long)spans.back().w_len == run_start)
+							spans.back().w_len += (uint32_t)run_len;
+						else
+							spans.push_back(OrientSpan{(uint32_t)rot, (uint32_t)run_start, (uint32_t)run_len});
+						run_len = 0;
+					}
+				}
+				else
+				{
+					if (run_len == 0)
+						run_start = w0 + k;
+					run_len++;
+				}
+			}
+			if (run_len > 0)
+			{
+				if (!spans.empty() &&
+				    spans.back().rot == (uint32_t)rot &&
+				    (unsigned long)spans.back().w_start + (unsigned long)spans.back().w_len == run_start)
+					spans.back().w_len += (uint32_t)run_len;
+				else
+					spans.push_back(OrientSpan{(uint32_t)rot, (uint32_t)run_start, (uint32_t)run_len});
+			}
 		}
 	}
 	if (spans.empty())
@@ -2669,7 +2754,7 @@ inline bool launchDiff2FineV2(
 					if (orig_t >= translation_num)
 						return false;
 					compact_s = h_orig_to_compact[orig_t];
-					if (compact_s == (uint16_t)0xFFFFu)
+					if (compact_s >= (uint16_t)0xFFFEu)
 						return false;
 				}
 				else
@@ -2728,49 +2813,168 @@ inline bool launchDiff2FineV2(
 	const FineGroupTask *d_tasks = reinterpret_cast<const FineGroupTask *>(d_stage);
 	const uint16_t *d_task_shifts = reinterpret_cast<const uint16_t *>(static_cast<const char *>(d_stage) + shifts_off);
 
-	// Step 5: Compute split-K along active pixels when n_tasks < 2 * nSMs to saturate GPU.
+	// Step 5: Compute split-K along active pixels when n_tasks < 2 * nSMs to saturate GPU,
+	// OR on small-L2 GPUs (<= 16 MiB L2: Turing/Ampere 4-6 MiB L2) partition large n_pix into
+	// L2-resident pixel-band waves (blockIdx.x = task varies fastest, blockIdx.y = pixel band slowest)
+	// so all SMs reuse the same shifted-image band and 3D texture shell per wave without L2 thrashing.
 	const int nSMs = getSmCount(dev);
-	int splitK = 1;
+	int splitK_base = 1;
 	if (n_tasks < (size_t)(2 * nSMs) && n_pix >= 1024u)
 	{
 		const int target_blocks = 4 * nSMs;
 		int want = (int)(((size_t)target_blocks + n_tasks - 1u) / n_tasks);
 		int max_by_pix = (int)(n_pix / 512u);
 		if (max_by_pix < 1) max_by_pix = 1;
-		splitK = std::min(want, std::min(max_by_pix, 64));
-		if (splitK < 1) splitK = 1;
+		splitK_base = std::min(want, std::min(max_by_pix, 64));
+		if (splitK_base < 1) splitK_base = 1;
 	}
 
-	const dim3 grid((unsigned)n_tasks, (unsigned)splitK, 1u);
-	if (OG == 4)
+	int splitK = splitK_base;
+	unsigned swizzle_w = 0u;
+	const int l2_opt = getSmallL2OptMode();
+	const relion_cuda::DeviceProfile &dev_prof = relion_cuda::getDeviceProfile(dev);
+	const bool is_small_l2 = (dev_prof.l2Bytes > 0 && dev_prof.l2Bytes <= (16 << 20));
+	bool l2_opt_applied = false;
+	if (l2_opt >= 1 && (is_small_l2 || l2_opt == 2))
 	{
-		if (TB == 4)
-			cuda_kernel_diff2_fine_v2<4, 4, 128><<<grid, 128, 0, stream>>>(
-				d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
-				d_diff2s, d_tasks, d_task_shifts, n_pix, sum_init);
-		else if (TB == 8)
-			cuda_kernel_diff2_fine_v2<4, 8, 128><<<grid, 128, 0, stream>>>(
-				d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
-				d_diff2s, d_tasks, d_task_shifts, n_pix, sum_init);
-		else if (TB == 16)
-			cuda_kernel_diff2_fine_v2_tiled<4, 8, 2, 128><<<grid, 128, 0, stream>>>(
-				d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
-				d_diff2s, d_tasks, d_task_shifts, n_pix, sum_init);
+		// Regime 1: large n_tasks (splitK == 1) on high-res boxes -> pixel-band waves
+		if (splitK == 1 && n_pix >= 4096u && n_tasks >= 32u)
+		{
+			const size_t l2_bytes = (dev_prof.l2Bytes > 0 && is_small_l2) ? (size_t)dev_prof.l2Bytes : (size_t)(6 << 20);
+			const size_t target_ws = std::max<size_t>(256ULL << 10, l2_bytes / 4u);
+			const size_t shifted_ws = (size_t)TB * (size_t)n_pix * sizeof(float2);
+			int want_l2 = (int)((shifted_ws + target_ws - 1u) / target_ws);
+			int max_l2_by_pix = (int)(n_pix / 1024u);
+			if (max_l2_by_pix < 1) max_l2_by_pix = 1;
+			want_l2 = std::min(want_l2, std::min(max_l2_by_pix, 8));
+			if (l2_opt == 2 && want_l2 < 2 && max_l2_by_pix >= 2)
+				want_l2 = 2;
+			if (want_l2 >= 2)
+			{
+				splitK = want_l2;
+				l2_opt_applied = true;
+			}
+		}
+		// Regime 2: splitK_base > 1 (local-search fine stage) -> 2D CTA tile swizzle tuned to small-L2 SM/L2 tier:
+		// Turing (sm_75, 4-5.5 MiB L2, 48-68 SMs) uses tile width 4; Ampere (sm_86, 6 MiB L2, 80+ SMs) uses 8.
+		// Large-L2 Ada/Blackwell (48-72 MiB L2) keep swizzle_w=0 in mode 1 (zero overhead / zero regression).
+		// Note: strictly mutually exclusive with Regime 1 so Regime 1 preserves pure pixel-band waves (swizzle_w=0).
+		else if (splitK_base > 1)
+		{
+			const unsigned want_sw = (dev_prof.major > 0 && dev_prof.major <= 7) ? 4u : 8u;
+			if (n_tasks > (size_t)want_sw)
+			{
+				swizzle_w = want_sw;
+				l2_opt_applied = true;
+			}
+		}
+	}
+
+	auto launchFineKernel = [&](float *dst_diff2s, int use_splitK, unsigned use_swizzle_w) -> cudaError_t {
+		const dim3 grid((unsigned)n_tasks, (unsigned)use_splitK, 1u);
+		if (OG == 4)
+		{
+			if (TB == 4)
+				cuda_kernel_diff2_fine_v2<4, 4, 128><<<grid, 128, 0, stream>>>(
+					d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
+					dst_diff2s, d_tasks, d_task_shifts, n_pix, sum_init, use_swizzle_w);
+			else if (TB == 8)
+				cuda_kernel_diff2_fine_v2<4, 8, 128><<<grid, 128, 0, stream>>>(
+					d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
+					dst_diff2s, d_tasks, d_task_shifts, n_pix, sum_init, use_swizzle_w);
+			else if (TB == 16)
+				cuda_kernel_diff2_fine_v2_tiled<4, 8, 2, 128><<<grid, 128, 0, stream>>>(
+					d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
+					dst_diff2s, d_tasks, d_task_shifts, n_pix, sum_init, use_swizzle_w);
+			else
+				cuda_kernel_diff2_fine_v2_tiled<4, 8, 4, 128><<<grid, 128, 0, stream>>>(
+					d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
+					dst_diff2s, d_tasks, d_task_shifts, n_pix, sum_init, use_swizzle_w);
+		}
 		else
-			cuda_kernel_diff2_fine_v2_tiled<4, 8, 4, 128><<<grid, 128, 0, stream>>>(
+		{
+			// OG == 8 is only selected for TB == 4 (62 regs, 67% occupancy)
+			cuda_kernel_diff2_fine_v2<8, 4, 128><<<grid, 128, 0, stream>>>(
 				d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
-				d_diff2s, d_tasks, d_task_shifts, n_pix, sum_init);
-	}
-	else
+				dst_diff2s, d_tasks, d_task_shifts, n_pix, sum_init, use_swizzle_w);
+		}
+		return cudaGetLastError();
+	};
+
+	// Optional RELION_SMALL_L2_OPT=2 live self-check (first 8 qualifying calls per process):
+	// compares small-L2 CTA swizzle + splitK directly against baseline (splitK_base, swizzle_w=0).
+	bool do_l2_chk = false;
+	size_t chk_n_out = 0;
+	float *d_chk = nullptr;
+	if (l2_opt == 2 && l2_opt_applied)
 	{
-		// OG == 8 is only selected for TB == 4 (62 regs, 67% occupancy)
-		cuda_kernel_diff2_fine_v2<8, 4, 128><<<grid, 128, 0, stream>>>(
-			d_eulers, d_shifted_compact, projector, d_corr_img, d_act, d_pxy, d_corr_half_act,
-			d_diff2s, d_tasks, d_task_shifts, n_pix, sum_init);
+		static std::atomic<int> fine_l2_chk_cnt(0);
+		if (fine_l2_chk_cnt.fetch_add(1, std::memory_order_relaxed) < 8)
+		{
+			for (const auto &sp : spans)
+			{
+				const size_t end_i = (size_t)sp.w_start + (size_t)sp.w_len;
+				if (end_i > chk_n_out) chk_n_out = end_i;
+			}
+			if (chk_n_out > 0 && cudaMalloc(&d_chk, chk_n_out * sizeof(float)) == cudaSuccess)
+			{
+				if (cudaMemcpyAsync(d_chk, d_diff2s, chk_n_out * sizeof(float), cudaMemcpyDeviceToDevice, stream) == cudaSuccess)
+					do_l2_chk = true;
+				else
+				{
+					cudaFree(d_chk);
+					d_chk = nullptr;
+					cudaGetLastError();
+				}
+			}
+			else
+			{
+				if (d_chk) { cudaFree(d_chk); d_chk = nullptr; }
+				cudaGetLastError();
+			}
+		}
 	}
 
-	if (cudaGetLastError() != cudaSuccess)
+	if (launchFineKernel(d_diff2s, splitK, swizzle_w) != cudaSuccess)
+	{
+		if (d_chk) { cudaStreamSynchronize(stream); cudaFree(d_chk); }
 		return false;
+	}
+
+	if (do_l2_chk)
+	{
+		const bool ref_ok = (launchFineKernel(d_chk, splitK_base, 0u) == cudaSuccess);
+		std::vector<float> h_opt(chk_n_out), h_ref(chk_n_out);
+		const bool cp_ok = ref_ok &&
+			(cudaMemcpyAsync(h_opt.data(), d_diff2s, chk_n_out * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess) &&
+			(cudaMemcpyAsync(h_ref.data(), d_chk, chk_n_out * sizeof(float), cudaMemcpyDeviceToHost, stream) == cudaSuccess);
+		const bool sync_ok = (cudaStreamSynchronize(stream) == cudaSuccess);
+		cudaFree(d_chk);
+		d_chk = nullptr;
+		if (!cp_ok || !sync_ok)
+			REPORT_ERROR("RELION_SMALL_L2_OPT=2 self-check FAILED: CUDA launch/copy/sync error in diff2_fine");
+		double max_ad = 0.0, max_ref = 0.0;
+		for (const auto &sp : spans)
+		{
+			for (uint32_t k = 0; k < sp.w_len; k++)
+			{
+				const size_t idx = (size_t)sp.w_start + (size_t)k;
+				const double vr = (double)h_ref[idx];
+				const double vt = (double)h_opt[idx];
+				if (!std::isfinite(vr) || !std::isfinite(vt))
+					REPORT_ERROR("RELION_SMALL_L2_OPT=2 self-check FAILED: non-finite diff2_fine value");
+				const double ad = std::fabs(vt - vr);
+				if (ad > max_ad) max_ad = ad;
+				if (std::fabs(vr) > max_ref) max_ref = std::fabs(vr);
+			}
+		}
+		const double rel = max_ad / std::max(1e-30, max_ref);
+		if (max_ad > 1e-6 + 5e-5 * max_ref)
+			REPORT_ERROR("RELION_SMALL_L2_OPT=2 self-check FAILED in diff2_fine L2 swizzle: max_rel=" + std::to_string(rel));
+		std::printf(" [RELION_SMALL_L2_OPT=2] PASS diff2_fine L2 swizzle (n_tasks=%zu, n_pix=%u, TB=%d, splitK=%d vs %d, sw=%u, max_rel=%.3e)\n",
+		            n_tasks, n_pix, TB, splitK, splitK_base, swizzle_w, rel);
+		std::fflush(stdout);
+	}
 
 	if (stats_out != nullptr)
 	{
@@ -2786,6 +2990,472 @@ inline bool launchDiff2FineV2(
 }
 
 } // namespace fd2fine
+
+/*
+ * ============================================================================
+ * STA-1b (Option B2): Mode A (--stack2d) Within-Particle Cross-Tilt Fusion
+ * Batched s10 pass + batched translation/sqrt(corr/2) prep + register-tiled
+ * multi-tilt coarse diff2 kernel accumulating across T_chunk tilts in registers
+ * before writing once into g_diff2s.
+ * ============================================================================
+ */
+namespace tomo_d2c_fused {
+
+static __device__ __forceinline__ size_t tomoS10WinSrc(int n, int np, int nph, int cy, int cx, bool identity)
+{
+	if (identity)
+		return (size_t)n;
+	const int i = n / nph;
+	const int j = n - i * nph;
+	const int ip = (i < nph) ? i : i - np;
+	const int r = (ip < 0) ? ip + cy : ip;
+	return (size_t)r * (size_t)cx + (size_t)j;
+}
+
+// Batched equivalent of h7s10::cuda_kernel_s10_pass across grid.y = T_chunk tilts.
+// Bit-for-bit identical (0-ULP) IEEE-754 double/float operation sequence.
+static __global__ void cuda_kernel_tomo_s10_pass_batched(
+		const float2 * __restrict__ fimg_all,
+		const double * __restrict__ fctf_all,
+		const float * __restrict__ minv,
+		float * __restrict__ fimg_batch,
+		float * __restrict__ corr_batch,
+		size_t src_stride_nF,
+		int T_chunk,
+		int np, int nph, int cy, int cx, int identity,
+		float scale_correction, int do_ctf, int refs_ctf_corrected, int do_scale, float myscale)
+{
+	const int n = blockIdx.x * blockDim.x + threadIdx.x;
+	const int t = blockIdx.y;
+	const int N = np * nph;
+	if (n >= N || t >= T_chunk)
+		return;
+	const size_t s = (size_t)t * src_stride_nF + tomoS10WinSrc(n, np, nph, cy, cx, identity != 0);
+	const float2 f = fimg_all[s];
+	const double ctf = fctf_all[s];
+	float pc = __double2float_rn(__ddiv_rn(1.0, (double)scale_correction));
+	if (do_ctf && fabs(ctf) > 1e-8 && refs_ctf_corrected)
+		pc = __double2float_rn(__ddiv_rn((double)pc, ctf));
+	const size_t f_base = (size_t)t * (size_t)(2 * N);
+	fimg_batch[f_base + (size_t)n] = __double2float_rn(__dmul_rn((double)f.x, (double)pc));
+	fimg_batch[f_base + (size_t)N + (size_t)n] = __double2float_rn(__dmul_rn((double)f.y, (double)pc));
+	float c = minv[n];
+	if (do_ctf && refs_ctf_corrected)
+		c = __double2float_rn(__dmul_rn((double)c, __dmul_rn(ctf, ctf)));
+	if (do_scale)
+		c = __fmul_rn(c, __fmul_rn(myscale, myscale));
+	corr_batch[(size_t)t * (size_t)N + (size_t)n] = c;
+}
+
+// Batched coalesced direct-form prep across grid.y = T_chunk tilts:
+//   img_t_batch[(t * P + p) * T + tr] = sqrt(0.5 * corr[t, ps]) * translate(Fimg[t, ps], trans[t, tr])
+//   fp_batch[t * P + p]               = sqrt(0.5 * corr[t, ps])
+//   pxy[p]                            = (float(x), float(y))  [written once by t == 0]
+// Bitwise identical (0-ULP) to d2c_tiled::prep_kernel_coalesced / translatePixel().
+static __global__ void __launch_bounds__(128) cuda_kernel_prep_tomo_multitilt(
+		const float * __restrict__ trans_batch,
+		const float * __restrict__ fimg_batch,
+		const float * __restrict__ corr_batch,
+		float2 * __restrict__ img_t_batch,
+		float * __restrict__ fp_batch,
+		float2 * __restrict__ pxy,
+		int T,
+		int P,
+		int image_size,
+		int T_chunk,
+		int imgX,
+		int imgY,
+		int maxR,
+		const unsigned * __restrict__ act)
+{
+	constexpr int BP = 32;
+	constexpr int NT = 128;
+	__shared__ int s_x[BP], s_y[BP];
+	__shared__ float s_re[BP], s_im[BP], s_f[BP];
+	__shared__ float s_tx[128], s_ty[128];
+
+	const int tid = threadIdx.x;
+	const int t_img = blockIdx.y;
+	if (t_img >= T_chunk)
+		return;
+	const int p0 = blockIdx.x * BP;
+	const int n_p = min(BP, P - p0);
+	if (n_p <= 0)
+		return;
+
+	const float *g_real = fimg_batch + (size_t)t_img * (size_t)(2 * image_size);
+	const float *g_imag = g_real + (size_t)image_size;
+	const float *g_corr = corr_batch + (size_t)t_img * (size_t)image_size;
+	const float *trans_x = trans_batch + (size_t)t_img * (size_t)(2 * T);
+	const float *trans_y = trans_x + (size_t)T;
+	float *fp = fp_batch + (size_t)t_img * (size_t)P;
+	float2 *img_t = img_t_batch + (size_t)t_img * (size_t)P * (size_t)T;
+
+	if (tid < n_p)
+	{
+		const int p = p0 + tid;
+		const int ps = (act != nullptr) ? (int)act[p] : p;
+		int x = ps % imgX;
+		int y = ps / imgX;
+		if (y > maxR)
+			y -= imgY;
+		const float re = g_real[ps];
+		const float im = g_imag[ps];
+		const float c2 = 0.5f * g_corr[ps];
+		const float f = sqrtf(c2);
+		fp[p] = f;
+		if (t_img == 0)
+			pxy[p] = make_float2((float)x, (float)y);
+		s_x[tid] = x;
+		s_y[tid] = y;
+		s_re[tid] = re;
+		s_im[tid] = im;
+		s_f[tid] = f;
+	}
+	if (T <= 128 && tid < T)
+	{
+		s_tx[tid] = trans_x[tid];
+		s_ty[tid] = trans_y[tid];
+	}
+	__syncthreads();
+
+	const int n_out = n_p * T;
+	if (tid >= n_out)
+		return;
+
+	const int dpl = NT / T;
+	const int dt = NT - dpl * T;
+	int pl = tid / T;
+	int tr = tid - pl * T;
+	const size_t base = (size_t)p0 * (size_t)T;
+	for (int idx = tid; idx < n_out; idx += NT)
+	{
+		const float tx = (T <= 128) ? s_tx[tr] : __ldg(&trans_x[tr]);
+		const float ty = (T <= 128) ? s_ty[tr] : __ldg(&trans_y[tr]);
+		const float arg = __fmaf_rn((float)s_x[pl], tx, __fmul_rn((float)s_y[pl], ty));
+		float s, c;
+		sincosf(arg, &s, &c);
+		const float re = s_re[pl];
+		const float im = s_im[pl];
+		const float f = s_f[pl];
+		const float tr_re = __fmaf_rn(c, re, -__fmul_rn(s, im));
+		const float tr_im = __fmaf_rn(c, im,  __fmul_rn(s, re));
+		img_t[base + (size_t)idx] = make_float2(__fmul_rn(tr_re, f), __fmul_rn(tr_im, f));
+		pl += dpl;
+		tr += dt;
+		if (tr >= T)
+		{
+			tr -= T;
+			pl++;
+		}
+	}
+}
+
+// Register-tiled multi-tilt coarse squared-difference kernel (3D ref, 2D tilt images).
+// Loops over t = 0..T_chunk-1 inside the kernel, accumulating diff2 across all tilts in
+// registers acc[RO][RT], reducing across G pixel groups once, and writing ONCE to g_diff2s.
+template<int RO, int RT, int TO, int TT, int PC, int G>
+__global__ void __launch_bounds__(TO * TT * G, 3) cuda_kernel_diff2_coarse_tomo_multitilt(
+		const uintptr_t * __restrict__ d_eulers_addrs,
+		const float2 * __restrict__ img_t_batch,
+		const float * __restrict__ fp_batch,
+		const float2 * __restrict__ pxy,
+		AccProjectorKernel projector,
+		float * __restrict__ g_diff2s,
+		int O,
+		int T,
+		int P,
+		int T_chunk,
+		int chunks_per_split)
+{
+	constexpr int NT = TO * TT * G;
+	constexpr int OB = TO * RO;
+	constexpr int TB = TT * RT;
+	constexpr int SPC = PC * G;
+	constexpr int REF_STRIDE = OB + 1;
+	constexpr int IMG_STRIDE = TB + 1;
+	static_assert(G * TO * TB <= SPC * REF_STRIDE * 2, "s_red must fit in s_ref");
+
+	const int total_chunks = (P + SPC - 1) / SPC;
+	const int c_beg = (int)blockIdx.y * chunks_per_split;
+	const int c_end = min(total_chunks, c_beg + chunks_per_split);
+	const int p_beg = c_beg * SPC;
+	const int p_end = min(P, c_end * SPC);
+	if (p_beg >= p_end || T_chunk <= 0)
+		return;
+
+	__shared__ float s_e[OB][6];
+	__shared__ float2 s_ref[SPC * REF_STRIDE];
+	__shared__ float2 s_img[SPC * IMG_STRIDE];
+
+	const int tid = threadIdx.x;
+	const int g_id = tid / (TO * TT);
+	const int local_id = tid - g_id * (TO * TT);
+	const int to_id = local_id / TT;
+	const int tt_id = local_id - to_id * TT;
+
+	const int o0 = (int)blockIdx.x * OB;
+	const int tr0 = (int)blockIdx.z * TB;
+
+	const float pad = projector.padding_factor;
+	const float offY = 0.5f - (float)projector.mdlInitY;
+	const float offZ = 0.5f - (float)projector.mdlInitZ;
+
+	float acc[RO][RT];
+	#pragma unroll
+	for (int ro = 0; ro < RO; ro++)
+		#pragma unroll
+		for (int rt = 0; rt < RT; rt++)
+			acc[ro][rt] = 0.0f;
+
+	const size_t img_t_tilt_stride = (size_t)P * (size_t)T;
+	const size_t fp_tilt_stride = (size_t)P;
+
+	for (int t = 0; t < T_chunk; t++)
+	{
+		const float *g_eulers_t = reinterpret_cast<const float *>(d_eulers_addrs[t]);
+		for (int idx = tid; idx < OB * 6; idx += NT)
+		{
+			const int o_loc = idx / 6;
+			const int k = idx - o_loc * 6;
+			const int kk = (k >> 1) * 3 + (k & 1); // e0, e1, e3, e4, e6, e7
+			s_e[o_loc][k] = (o0 + o_loc < O)
+				? (__ldg(&g_eulers_t[(size_t)(o0 + o_loc) * 9u + (size_t)kk]) * pad)
+				: 0.0f;
+		}
+		__syncthreads();
+
+		const float2 *img_t_tilt = img_t_batch + (size_t)t * img_t_tilt_stride;
+		const float *fp_tilt = fp_batch + (size_t)t * fp_tilt_stride;
+
+		for (int p0 = p_beg; p0 < p_end; p0 += SPC)
+		{
+			for (int idx = tid; idx < SPC * OB; idx += NT)
+			{
+				const int pl = idx / OB;
+				const int o_loc = idx - pl * OB;
+				const int p = p0 + pl;
+				float2 val = make_float2(0.0f, 0.0f);
+				if (p < p_end && o0 + o_loc < O)
+				{
+					const float2 xy = __ldg(&pxy[p]);
+					const float f = __ldg(&fp_tilt[p]);
+					float rr, ri;
+					fd2fine::project3D_premul_bf(
+						projector, xy.x, xy.y,
+						s_e[o_loc][0], s_e[o_loc][1], s_e[o_loc][2],
+						s_e[o_loc][3], s_e[o_loc][4], s_e[o_loc][5],
+						offY, offZ, rr, ri);
+					val = make_float2(rr * f, ri * f);
+				}
+				s_ref[pl * REF_STRIDE + o_loc] = val;
+			}
+
+			for (int idx = tid; idx < SPC * TB; idx += NT)
+			{
+				const int pl = idx / TB;
+				const int tr_loc = idx - pl * TB;
+				const int p = p0 + pl;
+				const int tr = tr0 + tr_loc;
+				float2 val = make_float2(0.0f, 0.0f);
+				if (p < p_end && tr < T)
+					val = __ldg(&img_t_tilt[(size_t)p * (size_t)T + (size_t)tr]);
+				s_img[pl * IMG_STRIDE + tr_loc] = val;
+			}
+
+			__syncthreads();
+
+			#pragma unroll
+			for (int k = 0; k < PC; k++)
+			{
+				const int pl = g_id * PC + k;
+				if (p0 + pl < p_end)
+				{
+					float2 r_ref[RO];
+					float2 r_img[RT];
+					#pragma unroll
+					for (int ro = 0; ro < RO; ro++)
+						r_ref[ro] = s_ref[pl * REF_STRIDE + to_id + ro * TO];
+					#pragma unroll
+					for (int rt = 0; rt < RT; rt++)
+						r_img[rt] = s_img[pl * IMG_STRIDE + tt_id + rt * TT];
+					#pragma unroll
+					for (int ro = 0; ro < RO; ro++)
+					{
+						#pragma unroll
+						for (int rt = 0; rt < RT; rt++)
+						{
+							const float dr = r_ref[ro].x - r_img[rt].x;
+							const float di = r_ref[ro].y - r_img[rt].y;
+							acc[ro][rt] = fmaf(dr, dr, acc[ro][rt]);
+							acc[ro][rt] = fmaf(di, di, acc[ro][rt]);
+						}
+					}
+				}
+			}
+
+			__syncthreads();
+		}
+	}
+
+	float *s_red = reinterpret_cast<float *>(s_ref);
+	constexpr int SLICE_OUT = TO * TB;
+	#pragma unroll
+	for (int ro = 0; ro < RO; ro++)
+	{
+		if (ro > 0)
+			__syncthreads();
+		#pragma unroll
+		for (int rt = 0; rt < RT; rt++)
+		{
+			const int tr_loc = tt_id + rt * TT;
+			s_red[(g_id * TO + to_id) * TB + tr_loc] = acc[ro][rt];
+		}
+		__syncthreads();
+		for (int idx = tid; idx < SLICE_OUT; idx += NT)
+		{
+			const int to_out = idx / TB;
+			const int tr_loc = idx - to_out * TB;
+			const int o_out = o0 + to_out + ro * TO;
+			const int tr_out = tr0 + tr_loc;
+			if (o_out < O && tr_out < T)
+			{
+				float sum = 0.0f;
+				#pragma unroll
+				for (int g = 0; g < G; g++)
+					sum += s_red[(g * TO + to_out) * TB + tr_loc];
+				const size_t out_idx = (size_t)o_out * (size_t)T + (size_t)tr_out;
+				if (gridDim.y == 1u)
+					g_diff2s[out_idx] += sum;
+				else
+					atomicAdd(&g_diff2s[out_idx], sum);
+			}
+		}
+	}
+}
+
+inline cudaError_t launchS10PassBatched(
+		const float2 *fimg_all,
+		const double *fctf_all,
+		const float *minv,
+		float *fimg_batch,
+		float *corr_batch,
+		size_t src_stride_nF,
+		int T_chunk,
+		int np, int nph, int cy, int cx, int identity,
+		float scale_correction, int do_ctf, int refs_ctf_corrected, int do_scale, float myscale,
+		cudaStream_t stream)
+{
+	const int N = np * nph;
+	if (N <= 0 || T_chunk <= 0)
+		return cudaSuccess;
+	const dim3 grid((unsigned)((N + 255) / 256), (unsigned)T_chunk, 1u);
+	cuda_kernel_tomo_s10_pass_batched<<<grid, 256, 0, stream>>>(
+			fimg_all, fctf_all, minv, fimg_batch, corr_batch,
+			src_stride_nF, T_chunk, np, nph, cy, cx, identity,
+			scale_correction, do_ctf, refs_ctf_corrected, do_scale, myscale);
+	return cudaGetLastError();
+}
+
+inline cudaError_t launchPrepMultitilt(
+		const float *trans_batch,
+		const float *fimg_batch,
+		const float *corr_batch,
+		float2 *img_t_batch,
+		float *fp_batch,
+		float2 *pxy,
+		int T,
+		int P,
+		int image_size,
+		int T_chunk,
+		int imgX,
+		int imgY,
+		int maxR,
+		const unsigned *act,
+		cudaStream_t stream)
+{
+	if (T <= 0 || P <= 0 || T_chunk <= 0)
+		return cudaSuccess;
+	const dim3 grid((unsigned)((P + 31) / 32), (unsigned)T_chunk, 1u);
+	cuda_kernel_prep_tomo_multitilt<<<grid, 128, 0, stream>>>(
+			trans_batch, fimg_batch, corr_batch,
+			img_t_batch, fp_batch, pxy,
+			T, P, image_size, T_chunk, imgX, imgY, maxR, act);
+	return cudaGetLastError();
+}
+
+template<int RO, int RT, int TO, int TT, int PC, int G>
+inline cudaError_t launchDiff2CoarseMultitiltCfg(
+		const AccProjectorKernel &projector,
+		const uintptr_t *d_eulers_addrs,
+		const float2 *img_t_batch,
+		const float *fp_batch,
+		const float2 *pxy,
+		float *g_diff2s,
+		int O,
+		int T,
+		int P,
+		int T_chunk,
+		cudaStream_t stream)
+{
+	constexpr int NT = TO * TT * G;
+	constexpr int OB = TO * RO;
+	constexpr int TB = TT * RT;
+	constexpr int SPC = PC * G;
+
+	const int gx = (O + OB - 1) / OB;
+	const int gz = (T + TB - 1) / TB;
+	const int total_chunks = (P + SPC - 1) / SPC;
+	const int base_blocks = gx * gz;
+
+	int dev = 0;
+	if (cudaGetDevice(&dev) != cudaSuccess)
+	{
+		cudaGetLastError();
+		dev = 0;
+	}
+	const int nSMs = fd2fine::getSmCount(dev);
+	const int target_blocks = 4 * nSMs;
+	int ksplit = (base_blocks < target_blocks) ? ((target_blocks + base_blocks - 1) / base_blocks) : 1;
+	int max_split = std::min(32, std::max(1, total_chunks / 2));
+	if (ksplit > max_split) ksplit = max_split;
+	if (ksplit < 1) ksplit = 1;
+	const int cps = (total_chunks + ksplit - 1) / ksplit;
+	ksplit = (total_chunks + cps - 1) / cps;
+
+	const dim3 grid((unsigned)gx, (unsigned)ksplit, (unsigned)gz);
+	cuda_kernel_diff2_coarse_tomo_multitilt<RO, RT, TO, TT, PC, G><<<grid, NT, 0, stream>>>(
+			d_eulers_addrs, img_t_batch, fp_batch, pxy, projector, g_diff2s,
+			O, T, P, T_chunk, cps);
+	return cudaGetLastError();
+}
+
+inline cudaError_t launchDiff2CoarseMultitilt(
+		const AccProjectorKernel &projector,
+		const uintptr_t *d_eulers_addrs,
+		const float2 *img_t_batch,
+		const float *fp_batch,
+		const float2 *pxy,
+		float *g_diff2s,
+		int O,
+		int T,
+		int P,
+		int T_chunk,
+		cudaStream_t stream)
+{
+	if (O <= 0 || T <= 0 || P <= 0 || T_chunk <= 0)
+		return cudaSuccess;
+	if (T <= 8)
+		return launchDiff2CoarseMultitiltCfg<4, 2, 16, 4, 4, 4>(
+				projector, d_eulers_addrs, img_t_batch, fp_batch, pxy, g_diff2s, O, T, P, T_chunk, stream);
+	if (T <= 16)
+		return launchDiff2CoarseMultitiltCfg<4, 2, 8, 8, 4, 4>(
+				projector, d_eulers_addrs, img_t_batch, fp_batch, pxy, g_diff2s, O, T, P, T_chunk, stream);
+	return launchDiff2CoarseMultitiltCfg<4, 4, 8, 8, 4, 4>(
+			projector, d_eulers_addrs, img_t_batch, fp_batch, pxy, g_diff2s, O, T, P, T_chunk, stream);
+}
+
+} // namespace tomo_d2c_fused
 #endif // !ACC_DOUBLE_PRECISION
 
 #endif /* CUDA_DIFF2_KERNELS_CUH_ */

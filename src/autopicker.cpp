@@ -36,6 +36,7 @@
 #include <cstring>
 #include <deque>
 #include <dirent.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <map>
 #include <mutex>
@@ -43,6 +44,7 @@
 #include <set>
 #include <sstream>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/statvfs.h>
 #include <thread>
 #include <unistd.h>
@@ -214,22 +216,38 @@ void topazTrainSignalHandler(int sig)
 {
 	if (g_train_stage_dir[0] != '\0')
 	{
-		// Best-effort cleanup of staged files on SIGTERM/SIGINT
-		DIR *dp = opendir(g_train_stage_dir);
-		if (dp != NULL)
+#if defined(__linux__) && defined(SYS_getdents64)
+		// Async-signal-safe cleanup using open/SYS_getdents64/unlinkat/rmdir (zero heap/stdio calls)
+		int dirfd = open(g_train_stage_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (dirfd >= 0)
 		{
-			struct dirent *de;
-			char child[PATH_MAX];
-			while ((de = readdir(dp)) != NULL)
+			struct linux_dirent64_local
 			{
-				if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
-					continue;
-				int n = std::snprintf(child, sizeof(child), "%s/%s", g_train_stage_dir, de->d_name);
-				if (n > 0 && (size_t)n < sizeof(child))
-					unlink(child);
+				uint64_t d_ino;
+				int64_t d_off;
+				unsigned short d_reclen;
+				unsigned char d_type;
+				char d_name[];
+			};
+			alignas(8) char buf[4096];
+			for (;;)
+			{
+				long nread = syscall(SYS_getdents64, dirfd, buf, sizeof(buf));
+				if (nread <= 0) break;
+				for (long bpos = 0; bpos + static_cast<long>(offsetof(linux_dirent64_local, d_name)) < nread; )
+				{
+					const struct linux_dirent64_local *d =
+						reinterpret_cast<const struct linux_dirent64_local *>(buf + bpos);
+					if (d->d_reclen == 0 || bpos + d->d_reclen > nread) break;
+					const char *nm = d->d_name;
+					if (!(nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))))
+						unlinkat(dirfd, nm, 0);
+					bpos += d->d_reclen;
+				}
 			}
-			closedir(dp);
+			close(dirfd);
 		}
+#endif
 		rmdir(g_train_stage_dir);
 		g_train_stage_dir[0] = '\0';
 	}
@@ -521,6 +539,7 @@ void AutoPicker::usage()
 
 void AutoPicker::initialise(int rank)
 {
+	relionLiftNofileLimit();
 #ifdef TIMING
 	TIMING_A0  =           timer.setNew("Initialise()");
 	TIMING_A1  =           timer.setNew("--Init");

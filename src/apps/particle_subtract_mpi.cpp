@@ -46,6 +46,25 @@ int main(int argc, char *argv[])
 
 		prm.run();
 
+		// RELION_SUBTRACT_MPI_BALANCE=2 cross-rank particle coverage self-check
+		if (relionSubtractMpiBalanceMode() == 2 && !prm.do_ssnr)
+		{
+			long long local_count = static_cast<long long>(prm.MDimg_out.numberOfObjects());
+			long long global_count = 0;
+			MPI_Allreduce(&local_count, &global_count, 1, MPI_LONG_LONG, MPI_SUM, MPI_COMM_WORLD);
+			const long long expected_total = static_cast<long long>(prm.opt.mydata.numberOfParticles());
+			if (global_count != expected_total)
+			{
+				REPORT_ERROR("RELION_SUBTRACT_MPI_BALANCE=2: global subtracted particle count mismatch ("
+				             + std::to_string(global_count) + " != " + std::to_string(expected_total) + ")");
+			}
+			if (rank == 0)
+			{
+				std::cout << " + [MPI_BALANCE=2] Verified exact global particle coverage across "
+				          << size << " ranks (" << global_count << " particles)." << std::endl;
+			}
+		}
+
 		if (prm.do_ssnr)
 		{
 			MultidimArray<RFLOAT> Maux(prm.sum_S2);

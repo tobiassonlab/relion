@@ -118,4 +118,5 @@ if [ -z "$recovar_python" ]; then
     exit 1
 fi
 
-exec "$recovar_python" "$launcher_py" "$@"
+export PYTHONUNBUFFERED=1
+exec "$recovar_python" -u "$launcher_py" "$@"

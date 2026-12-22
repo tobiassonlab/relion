@@ -1,6 +1,8 @@
 #include "tomogram.h"
+#include "tomo_neon_opt.h"
 #include "projection_IO.h"
 #include "tomo_ctf_helper.h"
+#include <omp.h>
 #include <src/jaz/optics/damage.h>
 #include <src/jaz/image/power_spectrum.h>
 #include <src/jaz/tomography/particle_set.h>
@@ -236,6 +238,10 @@ BufferedImage<float> Tomogram::computeNoiseWeight(int boxSize, double binning, d
 
 	BufferedImage<float> out(sh, s, fc);
 
+	const int num_threads = omp_get_max_threads();
+	const bool use_omp = (num_threads > 1 && fc > 1 && !omp_in_parallel() && relion_tomo::cpuOptMode() > 0);
+
+	#pragma omp parallel for num_threads(num_threads) schedule(static) if(use_omp)
 	for (int f = 0; f < fc; f++)
 	{
         BufferedImage<double> powSpec = PowerSpectrum::periodogramAverage2D(
@@ -260,6 +266,8 @@ BufferedImage<float> Tomogram::computeNoiseWeight(int boxSize, double binning, d
         RawImage<float> outSlice = out.getSliceRef(f);
         RadialAvg::toFftwHalf_2D_lin(frqWghts1D, sh, s, outSlice, binning);
     }
+
+	relion_tomo::checkPendingSelfCheckError();
 
 	return out;
 }

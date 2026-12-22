@@ -321,22 +321,44 @@ static __global__ void dev_ctf_window_up(double *__restrict__ F, const double *_
 // was slower than the host tail at U1 and U7).
 struct MaskTab
 {
-	int N = 0, n = 0;
+	int N = 0, n = 0, dev = -1;
 	double radius = -1., width = -1., sum_rc = 0.;
 	int *idx = NULL;
 	double *rc = NULL, *part = NULL;
+	void release()
+	{
+		if (idx || rc || part)
+		{
+			int prev_dev = -1;
+			cudaError_t derr = cudaGetDevice(&prev_dev);
+			if (derr != cudaErrorCudartUnloading)
+			{
+				if (dev >= 0 && dev != prev_dev) cudaSetDevice(dev);
+				if (idx)  cudaFree(idx);
+				if (rc)   cudaFree(rc);
+				if (part) cudaFree(part);
+				if (dev >= 0 && prev_dev >= 0 && dev != prev_dev) cudaSetDevice(prev_dev);
+			}
+			idx = NULL; rc = NULL; part = NULL;
+		}
+		N = 0; n = 0; dev = -1; radius = -1.; width = -1.; sum_rc = 0.;
+	}
+	~MaskTab() { release(); }
 };
 static const int MASK_NB = 64;   // blocks of the partial reduction (fixed: the summation order must not vary)
 inline MaskTab *maskTab(int N, double radius, double width)
 {
+	int cur_dev = -1;
+	if (cudaGetDevice(&cur_dev) != cudaSuccess)
+		return NULL;
 	thread_local MaskTab t[4];
 	thread_local int next = 0;
 	for (MaskTab &q : t)
-		if (q.N == N && q.radius == radius && q.width == width)
+		if (q.dev == cur_dev && q.N == N && q.radius == radius && q.width == width)
 			return &q;
 	MaskTab &q = t[next];
 	next = (next + 1) % 4;
-	if (q.idx) { cudaFree(q.idx); cudaFree(q.rc); cudaFree(q.part); q.idx = NULL; q.rc = q.part = NULL; }
+	q.release();
 	std::vector<int> idx;
 	std::vector<double> rc;
 	double sum = 0.;
@@ -357,11 +379,17 @@ inline MaskTab *maskTab(int N, double radius, double width)
 	}
 	q.n = (int)idx.size();
 	q.sum_rc = sum;
+	q.dev = cur_dev;
 	if (q.n > 0)
 	{
-		if (cudaMalloc(&q.idx, q.n * sizeof(int)) != cudaSuccess || cudaMalloc(&q.rc, q.n * sizeof(double)) != cudaSuccess ||
+		if (cudaMalloc(&q.idx, q.n * sizeof(int)) != cudaSuccess ||
+		    cudaMalloc(&q.rc, q.n * sizeof(double)) != cudaSuccess ||
 		    cudaMalloc(&q.part, MASK_NB * sizeof(double)) != cudaSuccess)
+		{
+			cudaGetLastError();
+			q.release();
 			return NULL;
+		}
 		cudaMemcpy(q.idx, idx.data(), q.n * sizeof(int), cudaMemcpyHostToDevice);
 		cudaMemcpy(q.rc, rc.data(), q.n * sizeof(double), cudaMemcpyHostToDevice);
 	}
@@ -456,33 +484,51 @@ static __global__ void dev_window_down_subtract(const double *__restrict__ full,
 
 struct FftPair
 {
-	int n = 0;
+	int n = 0, dev = -1;
 	cufftHandle inv = 0, fwd = 0;
-	~FftPair()
+	void release()
 	{
-		if (n) { cufftDestroy(inv); cufftDestroy(fwd); }
+		if (n)
+		{
+			int prev_dev = -1;
+			cudaError_t derr = cudaGetDevice(&prev_dev);
+			if (derr != cudaErrorCudartUnloading)
+			{
+				if (dev >= 0 && dev != prev_dev) cudaSetDevice(dev);
+				cufftDestroy(inv);
+				cufftDestroy(fwd);
+				if (dev >= 0 && prev_dev >= 0 && dev != prev_dev) cudaSetDevice(prev_dev);
+			}
+			inv = 0; fwd = 0; n = 0; dev = -1;
+		}
 	}
+	~FftPair() { release(); }
 };
 
 // cuFFT plans per worker thread and full size (a worker sees one or two sizes per E-step)
 inline FftPair *plans(int N)
 {
+	int cur_dev = -1;
+	if (cudaGetDevice(&cur_dev) != cudaSuccess)
+		return NULL;
 	thread_local FftPair p[2];
 	thread_local int next = 0;
 	for (FftPair &q : p)
-		if (q.n == N)
+		if (q.dev == cur_dev && q.n == N)
 			return &q;
 	FftPair &q = p[next];
 	next = (next + 1) % 2;
-	if (q.n) { cufftDestroy(q.inv); cufftDestroy(q.fwd); q.n = 0; }
+	q.release();
 	if (cufftPlan2d(&q.inv, N, N, CUFFT_Z2D) != CUFFT_SUCCESS)
 		return NULL;
 	if (cufftPlan2d(&q.fwd, N, N, CUFFT_D2Z) != CUFFT_SUCCESS)
 	{
 		cufftDestroy(q.inv);
+		q.inv = 0;
 		return NULL;
 	}
 	q.n = N;
+	q.dev = cur_dev;
 	return &q;
 }
 
@@ -518,6 +564,288 @@ inline void compareTail(const double *hi, const double *di, const double *hn, co
 	}
 	if ((calls & (calls - 1)) == 0)
 		std::fprintf(stderr, " I72_DEV_CHECK calls=%ld maxrel=%.3e\n", calls, maxrel);
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// v5.0.4 Fused zero-sync Multi-Body GPU subtraction + FP32 circular soft-mask + FP64 body shift.
+// Uses persistent per-(thread, device) GPU workspace (no per-particle cudaMalloc/cudaFree) and
+// zero intermediate D2H synchronizations (cosineFilterFromSums replaces two getSumOnDevice syncs).
+// Preserves exact FP64 obody_sum, CTF multiplication, unmasked subtraction, and Fourier shift math,
+// and matches Neon's FP32 transformer1 circular soft-mask path.
+struct MbSubWorkspace
+{
+	int dev_id = -1;
+	size_t cap_nyx = 0;
+	int cap_softmask = 0;
+	double *d_Fsum = NULL;
+	double *d_Fctf = NULL;
+	double *d_Fimg = NULL;
+	double *d_Fimg_nomask = NULL;
+	float *d_subSum = NULL;
+	float *d_subSumBg = NULL;
+
+	void release()
+	{
+		if (dev_id < 0)
+			return;
+		int prev_dev = -1;
+		cudaError_t gd = cudaGetDevice(&prev_dev);
+		if (gd == cudaErrorCudartUnloading)
+		{
+			dev_id = -1;
+			cap_nyx = 0;
+			cap_softmask = 0;
+			d_Fsum = d_Fctf = d_Fimg = d_Fimg_nomask = NULL;
+			d_subSum = d_subSumBg = NULL;
+			return;
+		}
+		if (cudaSetDevice(dev_id) == cudaSuccess)
+		{
+			if (d_Fsum) cudaFree(d_Fsum);
+			if (d_Fctf) cudaFree(d_Fctf);
+			if (d_Fimg) cudaFree(d_Fimg);
+			if (d_Fimg_nomask) cudaFree(d_Fimg_nomask);
+			if (d_subSum) cudaFree(d_subSum);
+			if (d_subSumBg) cudaFree(d_subSumBg);
+		}
+		else
+		{
+			cudaGetLastError();
+		}
+		if (gd == cudaSuccess && prev_dev >= 0 && prev_dev != dev_id)
+			cudaSetDevice(prev_dev);
+		d_Fsum = d_Fctf = d_Fimg = d_Fimg_nomask = NULL;
+		d_subSum = d_subSumBg = NULL;
+		cap_nyx = 0;
+		cap_softmask = 0;
+		dev_id = -1;
+	}
+
+	bool ensure(int device, size_t nyx, int softmask_blocks)
+	{
+		if (dev_id != device)
+		{
+			release();
+			dev_id = device;
+		}
+		int prev_dev = -1;
+		cudaError_t gd = cudaGetDevice(&prev_dev);
+		const bool switched = (gd != cudaSuccess || prev_dev != device);
+		if (switched && cudaSetDevice(device) != cudaSuccess)
+		{
+			cudaGetLastError();
+			dev_id = -1;
+			return false;
+		}
+		auto restore = [&]() {
+			if (switched && gd == cudaSuccess && prev_dev >= 0 && prev_dev != device)
+				cudaSetDevice(prev_dev);
+		};
+		if (nyx > cap_nyx)
+		{
+			if (d_Fsum) { cudaFree(d_Fsum); d_Fsum = NULL; }
+			if (d_Fctf) { cudaFree(d_Fctf); d_Fctf = NULL; }
+			if (d_Fimg) { cudaFree(d_Fimg); d_Fimg = NULL; }
+			if (d_Fimg_nomask) { cudaFree(d_Fimg_nomask); d_Fimg_nomask = NULL; }
+			cap_nyx = 0;
+			if (cudaMalloc(&d_Fsum,        2 * nyx * sizeof(double)) != cudaSuccess ||
+			    cudaMalloc(&d_Fctf,            nyx * sizeof(double)) != cudaSuccess ||
+			    cudaMalloc(&d_Fimg,        2 * nyx * sizeof(double)) != cudaSuccess ||
+			    cudaMalloc(&d_Fimg_nomask, 2 * nyx * sizeof(double)) != cudaSuccess)
+			{
+				cudaGetLastError();
+				release();
+				restore();
+				return false;
+			}
+			cap_nyx = nyx;
+		}
+		if (softmask_blocks > cap_softmask)
+		{
+			if (d_subSum) { cudaFree(d_subSum); d_subSum = NULL; }
+			if (d_subSumBg) { cudaFree(d_subSumBg); d_subSumBg = NULL; }
+			cap_softmask = 0;
+			if (cudaMalloc(&d_subSum,   (size_t)softmask_blocks * sizeof(float)) != cudaSuccess ||
+			    cudaMalloc(&d_subSumBg, (size_t)softmask_blocks * sizeof(float)) != cudaSuccess)
+			{
+				cudaGetLastError();
+				release();
+				restore();
+				return false;
+			}
+			cap_softmask = softmask_blocks;
+		}
+		restore();
+		return true;
+	}
+
+	~MbSubWorkspace() { release(); }
+};
+
+inline MbSubWorkspace *mbSubWorkspace(int device, size_t nyx, int softmask_blocks)
+{
+	struct Holder
+	{
+		enum { MAX_DEVS = 8 };
+		MbSubWorkspace ws[MAX_DEVS];
+		int next = 0;
+		MbSubWorkspace *get(int dev, size_t n, int sb)
+		{
+			for (int i = 0; i < MAX_DEVS; i++)
+				if (ws[i].dev_id == dev)
+					return ws[i].ensure(dev, n, sb) ? &ws[i] : NULL;
+			for (int i = 0; i < MAX_DEVS; i++)
+				if (ws[i].dev_id < 0)
+					return ws[i].ensure(dev, n, sb) ? &ws[i] : NULL;
+			MbSubWorkspace &slot = ws[next];
+			next = (next + 1) % MAX_DEVS;
+			return slot.ensure(dev, n, sb) ? &slot : NULL;
+		}
+	};
+	thread_local Holder h;
+	return h.get(device, nyx, softmask_blocks);
+}
+
+// Multiply d_Fsum by d_Fctf in place (FP64, when d_Fctf != NULL), apply even-Y CenterFFTbySign,
+// and window up into FP32 transformer1.fouriers (d_full must be zeroed when Xf > X).
+static __global__ void k_mbCtfSignWindowUp(
+		double *__restrict__ d_Fsum,
+		const double *__restrict__ d_Fctf,
+		float2 *__restrict__ d_full,
+		int Y, int X, int Yf, int Xf)
+{
+	const int n = blockIdx.x * blockDim.x + threadIdx.x;
+	if (n >= Y * X)
+		return;
+	const int i = n / X;
+	const int j = n - i * X;
+	double vr = d_Fsum[2 * (size_t)n];
+	double vi = d_Fsum[2 * (size_t)n + 1];
+	if (d_Fctf != NULL)
+	{
+		const double c = d_Fctf[n];
+		vr *= c;
+		vi *= c;
+		d_Fsum[2 * (size_t)n] = vr;
+		d_Fsum[2 * (size_t)n + 1] = vi;
+	}
+	const double sgn = (((i ^ j) & 1) != 0) ? -1.0 : 1.0;
+	const int ip = (i < X) ? i : (i - Y);
+	if (Xf == X || (ip * ip + j * j <= (X - 1) * (X - 1)))
+	{
+		const size_t o = (size_t)((ip < 0) ? (ip + Yf) : ip) * (size_t)Xf + (size_t)j;
+		d_full[o] = make_float2((float)(vr * sgn), (float)(vi * sgn));
+	}
+}
+
+// Scale transformer1.fouriers by inv_real_size (FP32), window down, apply even-Y CenterFFTbySign,
+// subtract masked projection from d_Fimg (FP64), optionally subtract unmasked d_Fsum from
+// d_Fimg_nomask (FP64), and apply exact FP64 Fourier phase shift to both.
+static __global__ void k_mbWindowDownSubShift(
+		const float2 *__restrict__ d_full,
+		int Yf, int Xf, float inv_real_size,
+		const double *__restrict__ d_Fsum,
+		double *__restrict__ d_Fimg,
+		double *__restrict__ d_Fimg_nomask,
+		int Y, int X,
+		int do_nomask,
+		double xs, double ys, int noshift)
+{
+	const int n = blockIdx.x * blockDim.x + threadIdx.x;
+	if (n >= Y * X)
+		return;
+	const int i = n / X;
+	const int j = n - i * X;
+	const int ip = (i < X) ? i : (i - Y);
+	const size_t o = (size_t)((ip < 0) ? (ip + Yf) : ip) * (size_t)Xf + (size_t)j;
+	const float2 fv = d_full[o];
+	const float mr_f = fv.x * inv_real_size;
+	const float mi_f = fv.y * inv_real_size;
+	const double sgn = (((i ^ j) & 1) != 0) ? -1.0 : 1.0;
+	double ar = d_Fimg[2 * (size_t)n]     - (double)mr_f * sgn;
+	double ai = d_Fimg[2 * (size_t)n + 1] - (double)mi_f * sgn;
+	double br = d_Fimg_nomask[2 * (size_t)n];
+	double bi = d_Fimg_nomask[2 * (size_t)n + 1];
+	if (do_nomask)
+	{
+		br -= d_Fsum[2 * (size_t)n];
+		bi -= d_Fsum[2 * (size_t)n + 1];
+	}
+	if (!noshift)
+	{
+		const int y = (i < X) ? i : (i - Y);
+		double sb, ca;
+		sincos(__dmul_rn(2. * I72_PI, __dadd_rn(__dmul_rn((double)j, xs), __dmul_rn((double)y, ys))), &sb, &ca);
+		{
+			const double ac = __dmul_rn(ca, ar), bd = __dmul_rn(sb, ai), abcd = __dmul_rn(__dadd_rn(ca, sb), __dadd_rn(ar, ai));
+			ar = __dsub_rn(ac, bd);
+			ai = __dsub_rn(__dsub_rn(abcd, ac), bd);
+		}
+		{
+			const double ac = __dmul_rn(ca, br), bd = __dmul_rn(sb, bi), abcd = __dmul_rn(__dadd_rn(ca, sb), __dadd_rn(br, bi));
+			br = __dsub_rn(ac, bd);
+			bi = __dsub_rn(__dsub_rn(abcd, ac), bd);
+		}
+	}
+	d_Fimg[2 * (size_t)n]            = ar;
+	d_Fimg[2 * (size_t)n + 1]        = ai;
+	d_Fimg_nomask[2 * (size_t)n]     = br;
+	d_Fimg_nomask[2 * (size_t)n + 1] = bi;
+}
+
+// Zero-copy H7-S10 variant: updates device-resident float2 pd->fimg and pd->fimgNomask in place
+// (using FP64 internal arithmetic for subtraction and phase shift, computing sincos once per pixel)
+// so Multi-Body needs ZERO H2D/D2H transfers and ZERO host stream syncs across the entire E-step.
+static __global__ void k_mbWindowDownSubShiftF32(
+		const float2 *__restrict__ d_full,
+		int Yf, int Xf, float inv_real_size,
+		const double *__restrict__ d_Fsum,
+		float2 *__restrict__ d_Fimg_f32,
+		float2 *__restrict__ d_Fimg_nomask_f32,
+		int Y, int X,
+		int do_nomask,
+		double xs, double ys, int noshift)
+{
+	const int n = blockIdx.x * blockDim.x + threadIdx.x;
+	if (n >= Y * X)
+		return;
+	const int i = n / X;
+	const int j = n - i * X;
+	const int ip = (i < X) ? i : (i - Y);
+	const size_t o = (size_t)((ip < 0) ? (ip + Yf) : ip) * (size_t)Xf + (size_t)j;
+	const float2 fv = d_full[o];
+	const float mr_f = fv.x * inv_real_size;
+	const float mi_f = fv.y * inv_real_size;
+	const double sgn = (((i ^ j) & 1) != 0) ? -1.0 : 1.0;
+	const float2 img0 = d_Fimg_f32[n];
+	const float2 nom0 = d_Fimg_nomask_f32[n];
+	double ar = (double)img0.x - (double)mr_f * sgn;
+	double ai = (double)img0.y - (double)mi_f * sgn;
+	double br = (double)nom0.x;
+	double bi = (double)nom0.y;
+	if (do_nomask)
+	{
+		br -= d_Fsum[2 * (size_t)n];
+		bi -= d_Fsum[2 * (size_t)n + 1];
+	}
+	if (!noshift)
+	{
+		const int y = (i < X) ? i : (i - Y);
+		double sb, ca;
+		sincos(__dmul_rn(2. * I72_PI, __dadd_rn(__dmul_rn((double)j, xs), __dmul_rn((double)y, ys))), &sb, &ca);
+		{
+			const double ac = __dmul_rn(ca, ar), bd = __dmul_rn(sb, ai), abcd = __dmul_rn(__dadd_rn(ca, sb), __dadd_rn(ar, ai));
+			ar = __dsub_rn(ac, bd);
+			ai = __dsub_rn(__dsub_rn(abcd, ac), bd);
+		}
+		{
+			const double ac = __dmul_rn(ca, br), bd = __dmul_rn(sb, bi), abcd = __dmul_rn(__dadd_rn(ca, sb), __dadd_rn(br, bi));
+			br = __dsub_rn(ac, bd);
+			bi = __dsub_rn(__dsub_rn(abcd, ac), bd);
+		}
+	}
+	d_Fimg_f32[n]        = make_float2((float)ar, (float)ai);
+	d_Fimg_nomask_f32[n] = make_float2((float)br, (float)bi);
 }
 
 } // namespace i72g

@@ -47,6 +47,9 @@ if [ -f "${UPSTREAM_DIR}/README.md" ]; then
     cp -a "${UPSTREAM_DIR}/README.md" "${TMP_DIR}/README.md"
 fi
 
+# Normalize CRLF line endings in staged upstream .py files (e.g. map_refine.py) before patching
+find "${TMP_DIR}/spIsoNet" -type f -name '*.py' -exec sed -i 's/\r$//' {} +
+
 (cd "${TMP_DIR}" && patch -p1 --no-backup-if-mismatch < "${PATCH_FILE}")
 cp -f "${DAEMON_FILE}" "${TMP_DIR}/spIsoNet/bin/daemon.py"
 chmod 755 "${TMP_DIR}/spIsoNet/bin/daemon.py" \

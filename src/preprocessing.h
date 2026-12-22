@@ -25,6 +25,8 @@
 #include <glob.h>
 #include <vector>
 #include <string>
+#include <cstdlib>
+#include <cstdint>
 #include <stdlib.h>
 #include <stdio.h>
 #include "src/image.h"
@@ -39,6 +41,53 @@
 
 struct ReextractAhoCorasickIndex;
 
+inline bool isPreprocessStockParityEnvSet()
+{
+	const char *sp = std::getenv("RELION_STOCK_PARITY");
+	return (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0);
+}
+
+// Runtime toggle for SPA Extract / Operate optimizations:
+//   0 = legacy behavior (also forced when RELION_STOCK_PARITY=1)
+//   1 = optimized path (default)
+//   2 = live differential self-check comparing fast path vs legacy/CPU path (REPORT_ERROR on mismatch/NaN)
+inline int getPreprocessOptMode()
+{
+	if (isPreprocessStockParityEnvSet())
+		return 0;
+	const char *env = std::getenv("RELION_PREPROCESS_OPT");
+	if (env == NULL || env[0] == '\0')
+		return 1;
+	int v = std::atoi(env);
+	if (v < 0) return 0;
+	if (v > 2) return 2;
+	return v;
+}
+
+// Runtime toggle for MPI dynamic SHM micrograph load balancing:
+//   0 = static round-robin / LPT (also forced when RELION_STOCK_PARITY=1)
+//   1 = intra-node MPI_Win_allocate_shared atomic work queue for fn_data == "" (default)
+//   2 = dynamic SHM work queue + MPI_Allreduce exact-once verification & balance summary
+inline int getPreprocessMpiBalanceMode()
+{
+	if (isPreprocessStockParityEnvSet())
+		return 0;
+	const char *env = std::getenv("RELION_PREPROCESS_MPI_BALANCE");
+	if (env == NULL || env[0] == '\0')
+		return 1;
+	int v = std::atoi(env);
+	if (v < 0) return 0;
+	if (v > 2) return 2;
+	return v;
+}
+
+struct DynamicMicWorkSource
+{
+	uint64_t *shm_counter = NULL;          // Shared atomic counter over [0, mic_indices.size())
+	std::vector<int> *claimed_mask = NULL; // Optional per-rank verification mask (bal_mode == 2)
+	long int local_claimed = 0;            // Number of micrographs claimed by this rank
+};
+
 class Preprocessing
 {
 public:
@@ -51,11 +100,12 @@ public:
 	// Verbosity
 	int verb;
 
-	// CPU threading & opt-in GPU options (Wave 8)
+	// CPU threading & opt-in GPU options
 	int nr_threads;
 	bool do_gpu;
 	std::string gpu_ids;
 	int gpu_dev_id;
+	std::vector<int> gpu_dev_ids;
 	size_t min_free_gpu_bytes;
 
 	// MPI context (populated by PreprocessingMpi; defaults to single-process)
@@ -303,7 +353,8 @@ public:
 		const std::vector<long int> &mic_indices,
 		bool retain_mdts_in_ram,
 		std::vector<uint8_t> *out_mic_used = NULL,
-		bool show_progress = true);
+		bool show_progress = true,
+		DynamicMicWorkSource *dyn_src = NULL);
 	void readHelicalCoordinatesWithDims(
 		FileName fn_mic, FileName fn_coord, MetaDataTable &MD,
 		int xdim, int ydim, int zdim, long int ndim, RFLOAT mic_angpix);

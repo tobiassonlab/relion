@@ -1,6 +1,7 @@
 #ifndef TOMO_BP_PROGRAM_H
 #define TOMO_BP_PROGRAM_H
 
+#include <cstddef>
 #include <string>
 #include <vector>
 #include <src/filename.h>
@@ -61,11 +62,16 @@ class ReconstructSnrOptimisation : public FastDifferentiableOptimization
 
 };
 
+struct TomoAsyncIoContext;
+struct TomoReconTask;
+
 class TomoBackprojectProgram
 {
 	public:
 		
-		TomoBackprojectProgram(){}
+		TomoBackprojectProgram()
+			: do_gpu(false), gpu_active(false), gpu_dev_id(-1),
+			  min_free_gpu_bytes(0), mpi_rank(0), mpi_size(1) {}
 			
 			int n_threads;
 			int w, h, d;
@@ -80,12 +86,21 @@ class TomoBackprojectProgram
             double BfactorPerElectronDose;
             double lambda;
 
+            bool do_gpu;
+            std::string gpu_ids;
+            bool gpu_active;
+            int gpu_dev_id;
+            size_t min_free_gpu_bytes;
+            int mpi_rank;
+            int mpi_size;
+
             std::vector<long> tomoIndexTodo;
 			OptimisationSet optimisationSet;
 			TomogramSet tomogramSet;
 
 		void readParameters(int argc, char *argv[]);
 		void initialise(bool verbose = true);
+        void configureGpuDevice(int rank, int size, bool verbose = true);
         void run(int rank = 0, int size = 1);
         void writeOutput(bool do_all_metadata = false);
         void initialiseCtfScaleFactors(int tomoIndex, Tomogram &tomogram);
@@ -95,6 +110,12 @@ class TomoBackprojectProgram
         void reconstructOneTomogramFourier(int tomoIndex);
         void setMetaDataAllTomograms();
     private:
+        void reconstructOneTomogramImpl(int tomoIndex, bool doEven, bool doOdd,
+                                        TomoAsyncIoContext* asyncCtx,
+                                        const TomoReconTask* nextTask);
+        void reconstructOneTomogramFourierImpl(int tomoIndex,
+                                               TomoAsyncIoContext* asyncCtx,
+                                               const TomoReconTask* nextTask);
         FileName getOutputFileName(int index, bool nameEven, bool nameOdd, bool is_2dproj = false);
 };
 

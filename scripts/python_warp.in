@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# Copyright (C) 2026 Ole Unseld / RELION-5 Neon contributors
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Out-of-process launcher for RELION-5 Neon Warp/WarpTools integration.
+
+set -euo pipefail
+
+unset LC_ALL
+export LC_NUMERIC=C
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export MPLBACKEND="${MPLBACKEND:-Agg}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# 1. Locate neon_tools package root (installed share/ first, then CMake source, then sibling)
+NEON_TOOLS_ROOT=""
+if [[ -d "${SCRIPT_DIR}/../share/relion/neon_tools/warp" ]]; then
+    NEON_TOOLS_ROOT="${SCRIPT_DIR}/../share/relion/neon_tools"
+elif [[ -n "@NEON_WARP_SOURCE_DIR@" && "@NEON_WARP_SOURCE_DIR@" != @*@ && -d "@NEON_WARP_SOURCE_DIR@" ]]; then
+    NEON_TOOLS_ROOT="$(dirname "@NEON_WARP_SOURCE_DIR@")"
+elif [[ -d "${SCRIPT_DIR}/../neon_tools/warp" ]]; then
+    NEON_TOOLS_ROOT="${SCRIPT_DIR}/../neon_tools"
+elif [[ -d "${SCRIPT_DIR}/../../neon_tools/warp" ]]; then
+    NEON_TOOLS_ROOT="${SCRIPT_DIR}/../../neon_tools"
+fi
+
+if [[ -z "${NEON_TOOLS_ROOT}" ]]; then
+    echo "[relion_warp] ERROR: Could not locate neon_tools/warp package directory." >&2
+    exit 1
+fi
+
+# 2. Propagate CMake-configured Warp environment prefix if user has not overridden it
+if [[ -z "${WARP_ENV_PREFIX:-}" && -n "@WARP_ENV_PREFIX@" && "@WARP_ENV_PREFIX@" != @*@ && -d "@WARP_ENV_PREFIX@" ]]; then
+    export WARP_ENV_PREFIX="@WARP_ENV_PREFIX@"
+fi
+
+# 3. Select Python interpreter: prefer warp-neon env python (has onnxruntime/scipy/tifffile/mrcfile),
+#    falling back to RELION python, then system python3.
+PYTHON_BIN=""
+if [[ -n "${RELION_WARP_PYTHON:-}" && -x "${RELION_WARP_PYTHON}" ]]; then
+    PYTHON_BIN="${RELION_WARP_PYTHON}"
+elif [[ -n "${WARP_ENV_PREFIX:-}" && -x "${WARP_ENV_PREFIX}/bin/python" ]]; then
+    PYTHON_BIN="${WARP_ENV_PREFIX}/bin/python"
+else
+    # Check sibling warp-neon / warp conda envs relative to RELION python
+    RELION_PY="@PYTHON_EXE_PATH@"
+    if [[ -n "${RELION_PY}" && "${RELION_PY}" != @*@ && -x "${RELION_PY}" ]]; then
+        ENVS_DIR="$(cd "$(dirname "${RELION_PY}")/../.." 2>/dev/null && pwd || true)"
+        for cand_env in warp-neon warp; do
+            if [[ -n "${ENVS_DIR}" && -x "${ENVS_DIR}/${cand_env}/bin/python" ]]; then
+                PYTHON_BIN="${ENVS_DIR}/${cand_env}/bin/python"
+                export WARP_ENV_PREFIX="${WARP_ENV_PREFIX:-${ENVS_DIR}/${cand_env}}"
+                break
+            fi
+        done
+        if [[ -z "${PYTHON_BIN}" ]]; then
+            PYTHON_BIN="${RELION_PY}"
+        fi
+    fi
+fi
+
+if [[ -z "${PYTHON_BIN}" ]]; then
+    for base in "${CONDA_BASE:-}" "$HOME/miniconda3" "$HOME/miniforge3" "$HOME/mambaforge" "$HOME/anaconda3"; do
+        [[ -n "$base" ]] || continue
+        for cand_env in warp-neon warp relion-5.1 relion-5.0; do
+            if [[ -x "${base}/envs/${cand_env}/bin/python" ]]; then
+                PYTHON_BIN="${base}/envs/${cand_env}/bin/python"
+                break 2
+            fi
+        done
+    done
+fi
+
+if [[ -z "${PYTHON_BIN}" ]]; then
+    PYTHON_BIN="$(command -v python3 || true)"
+fi
+
+if [[ -z "${PYTHON_BIN}" ]]; then
+    echo "[relion_warp] ERROR: Could not locate a Python 3 interpreter." >&2
+    exit 1
+fi
+
+export PYTHONPATH="${NEON_TOOLS_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+export RELION_NEON_BIN_DIR="${SCRIPT_DIR}"
+export PYTHONUNBUFFERED=1
+exec "${PYTHON_BIN}" -u -m warp "$@"

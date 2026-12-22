@@ -127,6 +127,13 @@ public:
 	std::vector<char> mask_kind;
 	std::vector<MultidimArray<float> > masks_bodies_f;
 	std::vector<int> mask_recipe_i, mask_recipe_o;
+	// RELION_MULTIBODY_HOST_MEM=2 (live self-check): stock full-grid copy of every masks_bodies entry; every
+	// bodyMaskFull() expansion is compared bit for bit against it (REPORT_ERROR on mismatch).
+	std::vector<MultidimArray<RFLOAT> > masks_bodies_ref;
+	// RELION_MULTIBODY_HOST_MEM: 0 = stock mask storage and host projector lifetime; 1 (default) = compact body
+	// masks (relion_refine only) and earlier release of host projectors (MPI); 2 = as 1 plus live self-checks.
+	// Respects RELION_STOCK_PARITY=1 -> 0.
+	static int multibodyHostMemMode();
 
 	// Vector with center-of-mass coordinates for all bodies in multi-body refinement
 	std::vector<Matrix1D<RFLOAT> > com_bodies;
@@ -362,6 +369,7 @@ public:
 			masks_bodies_f = MD.masks_bodies_f;
 			mask_recipe_i = MD.mask_recipe_i;
 			mask_recipe_o = MD.mask_recipe_o;
+			masks_bodies_ref = MD.masks_bodies_ref;
 			body_mask_full_zdim = MD.body_mask_full_zdim; body_mask_full_ydim = MD.body_mask_full_ydim; body_mask_full_xdim = MD.body_mask_full_xdim;
 			body_mask_full_zinit = MD.body_mask_full_zinit; body_mask_full_yinit = MD.body_mask_full_yinit; body_mask_full_xinit = MD.body_mask_full_xinit;
 			com_bodies = MD.com_bodies;
@@ -414,7 +422,9 @@ public:
 		masks_bodies_f.clear();
 		mask_recipe_i.clear();
 		mask_recipe_o.clear();
+		masks_bodies_ref.clear();
 		body_mask_full_zdim = body_mask_full_ydim = body_mask_full_xdim = 0;
+		body_mask_full_zinit = body_mask_full_yinit = body_mask_full_xinit = 0;
 		com_bodies.clear();
 		orient_bodies.clear();
 		sigma_tilt_bodies.clear();
@@ -501,6 +511,7 @@ public:
 	bool bodyMaskIsCompact(int imask) const;
 	// Full-grid view of masks_bodies[imask]: the stored array itself, or scratch filled bit-exactly from the compact copy
 	const MultidimArray<RFLOAT> &bodyMaskFull(int imask, MultidimArray<RFLOAT> &scratch) const;
+	const MultidimArray<RFLOAT> &bodyMaskFullView(int imask, MultidimArray<RFLOAT> &scratch) const;
 
 	/** Write out a Bild file with the COMs and directions or rotation for each body */
 	void writeBildFileBodies(FileName fn_bild);

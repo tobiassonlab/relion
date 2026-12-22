@@ -34,7 +34,9 @@ __global__ void cuda_kernel_wavg(
 		unsigned long translation_num,
 		XFLOAT weight_norm,
 		XFLOAT significant_weight,
-		XFLOAT part_scale)
+		XFLOAT part_scale,
+		const unsigned * __restrict__ g_active_idx = nullptr,
+		unsigned active_num = 0u)
 {
 	const int bid = blockIdx.x;
 	const int tid = threadIdx.x;
@@ -107,13 +109,15 @@ __global__ void cuda_kernel_wavg(
 		step_y = block_sz / imgX;
 	}
 
-	const unsigned pass_num = (unsigned)ceilfracf(image_size, block_sz);
+	const unsigned n_pix = (DATA3D && g_active_idx != nullptr) ? active_num : image_size;
+	const unsigned pass_num = (unsigned)ceilfracf(n_pix, block_sz);
 	for (unsigned pass = 0; pass < pass_num; pass++)
 	{
-		const unsigned pixel = pass * block_sz + tid;
+		const unsigned slot = pass * block_sz + tid;
 
-		if (pixel < image_size)
+		if (slot < n_pix)
 		{
+			const unsigned pixel = (DATA3D && g_active_idx != nullptr) ? __ldg(&g_active_idx[slot]) : slot;
 			int x, y, z = 0;
 			if (DATA3D)
 			{

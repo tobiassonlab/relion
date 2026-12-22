@@ -2,7 +2,11 @@
 #include "ansi_codes.h"
 #include <src/time.h>
 #include <src/args.h>
+#include <algorithm>
 #include <iomanip>
+#include <mutex>
+
+namespace { std::mutex log_progress_mutex; }
 
 Logger* Log::logger = new FancyLogger();
 long int Log::lastItemsDone_global = -1;
@@ -50,6 +54,7 @@ void Log::endSection()
 
 void Log::beginProgress(std::string name, long int totalItems)
 {
+	std::lock_guard<std::mutex> lk(log_progress_mutex);
 	lastItemsDone_global = -1;
 	totalItems_global = totalItems;
 	
@@ -58,11 +63,18 @@ void Log::beginProgress(std::string name, long int totalItems)
 
 void Log::updateProgress(long int itemsDone)
 {
-	if ( lastItemsDone_global > 0 && 
-	    ((itemsDone - lastItemsDone_global) < (totalItems_global / MAX_UPDATES_PER_BAR))) 
-	{
+	std::lock_guard<std::mutex> lk(log_progress_mutex);
+	if (totalItems_global <= 0)
 		return;
-	}
+	if (totalItems_global > 1 && itemsDone >= totalItems_global)
+		itemsDone = totalItems_global - 1;
+	if (itemsDone <= 0)
+		return;
+	if (lastItemsDone_global >= 0 && itemsDone <= lastItemsDone_global)
+		return;
+	const long int min_step = std::max<long int>(1, totalItems_global / MAX_UPDATES_PER_BAR);
+	if (lastItemsDone_global >= 0 && (itemsDone - lastItemsDone_global) < min_step)
+		return;
 	
 	lastItemsDone_global = itemsDone;
 	
@@ -71,6 +83,7 @@ void Log::updateProgress(long int itemsDone)
 
 void Log::endProgress()
 {
+	std::lock_guard<std::mutex> lk(log_progress_mutex);
 	lastItemsDone_global = -1;
 	totalItems_global = 0;
 	

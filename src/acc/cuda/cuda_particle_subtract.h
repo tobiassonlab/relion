@@ -15,10 +15,32 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include "src/macros.h"
 #include "src/complex.h"
+
+// Runtime toggle for Particle Subtraction optimizations (S1..S5):
+//   0 = legacy/stock path (forced when RELION_STOCK_PARITY=1)
+//   1 = optimized path (default)
+//   2 = live differential self-check against legacy/stock path (REPORT_ERROR on mismatch/NaN)
+inline int relionSubtractOptMode()
+{
+	static const int mode = []() -> int {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
+			return 0;
+		const char *env = std::getenv("RELION_SUBTRACT_OPT");
+		if (env == NULL || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
 
 #ifdef _CUDA_ENABLED
 
@@ -115,6 +137,21 @@ struct CudaSubtractSessionConfig
 	// All distinct even input box sizes processed by this rank
 	std::vector<int> unique_box_sizes;
 	int max_optics_per_box;
+
+	// Optimization mode (0 = legacy, 1 = optimized, 2 = live self-check)
+	int opt_mode;
+
+	CudaSubtractSessionConfig()
+		: gpu_dev_id(-1), min_free_bytes(0),
+		  vol_xdim(0), vol_ydim(0), vol_zdim(0),
+		  vol_start_y(0), vol_start_z(0),
+		  r_max_ref_2(0), r_min_nn_ref_2(0), is_trilinear(1),
+		  nr_bodies(1), num_active_proj(0), require_all_proj(0),
+		  do_ctf(0), ctf_phase_flipped(0), intact_ctf_first_peak(0),
+		  do_scale_correction(0), do_ssnr(0), ssnr_len(0),
+		  write_float16(0), out_boxsize_opt(-1),
+		  max_optics_per_box(0), opt_mode(relionSubtractOptMode())
+	{}
 };
 
 // Per-box-size configuration (reused while keeping 3D projector(s) resident)
@@ -130,7 +167,7 @@ struct CudaParticleSubtractContext;
 /**
  * Create GPU subtraction context.
  * Holds per-GPU CudaDeviceSemGuard ('SUBT') ONLY around cudaMemGetInfo() + fixed
- * allocations inside Create() — NEVER across MPI collectives or compute loops.
+ * allocations inside Create() - NEVER across MPI collectives or compute loops.
  * Returns NULL with descriptive fail_reason on insufficient VRAM or any CUDA error.
  */
 CudaParticleSubtractContext *cudaParticleSubtractCreate(
@@ -138,6 +175,16 @@ CudaParticleSubtractContext *cudaParticleSubtractCreate(
 	const Complex * const *h_active_projs,
 	bool &out_all_proj_resident,
 	std::string &fail_reason);
+
+/**
+ * Number of pinned host ring slots allocated for this context (2..4).
+ */
+int cudaParticleSubtractGetNumHostSlots(const CudaParticleSubtractContext *ctx);
+
+/**
+ * Last error or self-check failure message (empty string if none).
+ */
+const char *cudaParticleSubtractGetLastError(const CudaParticleSubtractContext *ctx);
 
 /**
  * Configure 2D cuFFT plans, batch capacity, and optics LUTs for one unique input box_size
@@ -161,7 +208,7 @@ bool cudaParticleSubtractUploadProjector(
 	const Complex *h_proj_data);
 
 /**
- * Accessor for pinned host input slot (in_slot in {0, 1}).
+ * Accessor for pinned host input slot (in_slot in [0, num_host_slots)).
  */
 float *cudaParticleSubtractGetInputSlot(
 	CudaParticleSubtractContext *ctx,
@@ -170,7 +217,7 @@ float *cudaParticleSubtractGetInputSlot(
 	CudaSubtractBodyTransform **out_transforms);
 
 /**
- * Accessor for pinned host output slot (out_slot in {0, 1}; NULL when do_ssnr == 1).
+ * Accessor for pinned host output slot (out_slot in [0, num_host_slots); NULL when do_ssnr == 1).
  */
 unsigned char *cudaParticleSubtractGetOutputSlot(
 	CudaParticleSubtractContext *ctx,
@@ -178,8 +225,9 @@ unsigned char *cudaParticleSubtractGetOutputSlot(
 	CudaSubtractSliceStats **out_stats);
 
 /**
- * Enqueue H2D -> pre-FFT -> D2Z -> fused subtract -> (if !do_ssnr: Z2D -> post-iFFT -> D2H)
- * on ctx->stream. Records h2d_done[in_slot] (and d2h_done[out_slot] when !do_ssnr).
+ * Enqueue H2D (stream_h2d) -> compute (stream_compute) -> D2H (stream_d2h) using
+ * double-buffered device I/O slots and non-blocking event handshakes.
+ * WaitH2D(in_slot) waits ONLY on stream_h2d completion for in_slot.
  */
 bool cudaParticleSubtractSubmit(
 	CudaParticleSubtractContext *ctx,

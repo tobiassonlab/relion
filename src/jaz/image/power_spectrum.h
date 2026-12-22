@@ -4,6 +4,8 @@
 #include "raw_image.h"
 #include "resampling.h"
 #include "radial_avg.h"
+#include <src/jaz/math/fft.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
 
 
 class PowerSpectrum
@@ -98,7 +100,7 @@ template <class T>
 std::vector<double> PowerSpectrum::fromFftwHalf(const RawImage<tComplex<T>>& complex)
 {
 	const int wh = complex.xdim;
-	const int w  = 2 * (w - 1);
+	const int w  = 2 * (wh - 1);
 	const int h  = complex.ydim;
 	const int b  = wh;
 
@@ -184,7 +186,12 @@ BufferedImage<double> PowerSpectrum::periodogramAverage2D(
 	
 	int count = 0;
 	
+	const bool use_cached = (relion_tomo::cpuOptMode() > 0);
 	BufferedImage<dComplex> clutterFS;
+	if (use_cached)
+	{
+		clutterFS.resize(w_block/2 + 1, h_block);
+	}
 	
 	for (int by = 0; by <= (h_img - h_block) / step_y; by++)
 	for (int bx = 0; bx <= (w_img - w_block) / step_x; bx++)
@@ -198,7 +205,14 @@ BufferedImage<double> PowerSpectrum::periodogramAverage2D(
 			blockSpec(x,y) = (double)img(origin_x + x, origin_y + y, z);
 		}
 				
-		FFT::FourierTransform(blockSpec, clutterFS, FFT::Both);
+		if (use_cached)
+		{
+			FFT::FourierTransform2D_cached(blockSpec, clutterFS, FFT::Both);
+		}
+		else
+		{
+			FFT::FourierTransform(blockSpec, clutterFS, FFT::Both);
+		}
 		
 		for (int y = 0; y < h_block; y++)
 		for (int x = 0; x < w_block/2+1; x++)

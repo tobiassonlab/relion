@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -15,6 +16,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits.h>
+#include <locale>
 #include <mutex>
 #include <signal.h>
 #include <spawn.h>
@@ -108,7 +110,7 @@ std::string resolveTopazExecutable(const std::string &requested)
 
 bool writeFloatBinaryFile(const std::string &path, const float *buf, size_t count)
 {
-	int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0600);
+	int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
 	if (fd < 0)
 		return false;
 	const unsigned char *p = reinterpret_cast<const unsigned char*>(buf);
@@ -167,13 +169,98 @@ bool extractJsonIntField(const std::string &json, const std::string &key, long l
 	return (endp != NULL && endp != json.c_str() + pos);
 }
 
+// Async-signal-safe registry of active Topaz /dev/shm temp files for SIGTERM/SIGINT cleanup.
+static const int kMaxTopazShmSlots = 16;
+static char g_topaz_shm_paths[kMaxTopazShmSlots][PATH_MAX];
+static std::atomic<int> g_topaz_shm_state[kMaxTopazShmSlots]; // 0=free, 1=writing, 2=active
+static_assert(std::atomic<int>::is_always_lock_free, "atomic<int> must be lock-free for signal safety");
+static std::atomic<bool> g_topaz_sig_installed{false};
+static struct sigaction g_topaz_prev_sigterm;
+static struct sigaction g_topaz_prev_sigint;
+static std::atomic<bool> g_topaz_has_prev_sigterm{false};
+static std::atomic<bool> g_topaz_has_prev_sigint{false};
+
+void topazShmSignalHandler(int sig)
+{
+	for (int i = 0; i < kMaxTopazShmSlots; i++)
+	{
+		if (g_topaz_shm_state[i].load(std::memory_order_acquire) == 2 && g_topaz_shm_paths[i][0] != '\0')
+			unlink(g_topaz_shm_paths[i]);
+	}
+	const struct sigaction *prev = NULL;
+	if (sig == SIGTERM && g_topaz_has_prev_sigterm.load(std::memory_order_acquire))
+		prev = &g_topaz_prev_sigterm;
+	else if (sig == SIGINT && g_topaz_has_prev_sigint.load(std::memory_order_acquire))
+		prev = &g_topaz_prev_sigint;
+
+	if (prev != NULL && !(!(prev->sa_flags & SA_SIGINFO) && prev->sa_handler == topazShmSignalHandler))
+		sigaction(sig, prev, NULL);
+	else
+		std::signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+void installTopazShmSignalHandlers()
+{
+	if (!g_topaz_sig_installed.exchange(true, std::memory_order_acq_rel))
+	{
+		auto installOne = [](int sig, struct sigaction &prev_out, std::atomic<bool> &has_prev) {
+			struct sigaction prev;
+			std::memset(&prev, 0, sizeof(prev));
+			if (sigaction(sig, NULL, &prev) == 0)
+			{
+				if (!(prev.sa_flags & SA_SIGINFO) && prev.sa_handler == SIG_IGN)
+					return; // Preserve SIG_IGN (e.g. nohup)
+				prev_out = prev;
+				has_prev.store(true, std::memory_order_release);
+			}
+			struct sigaction sa;
+			std::memset(&sa, 0, sizeof(sa));
+			sa.sa_handler = topazShmSignalHandler;
+			sigemptyset(&sa.sa_mask);
+			sa.sa_flags = SA_RESETHAND;
+			sigaction(sig, &sa, NULL);
+		};
+		installOne(SIGTERM, g_topaz_prev_sigterm, g_topaz_has_prev_sigterm);
+		installOne(SIGINT, g_topaz_prev_sigint, g_topaz_has_prev_sigint);
+	}
+}
+
 struct ShmFileCleanupGuard
 {
 	std::string path;
-	~ShmFileCleanupGuard()
+	int slot = -1;
+	explicit ShmFileCleanupGuard(const std::string &p) : path(p)
 	{
 		if (!path.empty())
+		{
+			installTopazShmSignalHandlers();
+			if (path.size() < PATH_MAX)
+			{
+				for (int i = 0; i < kMaxTopazShmSlots; i++)
+				{
+					int expected = 0;
+					if (g_topaz_shm_state[i].compare_exchange_strong(expected, 1, std::memory_order_acq_rel))
+					{
+						std::memcpy(g_topaz_shm_paths[i], path.c_str(), path.size() + 1);
+						g_topaz_shm_state[i].store(2, std::memory_order_release);
+						slot = i;
+						break;
+					}
+				}
+			}
+		}
+	}
+	~ShmFileCleanupGuard()
+	{
+		// Unlink file before releasing signal-handler slot so SIGTERM cannot leak path in between.
+		if (!path.empty())
 			unlink(path.c_str());
+		if (slot >= 0)
+		{
+			g_topaz_shm_state[slot].store(0, std::memory_order_release);
+			slot = -1;
+		}
 	}
 };
 
@@ -595,15 +682,18 @@ bool TopazDaemonClient::extractFromBuffer(
 	}
 
 	std::ostringstream req;
+	req.imbue(std::locale::classic());
 	req << std::setprecision(15);
+	const double safe_thresh = std::isfinite(threshold) ? threshold : 0.0;
+	const double safe_upscale = (std::isfinite(up_scale) && up_scale > 0.0) ? up_scale : 1.0;
 	req << "{\"cmd\":\"extract\""
 	    << ",\"shm_path\":\"" << jsonEscape(shm_path) << "\""
 	    << ",\"height\":" << height
 	    << ",\"width\":" << width
 	    << ",\"unlink_input\":true"
 	    << ",\"radius\":" << radius
-	    << ",\"threshold\":" << threshold
-	    << ",\"up_scale\":" << up_scale
+	    << ",\"threshold\":" << safe_thresh
+	    << ",\"up_scale\":" << safe_upscale
 	    << ",\"down_scale\":1"
 	    << ",\"do_filaments\":" << (do_filaments ? "true" : "false")
 	    << ",\"filaments_length\":" << filaments_length

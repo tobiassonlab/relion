@@ -2,166 +2,166 @@
 
 # RELION-5 Neon
 
-**RELION-5 Neon** is a strictly math-preserving, Gold-Standard-compliant, performance-optimized fork of **RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`) engineered for **single-particle analysis (SPA)** on modern and legacy NVIDIA cryo-EM workstations (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell). **Scope note:** All optimizations, benchmarks, and verification gates in this repository target **single-particle analysis (SPA)**; **cryo-electron tomography (STA/tomo)** and **helical reconstruction** workflows have **not** been tested or benchmarked and should be treated as unverified. In addition, the FLTK **GUI** was partially reworked (with dedicated `Neon` tabs and tools) but has **not** yet been extensively tested; the majority of validation and benchmarking has been performed via the **CLI**, and comprehensive GUI testing is on the to-do list.
+**RELION-5 Neon (`v5.0.8`)** is a performance-optimized fork of **RELION 5.1.1** (`3dem/relion` `ver5.1` @ `e7823d26`) for **single-particle analysis (SPA)** and **cryo-electron tomography / subtomogram averaging (Cryo-ET / STA)** on NVIDIA workstations (`sm_75` Turing, `sm_86` Ampere, `sm_89` Ada Lovelace, `sm_120` Blackwell) and multi-core CPUs (3-tier runtime **AVX-512 / AVX2+FMA / scalar** dispatch for CPU-only `Class3D --skip_align`), with license-clean out-of-process **Warp / WarpTools** integration (`v5.0.8`). It targets the same algorithms and Gold-Standard half-set separation as Stock RELION 5.1.1 and reproduces matching results across our public validation datasets (with TF32 used only for coarse pre-scoring followed by FP32 rescoring, FP64 precision in M-step and utility GPU engines, and 6 opt-out cryo-ET bug fixes).
 
-> **Maintainer & Development Attribution:** Maintained by **Ole Unseld** (`ole.unseld@ki.se`, LabBMH) and implemented, optimized, audited, and verified using **Google Antigravity (`agy`) / Gemini Neon**. Built on upstream **[`3dem/relion`](https://github.com/3dem/relion)** (`ver5.1`, GPL-2.0) with major GPU/CPU optimizations and adaptations from **[`genisvalentin/relion`](https://github.com/genisvalentin/relion)** (`relion-opt-v16` and `feature/cpu-polishing`, GPL-2.0) and **[`moritztng/tt-cryo`](https://github.com/moritztng/tt-cryo)** (GPL-2.0).
-
-![RELION-5 Neon Benchmark Summary](docs/benchmarks/fig1_headline_speedups.png)
+**Quick Links:** [SPA User Guide](docs/SPA_USER_GUIDE.md) | [Cryo-ET / STA User Guide](docs/STA_USER_GUIDE.md) | [Benchmarks (14 Figures)](docs/BENCHMARKS.md) | [Build & Install](docs/BUILD_AND_INSTALL.md) | [NFS / SLURM Cache](docs/STORAGE_AND_SLURM_CACHE.md) | [Zenodo Archive (`10.5281/zenodo.25421024`)](https://doi.org/10.5281/zenodo.25421024)
 
 ---
 
-## What Is Different from Stock RELION 5.1.1?
+## Scope & Validation Status
 
-RELION-5 Neon is designed as a drop-in replacement for Stock RELION 5.1.1 with four main differences:
+| Workflow | Status (`v5.0.8`) | Validation Scope & User Notes |
+|---|---|---|
+| **Single-Particle Analysis (SPA) + Out-of-Process Warp** | **Validated on public SPA benchmarks** (`v5.0.0-v5.0.8`) | `1,640+` passing public SPA + STA runs across 5 EMPIAR datasets (`80S`, `Beta-Gal`, `Spliceosome`, `HIV-1 Gag`, `Yeast 80S`), 5 workstations, 10 GPUs, 4 NVIDIA generations, and AVX-512 + AVX2-only CPUs. `v5.0.8` adds out-of-process Warp/WarpTools integration (`relion_warp`: Motion+CTF, Single-Pass preprocessing, Dual BoxNet3/BoxNet2, universal contaminant masking for picking and CTF in both Warp and CTFFIND, movie-level extraction, and direct Warp to Bayesian Polishing handoff), verified end-to-end on EMPIAR-10204 with untouched Stock 5.1.1 `relion_postprocess`. |
+| **Cryo-ET / STA** | **Accelerated & hardened in `v5.0.7` (opt-in `--gpu` for Jaz utilities)** | Full STA audit, bug-fix, sanitizer hardening, and 2nd-generation GPU/CPU acceleration (`5.45x` faster WBP, `3.14x` faster `refine_ctf`, `1.40x-1.43x` faster `reconstruct_particle`, `2.09x` faster CPU Mode B `subtomo`, `2.19x` faster CPU-only Mode A `--skip_align`), benchmarked across 5 workstations on **EMPIAR-10164** (`C6`) & **EMPIAR-10045** (`C1`). GPU execution on the 5 Jaz STA binaries requires passing `--gpu` explicitly, and every STA engine provides `RELION_TOMO_*=0\|1\|2` live self-checks plus `RELION_TOMO_STOCK_BUG_COMPAT=1`. |
+| **Helical Reconstruction** | **Not yet tested** | Not yet benchmarked or validated in RELION-5 Neon. |
 
-1. **Dynamic GPU Memory & Unified Multi-Arch Binary (No `--free_gpu_memory` Tuning)**
-   - Replaces Stock RELION's static GPU pre-allocation with a 0-byte 3-tier dynamic VRAM slab pool and cross-process GPU memory coordination, avoiding OOMs on 11-24 GiB GPUs, enabling concurrent multi-job GPU sharing, and fitting `512^3` refinements without manual memory flags.
-   - Compiles into a single binary across Turing (`sm_75`), Ampere (`sm_86`), Ada (`sm_89`), and Blackwell (`sm_120`) GPUs and adapts kernel dispatch at runtime to each GPU's L2 cache size and live free VRAM.
-2. **Full-Pipeline GPU & CPU Acceleration (Math-Preserving, Default ON)**
-   - Accelerates `Refine3D`, `Class3D`, `MultiBody`, `Class2D` (VDAM & EM), `InitialModel` (3D VDAM), and Bayesian Polishing (hardened multi-core CPU engine by default plus opt-in `--gpu`), alongside opt-in `--gpu` utilities (`MotionCorr`, `Extract`, `Subtract`, `Reconstruct`, `CtfRefine`, `MaskCreate`, `PostProcess`, `LocalRes`).
-   - Reduces load on shared network file servers (NFS) and host RAM via local NVMe streaming (`--scratch_dir`), persistent `/dev/shm` Blush and Topaz daemons, buffered sequential I/O, and direct reading of native compressed `uint16` TIFF movies.
-3. **Strict Gold-Standard Parity, Built-In Self-Checks & Full Compatibility**
-   - Preserves Stock RELION 5.1.1 Gold-Standard half-set isolation (`0 / 105,247` subset mismatches, Half-2 corruption canary Half-1 pose diff `0.0000`, official Stock 5.1.1 PostProcess `3.25946 A`, masked map CC `0.9975-0.999998`), EM/VDAM math, Friedel symmetry, handedness, and CTF conventions.
-   - Every major optimization exposes a `RELION_*=0|1|2` runtime toggle (`0` = disable, `1` = enable, `2` = live side-by-side self-check against the reference path).
-   - Fully compatible in both directions with Stock RELION 5 projects, STAR files, half-maps, and masks.
-4. **Strictly Opt-In Algorithmic Extensions & Companion Tools (OFF by Default)**
-   - Additional modern SPA methods and out-of-process ecosystem tools are detailed in [New Opt-In Features & Companion Tools](#new-opt-in-features--companion-tools) below. When omitted, RELION-5 Neon runs Stock RELION 5.1.1 algorithms identically.
+> **GUI & Stock Interop:** Audited FLTK GUI for both SPA and `relion --tomo` (`Neon` tabs, `LC_NUMERIC=C`, live completion/abort polling, slow-storage NVMe cache controls) with **`38/38` (`22/22` SPA + `16/16` Tomo-mode)** tested default `job.star` files opening with 0 warnings in untouched Stock RELION 5.1.1, **`17.93M`** Catch2 unit assertions (`41` test cases) and **`16/16`** Warp Python unit tests passing across all 4 NVIDIA architectures + AVX2-only CPUs, and **`0`** Neon GPU OOMs across the test matrix.
+>
+> **Maintainer & Attribution:** Maintained by **Ole Unseld** (`ole.unseld@ki.se`, LabBMH) and developed/audited using **Google Antigravity (`agy`) / Gemini Neon**. Built on [`3dem/relion`](https://github.com/3dem/relion) (`ver5.1`, GPL-2.0) with major optimizations adapted from [`genisvalentin/relion`](https://github.com/genisvalentin/relion) (`relion-opt-v16`, `feature/cpu-polishing` & PR #2, GPL-2.0) and [`moritztng/tt-cryo`](https://github.com/moritztng/tt-cryo) (GPL-2.0).
+
+![RELION-5 Neon SPA Benchmark Summary](docs/benchmarks/fig1_headline_speedups.png)
 
 ---
 
-## Benchmarks & Validation vs Stock RELION 5.1.1 (All Major SPA Jobs)
+## What Changes for Users? (Start Here)
 
-> **Transparency, Scope & Open Data Note:** These benchmarks cover a **limited set of datasets and a limited number of `-np`, `--j`, and `--pool` configurations** on our test workstations. Real-world speedups and optimal thread/MPI settings will vary with dataset size, box size, symmetry, GPU L2/VRAM tier, CPU core count, and storage backend (local NVMe vs shared NFS). Additional 100% public-dataset benchmarks (expanding GPU/CPU workstation coverage, large-box `448^3`/`512^3` scaling, Multi-Body, preprocessing/utilities, opt-in extensions, and controlled NVMe vs NFS runs) are actively being added, and the complete set of final output maps, 2D class averages, STAR files, and verification summaries will be uploaded publicly to **Zenodo** for independent inspection. See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for exact CLI flags, full-run vs fixed-iteration scope, iso-I/O vs streaming decompositions, CPU-only vs `--gpu` splits, and local NVMe vs NFS comparisons.
-
-| Pipeline Stage | Scope | Dataset | Hardware | Stock 5.1.1 | Neon `v5.0.0` | Speedup | Peak VRAM / Parity Notes |
-|---|---|---|---|---:|---:|---:|---|
-| **`MotionCorr --use_own`** | Full (24 movies) | EMPIAR-10204 Beta-Gal | RTX 4090 / 3080 Ti (`--gpu`) | `117.2` / `279.3 s` | **`15.1` / `25.2 s`** | **`7.79x` / `11.07x`** | `2.6 GiB`; `7.61x` on K3 `bin=1` |
-| **`CTFFIND 5.0.2` (batch)** | Full (24 mics) | EMPIAR-10204 Beta-Gal | 24C / 14C CPU | `3.53` / `4.84 s` | **`0.62` / `1.19 s`** | **`5.69x` / `4.07x`** | `7.7x-17.3x` on K3 PS/tilt+thickness |
-| **`AutoPick` (LoG / Template)** | Full (12 K3 mics) | K3 micrographs | 24C CPU / RTX 4090 | baseline | - | **`3.53x` / `1.50x`** | `100.000%` bit-exact (`0.0000 px`) |
-| **`AutoPick` Topaz daemon** | Full (12 K3 mics) | K3 micrographs | RTX 4090 | `35.0 s` | **`4.5 s`** | **`7.73x`** (`7.87x` NFS) | `75,031/75,031` bit-exact; `5-8x` less VRAM |
-| **`Extract` (`preprocess`)** | Full (128 K3 mics) | 4,282 K3 particles | 24C CPU / RTX 4090 (`--gpu`) | baseline | - | **`5.00x`** CPU / **`8.42x`** GPU | `5.26x` CPU on NFS; bit-exact dust removal |
-| **`Class2D VDAM` (`K=100`)** | Full (`200` iters) | EMPIAR-10028 80S (105k) | 2x RTX 4090 | `25.0 min` | **`2.7 min`** | **`9.12x`** | `23.3 -> 3.9 GiB`; `8.75x`/`8.27x` on 12G/11G |
-| **`Class2D EM` (`K=50` / `100`)** | `25` it (10k) / `3` it (105k) | EMPIAR-10028 80S | 2x RTX 4090 | `8.2` / `27.6 min` | **`1.4` / `7.5 min`** | **`5.95x` / `3.66x`** | `23.3 -> 2.7-3.0 GiB`; Stack CC `0.999999` |
-| **`InitialModel K=3`** | Full (`200` iters) | EMPIAR-10028 80S (105k) | 2x RTX 4090 | `79.2 min` | **`7.7 min`** | **`10.22x`** | `23.3 -> 8.0 GiB`; `9.31x`/`7.44x` on 12G/11G |
-| **`Refine3D` Std (`--preread`)** | Full (`29` vs `31` it, `3.26 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (iso-I/O) | `134.5 min` | **`16.5 min`** | **`8.17x`** | `23.3 -> 9.5 GiB`, exact Stock PostProcess |
-| **`Refine3D` Std (stream)** | Full (`31` vs `31` it, `3.24 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (NVMe) | `134.5 min` | **`13.9 min`** | **`9.68x`** | `23.3 -> 9.5 GiB`, `79 GiB` Host RAM |
-| **`Refine3D` + Blush (stream)** | Full (`35` vs `36` it, `3.22 A`) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (NVMe) | `329.3 min` | **`22.5 min`** | **`14.64x`** | `256 -> 84 GiB` Host RAM (`3.1x` less) |
-| **`Class3D` Align (Std / Blush)** | Fixed (`5` iters) | EMPIAR-10028 80S (105k) | 2x RTX 4090 (stream) | `447` / `654 s` | **`92` / `121 s`** | **`4.85x` / `5.41x`** | `2.1` / `5.8 GiB` (`3.17x`/`3.74x` preread) |
-| **`Class3D --skip_align`** | Fixed (`5` iters) | 80S (105k) / Beta-Gal | 2x 4090 / 1x 3080 Ti | `424` / `576 s` (+Blush) | **`111` / `53 s`** | **`3.83x` / `10.80x`** | `2.87x` / `7.28x` without Blush |
-| **`CtfRefine`** | Full (105,247 pts) | EMPIAR-10028 80S | 8T CPU / RTX 4090 (`--gpu`) | `939.7 s` | **`311.0`** / **`163.9 s`** | **`3.02x`** CPU / **`5.73x`** GPU | `6.9 GiB` VRAM; `4.97x-5.14x` on Beta-Gal |
-| **`Polish Training` (`--params3`)** | Full (`--min_p 3000`) | EMPIAR-10204 Beta-Gal | 24C/48T CPU | `979.1 s` | **`134.8 s`** | **`7.26x`** | Exact `0.45 1290 2.655` |
-| **`Polish Apply`** | Full (24 movies, 4,760 pts) | EMPIAR-10204 Beta-Gal | 24C CPU / 2x 4090 MPI | `229.9 s` | **`15.3`** / **`19.0 s`** | **`15.00x`** CPU / **`12.11x`** GPU | `10.2 GiB` RSS, CC `0.999994` (`0.0` diff) |
-| **`Particle Subtract`** | Full (105,247 pts) | EMPIAR-10028 80S | 8T CPU / RTX 4090 (`--gpu`) | `449.0 s` | **`102.8`** / **`13.0 s`** | **`4.37x`** CPU / **`34.54x`** GPU | `3.9 GiB` VRAM |
-| **`Reconstruct 3D`** | Full (105,247 pts) | EMPIAR-10028 80S | 8T CPU / RTX 4090 (`--gpu`) | `744.7 s` | **`202.2`** / **`22.3 s`** | **`3.68x`** CPU / **`33.38x`** GPU | Exact FP64 GPU M-step (`5.3 GiB`) |
-| **`MaskCreate`** | Full (`360^3` / `256^3`) | 80S / Beta-Gal | 6T CPU / RTX 4090 (`--gpu`) | `32.5` / `18.4 s` | **`0.47 s`** GPU / **`0.44 s`** CPU | **`69.04x`** GPU / **`41.77x`** CPU | `1.5 GiB` VRAM on `360^3` |
-| **`PostProcess`** | Full (`360^3` / `256^3`) | 80S / Beta-Gal | 6T CPU / RTX 4090 (`--gpu`) | `9.72` / `6.08 s` | **`2.10`** / **`0.96 s`** | **`4.63x`** / **`6.33x`** GPU | `3.86x` CPU on Beta-Gal |
-| **`LocalRes`** | Full (`360^3` / `256^3`) | 80S / Beta-Gal | 8T CPU / RTX 4090 (`--gpu`) | `54.0 m` / `594 s` | **`2.4 m`** CPU / **`50 s`** GPU | **`22.64x`** CPU / **`65.40x`** GPU | `84.05x` GPU on Beta-Gal (`7.1 s`) |
-
-See [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for all 6 unified benchmark figures, full 15-stage pipeline speedups, cross-architecture tables, parameter sweeps, Gold-Standard verification, and side-by-side 2D class contact sheets.
+- **For Single-Particle Analysis -> [`docs/SPA_USER_GUIDE.md`](docs/SPA_USER_GUIDE.md)**:
+  - **Default ON**: Grow-on-demand dynamic VRAM slab allocator (no startup pre-allocation or `--free_gpu_memory` tuning needed, `0` OOMs up to `512^3 + Blush`), compact 3D device back-projectors (now also active in `--skip_align` and 3D VDAM), compact Multi-Body host masks + pipelined Multi-Body M-step (`9.97x` vs Stock), batched 2D/3D GPU E/M engines, runtime **AVX-512 / AVX2+FMA** CPU-only `Class3D --skip_align` (`1.35x-1.41x` SPA, `2.19x` STA Mode A, `CC = 1.0`), multi-core CPU Bayesian Polishing, persistent `/dev/shm` Blush & Topaz daemons, and persistent local NVMe caching for NFS/NAS (`RELION_LOCAL_CACHE_DIR`).
+  - **Opt-in `--gpu` & `--j` flags**: Opt-in `--gpu` added to `MotionCorr (--use_own)` (`15.3x` dual-stream GPU pipeline), `Extract`, `CtfRefine` (`2.25 s` regularized FP64), `Polish`, `Subtract` (`70.2x` 3-stream 2-GPU), `Reconstruct` / `ExternalReconstruct` (100% GPU Z-slab FP64 backprojection down to `11 GiB`), `MaskCreate`, `PostProcess` (plus opt-in `--auto_mask` saving `postprocess_automask.mrc`), and `LocalRes` (`115.3x` batched pruned-FFT GPU); `--j` threading added across preprocessing and post-processing utilities; opt-in algorithmic extensions (`--per_particle_scale`, `--dynamic_automask` saving `run_dynamic_mask.mrc`, `--focused_mask`, `--reg_defocus_sigma`, `--class3d_early_stop_*`, `--auto_scratch`).
+  - **Out-of-process Warp / WarpTools integration (`v5.0.8`, `relion_warp` + FLTK GUI)**: Isolated GPL-3.0 Warp environment (`--tools warp`) emitting full RELION-5 `data_optics` STARs in standard job folders (`MotionCorr`, `CtfFind`, `AutoPick`, `Extract`, `Select`, and `Neon -> Warp Tools` menu). Supports single-round movie preprocessing (`Motion + CTF + Dual BoxNet3/BoxNet2 multi-setting sweeps + Movie Extract` in 1 pass, `43.87 s` on 24 K2 movies), soft-feathered contaminant-masked CTF for both Warp CTF (`50x` error reduction) and CTFFIND 5.0.2 (`123x` error reduction on gold/Bragg contamination), universal contaminant `mask-filter` for LoG/Topaz/Template/BoxNet, true movie-level extraction (`3.154 A`, `-20.76 A^2` B-factor vs `-40.05 A^2` micrograph extraction), and direct Warp to RELION Bayesian Polishing (`3.124 A`, `-13.78 A^2` B-factor, masked `CC = 0.9441`).
+- **For Cryo-ET / Subtomogram Averaging -> [`docs/STA_USER_GUIDE.md`](docs/STA_USER_GUIDE.md)**:
+  - **Default ON**: Mode A (2D tilt-series stacks) & Mode B (3D pseudo-subtomograms) `relion_refine[_mpi]` GPU & I/O engines (including GPU FP64 `tomo_sum_ctf2` & fused Mode A coarse scoring), runtime **AVX-512 / AVX2+FMA** CPU-only `Class3D --skip_align` (`2.19x` Mode A, `1.30x` Mode B, `CC = 1.0`), `2.09x` faster CPU Mode B `subtomo`, LPT + dynamic SHM MPI work-stealing, multi-GPU CryoCARE prediction sharding, and fixes for 6 upstream Stock 5.1.1 Category B cryo-ET math bugs (with `RELION_TOMO_STOCK_BUG_COMPAT=1` escape hatch).
+  - **Opt-in `--gpu` flags**: 2nd-generation CUDA engines across all 5 Jaz STA binaries (`reconstruct_tomogram` `20.4x` GPU WBP + resample, `subtomo` up to `64.9x`, `reconstruct_particle` `11.3x` plane-slab + 2D-LUT + async backup, `refine_ctf` `25.3x` VRAM slice cache, and `align/polish` `51.5x` zero-spill Phase B) plus shared `MotionCorr`, `MaskCreate`, `PostProcess`, and `LocalRes`, exposed in `relion --tomo`.
 
 ---
 
-## New Opt-In Features & Companion Tools
+## Summary Benchmarks (Public EMPIAR Datasets)
 
-All algorithmic features below are **strictly opt-in (OFF by default)** so that omitting these flags runs Stock RELION 5.1.1 algorithms identically. All native features and opt-in GPU accelerations are exposed directly in the FLTK GUI (`Neon` job tabs and top-bar tools menu) with zero manual CLI flags required. See [`docs/OPT_IN_ALGORITHMS.md`](docs/OPT_IN_ALGORITHMS.md) for mathematical formulations, flags, and validation.
+Measured on **`2x RTX 4090 + 24C CPU`** vs untouched Stock RELION 5.1.1 (Blush at stock `FP32`). Real-world speedups vary with dataset size, box size, GPU tier, CPU cores, and storage; see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) for all **5 workstations / 6 GPU tiers / 4 NVIDIA generations**, all **23 SPA stages**, all **14 figures** (including [`fig13_v507_perf_and_parity.png`](docs/benchmarks/fig13_v507_perf_and_parity.png) and [`fig14_v508_warp_integration.png`](docs/benchmarks/fig14_v508_warp_integration.png)), and Gold-Standard parity checks (`3.25946 A` 80S SPA, `3.32308 A` EMPIAR-10164 STA, Half-2 corruption canaries, and `> 6.0 A` null controls).
 
-### Native Opt-In Algorithmic Extensions (`relion_refine`, `relion_ctf_refine`)
-- **Per-Particle Intensity Scaling (`--per_particle_scale`)**: Gold-Standard-pure Empirical-Bayes MAP per-particle contrast scaling stored in `_rlnCtfScalefactor`, with Lagged-EM (default), experimental Deep Joint profiled E-step (`relion_refine_pps_exp`), and Class3D Frozen Consensus Scale (`--per_particle_scale_consensus_init`) modes.
-- **Spatially Regularized Per-Particle Defocus (`--reg_defocus_sigma` / `--reg_defocus_plane`)**: Robust Huber-IRLS 2D tilted ice-plane fitting per micrograph in `relion_ctf_refine`, with optional CTFFIND-5 sample tilt and ice-thickness priors (`--reg_defocus_use_tilt_prior`).
-- **Conservative Dynamic Auto-Masking (`--dynamic_automask`)**: On-the-fly solvent mask generation in physical Angstroms once half-map resolution crosses `--dynamic_automask_min_res`, with optional outer envelope constraint (`--dynamic_automask_envelope`) and automatic phase-randomized solvent-corrected FSC.
-- **True Focused Local Refinement & Classification (`--focused_mask`)**: Automatic center-of-mass (COM) pivoting combined with Gold-Standard-pure on-the-fly half-map signal subtraction in RAM (**0 GB subtracted `.mrcs` disk bloat**) and automatic `--solvent_correct_fsc`.
-- **Class3D Early Stopping (`--class3d_early_stop_*`)**: Automatically terminates `Class3D` once class switching stays below a user threshold for a configurable patience window.
-- **FLTK GUI Upgrades**: Dark/HiDPI-scalable theme (`RELION_GUI_SCALE`), dedicated `Neon` job tabs for opt-in GPU and algorithmic controls, and a unified `relion_neon_gui_tool` dispatcher.
+### Single-Particle Analysis (SPA)
 
-### Out-of-Process Companion Integrations (`neon_tools/`)
-- **Persistent `/dev/shm` Blush Daemon (`neon_tools/blush/`)**: Eliminates per-iteration Python/PyTorch cold starts and network-storage temp half-map writes (FP32 default, MIT).
-- **Native CTFFIND 5.0.2 Integration (`neon_tools/ctffind5/`)**: Headless static-wxBase + FFTW3F build with persistent `--batch-stdin` worker pool, tilt/thickness metadata parsing, and full CTFFIND 4.1 compatibility (Janelia 1.2 / GPL-2.0-or-later).
-- **Topaz v0.3.21 Daemon (`neon_tools/topaz/`)**: Persistent AF_UNIX `/dev/shm` daemon with `5-8x` lower VRAM (`torch.inference_mode()`), LMB `--filaments` support, and multi-GPU sharding (GPL-3.0).
-- **Accelerated `pyem v0.69` (`neon_tools/pyem/`)**: Fast `relion_csparc2star` with lazy imports, Numba Euler conversion, buffered STAR I/O, and CryoSPARC v4.5-5.1 compatibility fixes (GPL-3.0).
-- **SideSplitter v1.2 GPU (`neon_tools/sidesplitter/`)**: Local-SNR half-map regularization (zero neural network weights) with OpenMP + opt-in CUDA cuFFT GPU backend and `/dev/shm` IPC (GPL-3.0).
-- **spIsoNet Fixed-AMP Daemon (`neon_tools/spisonet/`)**: Self-supervised anisotropy restoration with fixed mixed precision, persistent `/dev/shm` daemon, and post-hoc `PostProcess` integration (MIT).
-- **Isolated RECOVAR (`neon_tools/recovar/`)**: Continuous conformational heterogeneity inside an isolated Python 3.11 / JAX CUDA 12 conda environment with VRAM guardrails (MIT).
-- **Neon Diagnostics & Curation CLI (`relion_neon_diag`, `neon_tools/neon_diag/`)**: Clean-room vectorized 3DFSC, Sphericity, cFAR, tFAR, $SCF^*$, quality-aware angular rebalancing (`orient --rebalance`), Class3D convergence audit (`class3d`), and per-particle scale audit (`scale`) (GPL-2.0-or-later).
+| Core SPA Job | Public Dataset | Stock 5.1.1 | Neon `v5.0.7` | Speedup | Parity / Memory Note |
+|---|---|---:|---:|---:|---|
+| **`MotionCorr --use_own --gpu`** | EMPIAR-10204 Beta-Gal (24 mov) | `93.9 s` | **`6.12 s`** (2-GPU) | **`15.34x`** | `2.34x` vs `v5.0.3`; dual-stream pinned pipeline (`6.39 s` 1-GPU) |
+| **`Class2D VDAM` (`K=100`, 200 it)** | EMPIAR-10028 80S (105k) | `25.0 m` | **`1.8 m`** (`109.7 s`, 2-GPU) | **`13.66x`** | 1-GPU `119.3 s` / 2-GPU `109.7 s`; ACS-safe P2P broadcast |
+| **`InitialModel K=3` (1-GPU, 200 it)** | EMPIAR-10028 / 10204 | `59.3 m` | **`6.1 m`** | **`9.65x`**\* | Branch-matched: `5.4x-8.3x` 80S; `9.1x-16.3x` Beta-Gal |
+| **`Refine3D` Std / + Blush (FP32)** | EMPIAR-10028 80S (105k) | `134.5` / `329.3 m` | **`14.2`** / **`22.5 m`** | **`9.50x`** / **`14.64x`** | 31 iters (`849.8 s`; `12.8 m` at 29 iters); exact `3.25946 A` Stock PP (`0 / 105,247` swaps) |
+| **`Multi-Body` (2-Body `360^3`, 5 it)** | EMPIAR-10028 80S | `28.3 m` | **`2.8 m`** (`170.4 s`) | **`9.97x`** | **`1.78x-2.36x`** vs `v5.0.4` across 4 hosts; exact `3.627 A` / `3.859 A` |
+| **`Class3D --skip_align` (CPU-Only)** | EMPIAR-10028 80S (`10k K=4`) | `39.4 s` | **`27.9 s`** (AVX-512) | **`1.41x`** | E-step **`2.7x`**; `28.2 s` AVX2; `CC = 1.000000000000` vs Stock |
+| **`Reconstruct --pad 3` (`1083^3` FP64)** | EMPIAR-10028 80S | `724.6 s` (`v5.0.2`) | **`36.0 s`** | **`20.13x`** | `11-16 GiB` 100% GPU Z-slab **`2.42x-4.26x`** vs `v5.0.4` (`25.4-28.5 s`) |
+| **`Subtract --gpu` / `LocalRes --gpu`** | EMPIAR-10028 80S (`360^3`) | `7.5 m` / `54.0 m` | **`6.40 s`** / **`28.1 s`** | **`70.2x`** / **`115.3x`** | **`2.03x`** / **`1.76x`** faster than `v5.0.3` |
+| **`Polish Apply` (CPU / 2-GPU MPI)** | EMPIAR-10204 Beta-Gal | `225.6 s` | **`15.4`** / **`13.7 s`** | **`14.61x`** / **`16.50x`** | 2-GPU FP64 beats matched CPU on all 5 hosts; `CC = 0.999994` |
+
+*\*80S `InitialModel K=3` shows a bimodal bifurcation after iter ~85 in both Stock and Neon; branch-matched speedups are `5.40x-8.25x` on 80S and `9.1x-16.3x` on Beta-Gal (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)).*
+
+### Cryo-ET / Subtomogram Averaging (STA, Upgraded in `v5.0.7`)
+
+| Core Cryo-ET / STA Job | Public Dataset | Stock 5.1.1 | Neon `v5.0.7` | Speedup | Parity / `v5.0.7` Gain vs `v5.0.5` |
+|---|---|---:|---:|---:|---|
+| **`ReconstructTomogram --gpu` (WBP, 5 split)** | EMPIAR-10164 | `146.0 s` | **`7.16 s`** | **`20.39x`** | **`5.45x`** vs `v5.0.5` (`39.0 s`), `CC = 1.0000000` |
+| **`Subtomo --stack2d --gpu` (30.6k) / 3D CPU** | EMPIAR-10164 | `27.4 m` / `15.1 s` | **`38.3 s`** / **`7.26 s`** | **`42.9x`** / **`2.09x`** | Mode B 3D CPU `2.09x` faster; `13.2x-64.9x` 2-GPU across 5 hosts |
+| **`Class3D --skip_align` (CPU-Only Mode A)** | EMPIAR-10164 (`6k K=6`) | `24.0 s` | **`11.0 s`** (AVX-512) | **`2.19x`** | AVX2 `11.2 s` (`2.14x`); Mode B 3D `1.30x`; `CC = 1.000000000000` |
+| **`Refine3D` Mode A (bin-1 `192px` / bin-6 `30.6k`)** | EMPIAR-10164 | `265 s` / `28.5 m` | **`27.3 s`** / **`5.7 m`** | **`9.72x`** / **`5.01x`** | + GPU FP64 `tomo_sum_ctf2` & fused Mode A coarse diff2 in `v5.0.7` |
+| **`ReconstructParticle --gpu` (`b=512 C6`, `job025`/`job078`)** | EMPIAR-10164 | `439.7` / `433.3 s` | **`38.8`** / **`38.5 s`** | **`11.34x`** / **`11.27x`** | **`1.40x-1.43x`** vs `v5.0.5`; exact `3.98769 A` / `3.32308 A`, `CC = 1.0000` |
+| **`CtfRefine --gpu` (`b=512`, full)** | EMPIAR-10164 | `13.3 m` | **`31.5 s`** | **`25.35x`** | **`3.14x`** vs `v5.0.5` (`99.0 s`); VRAM slice cache + reg opt |
+| **`Align / Polish --gpu` (`b=512`, 5 tomos)** | EMPIAR-10164 | `157.7 m` | **`3.1 m`** (`183.6 s`) | **`51.54x`** | **`1.21x`** vs `v5.0.5` (`221.6 s`); `0 B` spill Phase B kernel |
+| **`LocalRes --gpu` (`192px`)** | EMPIAR-10164 | `304.1 s` | **`2.51 s`** | **`121.2x`** | `CC = 1.0000000`, `max_abs_diff = 0.0` |
+
+<details>
+<summary><b>Click to expand: v5.0.8 Out-of-Process Warp Integration, Masked CTF & Direct Polishing Figure (<code>fig14_v508_warp_integration.png</code>)</b></summary>
+
+![RELION-5 Neon v5.0.8 Warp Integration, Masked CTF and Direct Polishing](docs/benchmarks/fig14_v508_warp_integration.png)
+
+</details>
+
+<details>
+<summary><b>Click to expand: v5.0.7 Multi-Workstation Gains, CPU SIMD & Stock Parity Figure (<code>fig13_v507_perf_and_parity.png</code>)</b></summary>
+
+![RELION-5 Neon v5.0.7 Release Gains, CPU SIMD and Stock 5.1.1 Parity](docs/benchmarks/fig13_v507_perf_and_parity.png)
+
+</details>
+
+<details>
+<summary><b>Click to expand: Cryo-ET / STA Pipeline Figure (<code>fig11_v505_sta_pipeline.png</code>)</b></summary>
+
+![RELION-5 Neon v5.0.5 Cryo-ET STA Pipeline Speedups](docs/benchmarks/fig11_v505_sta_pipeline.png)
+
+</details>
 
 ---
 
-## Quick Build & Verification
+## Quick Install & Validation
+
+See [`docs/BUILD_AND_INSTALL.md`](docs/BUILD_AND_INSTALL.md) for Linux prerequisite commands (`apt` / `dnf`, CUDA 12.4+), multi-arch cluster builds (`--cuda-arch "75;86;89;120"`), and validation steps. Both commands below check prerequisites upfront, auto-detect GPUs, compile with `-O3 -march=native` (and `Ninja` if available), run all Catch2 tests, and run the SPA + STA smoke test:
+
+```bash
+# Core RELION-5 Neon only (SPA + Cryo-ET/STA + relion_neon_diag)
+git clone https://github.com/LabBMH/relion-5-neon.git && cd relion-5-neon && ./scripts/install_relion_neon.sh
+
+# Core RELION-5 Neon + all out-of-process companion tools (Blush daemon, CTFFIND 5.0.2, Topaz, pyem, SideSplitter GPU, spIsoNet, RECOVAR, Warp / WarpTools)
+git clone https://github.com/LabBMH/relion-5-neon.git && cd relion-5-neon && ./scripts/install_relion_neon.sh --with-tools
+```
+
+<details>
+<summary><b>Click to expand: Manual CMake Multi-Arch Build Commands</b></summary>
 
 ```bash
 git clone https://github.com/LabBMH/relion-5-neon.git
-cd relion-5-neon
-mkdir build && cd build
+cd relion-5-neon && mkdir build && cd build
 
-# Unified multi-architecture CUDA build (adjust CUDA_ARCH for your GPUs)
+# Unified multi-architecture CUDA build (add 120 for Blackwell with CUDA 12.8+)
 cmake .. \
-  -DCUDA=ON \
-  -DCUDA_ARCH="75;86;89" \
-  -DCMAKE_BUILD_TYPE=Release \
+  -DCUDA=ON -DCUDA_ARCH="75;86;89" -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_C_FLAGS_RELEASE="-O3 -march=native" \
   -DCMAKE_CXX_FLAGS_RELEASE="-O3 -march=native" \
   -DBUILD_TESTS=ON
 
 make -j$(nproc)
-
-# Run Catch2 unit test suite (109 assertions in 6 test cases)
-./bin/tests "[polish][cpu]"
-
-# Optional: run per-node GPU/MPI/Blush smoke test
-../neon_tools/verify_relion_neon.sh
+./bin/tests                              # 17,932,587 Catch2 assertions across 41 test cases
+../neon_tools/verify_relion_neon.sh      # Optional fast GPU/MPI/SPA+STA node smoke test
 ```
 
-See [`docs/BUILD_AND_INSTALL.md`](docs/BUILD_AND_INSTALL.md) for full dependency requirements, Blackwell (`sm_120`) flags, and companion `neon_tools/` setup recipes.
+</details>
 
 ---
 
-## Repository Branches
+## Documentation Map & Branches
 
-| Branch | Purpose |
-|---|---|
-| **`main`** | Default branch: latest fully validated runnable codebase (`v5.0.0`), documentation, and benchmark suite. |
-| **`dev`** | Active development integration branch for new features and pull requests. |
-| **`upstream-ver5.1`** | Untouched upstream `3dem/relion` `ver5.1` (`e7823d26`) reference baseline (`git diff upstream-ver5.1..main -- src/`). |
+### User Guides
+- [**SPA User Guide**](docs/SPA_USER_GUIDE.md): Job-by-job SPA flags (`--gpu`, `--j`, opt-in algorithms), GUI tabs, CLI recipes, companion tools, and self-checks.
+- [**Cryo-ET / STA User Guide**](docs/STA_USER_GUIDE.md): Job-by-job STA flags (5 Jaz `--gpu` utilities, CryoCARE multi-GPU, Mode A/B `relion_refine`), Tomo GUI, 6 upstream Stock bug fixes, and validation checklist.
+- [**Opt-In Algorithmic Extensions**](docs/OPT_IN_ALGORITHMS.md): Formulations and EMPIAR-10028 validation for `--per_particle_scale`, `--reg_defocus_sigma`, `--dynamic_automask`, `--focused_mask`, and `--class3d_early_stop_*`.
 
----
+### Installation, Storage & Tuning
+- [**Build & Installation Guide**](docs/BUILD_AND_INSTALL.md): Multi-arch CUDA compilation, `neon_tools/` recipes, and smoke tests.
+- [**Slow-Storage (NFS / NAS) & SLURM Cache Guide**](docs/STORAGE_AND_SLURM_CACHE.md): Persistent source-mirrored NVMe cache (`RELION_LOCAL_CACHE_DIR`), async checkpoints, stage-out, and SLURM prolog/epilog design.
+- [**Performance Tuning & HPC Guide**](docs/PERFORMANCE_TUNING.md): Recommended `--j`, `--pool`, multi-GPU MPI vs single-process VDAM threading, and SLURM cgroup/affinity settings.
 
-## Documentation Map
+### Engineering, Benchmarks & Provenance
+- [**Benchmarks & Gold-Standard Verification**](docs/BENCHMARKS.md): Complete 23-stage SPA + 5-workstation STA + Warp integration benchmark report, all 14 figures, Gold-Standard canaries, and [`version_history.json`](docs/benchmarks/version_history.json).
+- [**Technical Overview**](docs/TECHNICAL_OVERVIEW.md): Subsystem-by-subsystem internals and the full `RELION_*=0|1|2` toggle reference.
+- [**Real-World Issues, Fixes & Roadmap**](docs/ISSUES_AND_BOTTLENECKS.md): Bugs fixed across 5 workstations and measured `v5.1+` bottlenecks.
+- [**Attribution & Licensing**](ATTRIBUTION.md) | [**Changelog**](CHANGELOG.md) | [**Contributing**](CONTRIBUTING.md)
 
-- [**Build & Installation Guide**](docs/BUILD_AND_INSTALL.md): Dependencies, multi-arch CUDA compilation, `neon_tools/` companion build recipes, and smoke tests.
-- [**Technical Overview**](docs/TECHNICAL_OVERVIEW.md): Complete subsystem-by-subsystem breakdown of every optimization over Stock RELION 5.1.1, plus the `RELION_*=0|1|2` runtime toggle and self-check reference.
-- [**Opt-In Algorithmic Extensions**](docs/OPT_IN_ALGORITHMS.md): Mathematical formulation, CLI flags, GUI controls, and empirical validation for per-particle intensity scaling, spatially regularized defocus, dynamic auto-masking, focused RAM-subtracted refinement, Class3D early stopping, and ecosystem companion tools.
-- [**Benchmarks & Gold-Standard Verification**](docs/BENCHMARKS.md): Full single-GPU, multi-GPU, cross-architecture, large-box, full-pipeline, parameter-sweep, and visual 2D class cross-validation results.
-- [**Performance Tuning & HPC Guide**](docs/PERFORMANCE_TUNING.md): Recommended `--j`, `--pool`, `--scratch_dir`, multi-GPU MPI vs single-process VDAM threading, and SLURM cgroup/affinity best practices.
-- [**Attribution, Provenance & Licensing**](ATTRIBUTION.md): Full upstream provenance, GPL-2.0 license isolation, third-party tool licenses, and verified scientific citations.
-- [**Changelog**](CHANGELOG.md) & [**Contributing**](CONTRIBUTING.md).
+**Branches:** `main` (validated `v5.0.8` release) | `dev` (active integration) | `upstream-ver5.1` (untouched `3dem/relion` `e7823d26` baseline for `git diff upstream-ver5.1..main -- src/`).
 
 ---
 
 ## Citations & Licensing
 
-RELION-5 Neon core executables are distributed under the **GNU General Public License v2.0 or later (`GPL-2.0-or-later`)** ([`LICENSE`](LICENSE) / [`COPYING`](COPYING)), matching upstream `3dem/relion` source headers and preserving all upstream author credits ([`AUTHORS`](AUTHORS)). Out-of-process companion tool recipes under `neon_tools/` retain their respective verbatim upstream licenses (MIT, GPL-3.0, Janelia 1.2; see [`neon_tools/README.md`](neon_tools/README.md)).
+RELION-5 Neon core executables are licensed under **GPL-2.0-or-later** ([`LICENSE`](LICENSE) / [`COPYING`](COPYING)), matching upstream `3dem/relion` and preserving all upstream author credits ([`AUTHORS`](AUTHORS)). Companion recipes under `neon_tools/` retain their verbatim upstream licenses ([`neon_tools/README.md`](neon_tools/README.md)).
 
-Without the foundational work of the upstream **RELION** developers, companion-tool authors, and open-source optimization contributors listed below, none of this would be possible. If you use **RELION-5 Neon** in your research, please cite the original developers of upstream **RELION** and every initial tool or method you use in your workflow (full bibliographic entries and DOIs are listed in [`ATTRIBUTION.md`](ATTRIBUTION.md) and [`CITATION.cff`](CITATION.cff)):
+If you use **RELION-5 Neon** in your research, please cite upstream **RELION** and every original tool or method used in your workflow (complete DOIs in [`ATTRIBUTION.md`](ATTRIBUTION.md) and [`CITATION.cff`](CITATION.cff)).
 
-- **RELION Core & Methods** (`3dem/relion`): [Scheres (2012, *J. Struct. Biol.*)](https://doi.org/10.1016/j.jsb.2012.09.006); [Chen et al. (2013, *Ultramicroscopy*, phase-randomized masked FSC)](https://doi.org/10.1016/j.ultramic.2013.06.004); [Bai et al. (2015, *eLife*, focused subtraction)](https://doi.org/10.7554/eLife.11182); [Kimanius et al. (2016, *eLife*)](https://doi.org/10.7554/eLife.18722); [Zivanov et al. (2018, *eLife*)](https://doi.org/10.7554/eLife.42166); [Nakane et al. (2018, *eLife*, Multi-Body)](https://doi.org/10.7554/eLife.36861); [Zivanov et al. (2019, *IUCrJ*, Bayesian Polishing)](https://doi.org/10.1107/S205225251801463X); [Zivanov et al. (2020, *IUCrJ*, CTF Refinement)](https://doi.org/10.1107/S2052252520000081); [Kimanius et al. (2021, *Biochem. J.*)](https://doi.org/10.1042/BCJ20210708); [Burt et al. (2024, *FEBS Open Bio*)](https://doi.org/10.1002/2211-5463.13873).
-- **Blush Regularisation** (`3dem/relion-blush`): [Kimanius et al. (2024, *Nature Methods*)](https://doi.org/10.1038/s41592-024-02304-8).
-- **CTFFIND5 & CTFFIND4** (`timothygrant80/cisTEM`): [Elferich et al. (2024, *eLife*)](https://doi.org/10.7554/eLife.97227); [Rohou & Grigorieff (2015, *J. Struct. Biol.*)](https://doi.org/10.1016/j.jsb.2015.08.008).
-- **Topaz** (`tbepler/topaz`): [Bepler et al. (2019, *Nature Methods*)](https://doi.org/10.1038/s41592-019-0575-8); helical `--filaments` extension: [Lovestam & Scheres (2022, *Faraday Discuss.*)](https://doi.org/10.1039/d2fd00034b).
-- **UCSF pyem** (`asarnow/pyem`): [Asarnow, Palovcak & Cheng (2019, *Zenodo*)](https://doi.org/10.5281/zenodo.3576630).
-- **SIDESPLITTER** (`StructuralBiology-ICLMedicine/SideSplitter`): [Ramlaul et al. (2020, *J. Struct. Biol.*)](https://doi.org/10.1016/j.jsb.2020.107545).
-- **spIsoNet** (`IsoNet-cryoET/spIsoNet`): [Liu et al. (2025, *Nature Methods*)](https://doi.org/10.1038/s41592-024-02505-1).
-- **RECOVAR** (`ma-gilles/recovar`): [Gilles & Singer (2025, *PNAS*)](https://doi.org/10.1073/pnas.2419140122).
-- **3DFSC, Sphericity, SCF\* & Orientation Diagnostics** (metrics implemented in `relion_neon_diag`): [Wadell (1935, *J. Geol.*)](https://doi.org/10.1086/624298); [Tan et al. (2017, *Nature Methods*)](https://doi.org/10.1038/nmeth.4347); [Baldwin & Lyumkis (2020, *Prog. Biophys. Mol. Biol.*)](https://doi.org/10.1016/j.pbiomolbio.2019.09.002); [Baldwin & Lyumkis (2021, *Prog. Biophys. Mol. Biol.*)](https://doi.org/10.1016/j.pbiomolbio.2020.06.003); [Peretroukhin, McLean & Punjani (2026, *bioRxiv*)](https://doi.org/10.64898/2026.08.11.744264).
-- **Upstream Open-Source Optimization Projects**: Genis Valentin & contributors ([`genisvalentin/relion`](https://github.com/genisvalentin/relion), `relion-opt-v16` & `feature/cpu-polishing`); Moritz Thüning & contributors ([`moritztng/tt-cryo`](https://github.com/moritztng/tt-cryo)).
-- **Public Benchmark Datasets**: **EMPIAR-10028** 80S Ribosome ([Wong et al., 2014, *eLife*](https://doi.org/10.7554/eLife.03080)) and **EMPIAR-10204** Beta-Galactosidase / RELION 5.0 Tutorial ([Kato, Terahara & Namba, EMD-6840](https://doi.org/10.6019/EMPIAR-10204)).
+<details>
+<summary><b>Click to expand: Full Tool, Method, Dataset Citations & Prior-Art Notice</b></summary>
 
-### Methodological Inspiration & Prior Art
+- **RELION Core & Methods** (`3dem/relion`): [Scheres (2012)](https://doi.org/10.1016/j.jsb.2012.09.006); [Chen et al. (2013)](https://doi.org/10.1016/j.ultramic.2013.06.004); [Bai et al. (2015)](https://doi.org/10.7554/eLife.11182); [Kimanius et al. (2016)](https://doi.org/10.7554/eLife.18722); [Zivanov et al. (2018)](https://doi.org/10.7554/eLife.42166); [Nakane et al. (2018)](https://doi.org/10.7554/eLife.36861); [Zivanov et al. (2019)](https://doi.org/10.1107/S205225251801463X); [Zivanov et al. (2020)](https://doi.org/10.1107/S2052252520000081); [Kimanius et al. (2021)](https://doi.org/10.1042/BCJ20210708); [Burt et al. (2024)](https://doi.org/10.1002/2211-5463.13873).
+- **Companion Tools**: **Warp / WarpTools & BoxNet** ([Tegunov & Cramer, 2019](https://doi.org/10.1038/s41592-019-0580-y)); **Blush** ([Kimanius et al., 2024](https://doi.org/10.1038/s41592-024-02304-8)); **CTFFIND5/4** ([Elferich et al., 2024](https://doi.org/10.7554/eLife.97227); [Rohou & Grigorieff, 2015](https://doi.org/10.1016/j.jsb.2015.08.008)); **Topaz** ([Bepler et al., 2019](https://doi.org/10.1038/s41592-019-0575-8); [Lovestam & Scheres, 2022](https://doi.org/10.1039/d2fd00034b)); **UCSF pyem** ([Asarnow et al., 2019](https://doi.org/10.5281/zenodo.3576630)); **SIDESPLITTER** ([Ramlaul et al., 2020](https://doi.org/10.1016/j.jsb.2020.107545)); **spIsoNet** ([Liu et al., 2025](https://doi.org/10.1038/s41592-024-02505-1)); **RECOVAR** ([Gilles & Singer, 2025](https://doi.org/10.1073/pnas.2419140122)); **3DFSC / Sphericity / SCF\* / Orientation Diagnostics** ([Wadell, 1935](https://doi.org/10.1086/624298); [Tan et al., 2017](https://doi.org/10.1038/nmeth.4347); [Baldwin & Lyumkis, 2020](https://doi.org/10.1016/j.pbiomolbio.2019.09.002), [2021](https://doi.org/10.1016/j.pbiomolbio.2020.06.003); [Peretroukhin et al., 2026](https://doi.org/10.64898/2026.08.11.744264)).
+- **Upstream Open-Source Optimizations**: Genis Valentin & contributors ([`genisvalentin/relion`](https://github.com/genisvalentin/relion), `relion-opt-v16`, `feature/cpu-polishing` & PR #2); Moritz Thüning & contributors ([`moritztng/tt-cryo`](https://github.com/moritztng/tt-cryo)).
+- **Public Benchmark Datasets**: **EMPIAR-10028** ([Wong et al., 2014](https://doi.org/10.7554/eLife.03080)), **EMPIAR-10204** ([Kato et al., EMD-6840](https://doi.org/10.6019/EMPIAR-10204)), **EMPIAR-10180** ([Plaschka et al., 2017](https://doi.org/10.1038/nature22799)), **EMPIAR-10164** ([Schur et al., 2016](https://doi.org/10.1126/science.aaf9620); Zenodo `10.5281/zenodo.11068319`), and **EMPIAR-10045** ([Bharat & Scheres, 2016](https://doi.org/10.1038/nprot.2016.124)).
+- **Prior Art & Trademarks**: Opt-in extensions (`--per_particle_scale`, `--dynamic_automask`, `--focused_mask`, `--reg_defocus_sigma`, `relion_neon_diag orient`) are independent clean-room GPL-2.0-or-later implementations for RELION's Bayesian framework drawing conceptual inspiration from the broader cryo-EM literature, including CryoSPARC ([Punjani et al., 2017](https://doi.org/10.1038/nmeth.4169), [2020](https://doi.org/10.1038/s41592-020-00990-8)) and Warp ([Tegunov & Cramer, 2019](https://doi.org/10.1038/s41592-019-0580-y)). See [`ATTRIBUTION.md`](ATTRIBUTION.md) for full details. *CryoSPARC* is a trademark of Structura Biotechnology Inc.; RELION-5 Neon is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Structura Biotechnology Inc.
 
-Several strictly opt-in RELION-5 Neon extensions and clean-room `relion_neon_diag` diagnostics draw conceptual and workflow inspiration from the broader cryo-EM methodology literature and widely used software ecosystems, including **CryoSPARC** (Structura Biotechnology Inc.; [Punjani et al., 2017, *Nature Methods*](https://doi.org/10.1038/nmeth.4169); [Punjani, Zhang & Fleet, 2020, *Nature Methods*](https://doi.org/10.1038/s41592-020-00990-8)). In particular:
-
-- **Per-particle intensity scaling (`--per_particle_scale`)** builds on RELION's Bayesian framework and native `_rlnCtfScalefactor` column ([Scheres, 2012](https://doi.org/10.1016/j.jsb.2012.09.006)) while drawing conceptual inspiration from CryoSPARC's per-particle scale factor optimization ([Punjani et al., 2017](https://doi.org/10.1038/nmeth.4169); [Punjani, Zhang & Fleet, 2020](https://doi.org/10.1038/s41592-020-00990-8)).
-- **Dynamic auto-masking (`--dynamic_automask`)** builds directly on RELION's standard real-space solvent masking (`autoMask`: low-pass filter, thresholding, Euclidean dilation, raised-cosine soft edge) and phase-randomized solvent-corrected FSC ([Chen et al., 2013](https://doi.org/10.1016/j.ultramic.2013.06.004)), conceptually inspired by iterative dynamic masking workflows in cryo-EM refinement (it performs standard real-space solvent masking only and does not implement adaptive local cross-validation filtering / Non-Uniform Refinement).
-- **Focused COM-pivoted RAM-subtracted refinement (`--focused_mask`)** builds on RELION signal subtraction ([Bai et al., 2015](https://doi.org/10.7554/eLife.11182)), localized reconstruction ([Ilca et al., 2015](https://doi.org/10.1038/ncomms9843)), and Multi-Body refinement ([Nakane et al., 2018](https://doi.org/10.7554/eLife.36861)), alongside workflow inspiration from mask-centered fulcrum pivoting and on-the-fly subtraction in local refinement ([Punjani, Zhang & Fleet, 2020](https://doi.org/10.1038/s41592-020-00990-8)).
-- **Orientation diagnostics and rebalancing (`relion_neon_diag orient`)** provide independent clean-room implementations of 3DFSC and Wadell sphericity ([Tan et al., 2017](https://doi.org/10.1038/nmeth.4347); [Wadell, 1935](https://doi.org/10.1086/624298)), SCF / SCF\* ([Baldwin & Lyumkis, 2020](https://doi.org/10.1016/j.pbiomolbio.2019.09.002); [Baldwin & Lyumkis, 2021](https://doi.org/10.1016/j.pbiomolbio.2020.06.003)), volume-weighted conical and toroidal directional FSC metrics (`cFAR` and `Relative Signal` / `tFAR`, addressing preferred-orientation diagnostic concepts discussed in [Peretroukhin, McLean & Punjani, 2026, *bioRxiv*](https://doi.org/10.64898/2026.08.11.744264)), and Friedel-ASU Fibonacci angular rebalancing (`orient --rebalance`).
-- **Spatially regularized per-particle defocus (`--reg_defocus_sigma` / `--reg_defocus_plane`)** extends RELION CtfRefine ([Zivanov et al., 2018](https://doi.org/10.7554/eLife.42166); [Zivanov et al., 2020](https://doi.org/10.1107/S2052252520000081)) using robust Huber-IRLS 2D plane fitting ([Huber, 1964](https://doi.org/10.1214/aoms/1177703732)) and optional CTFFIND5 tilt/thickness priors ([Elferich et al., 2024](https://doi.org/10.7554/eLife.97227)), conceptually related to spatially smooth micrograph defocus modeling in cryo-EM (e.g., [Tegunov & Cramer, 2019](https://doi.org/10.1038/s41592-019-0580-y)).
-
-All such features in RELION-5 Neon are independent clean-room GPL-2.0-or-later implementations written from scratch for RELION's Bayesian architecture and contain no code copied from CryoSPARC or any proprietary software. *CryoSPARC* is a trademark of Structura Biotechnology Inc.; RELION-5 Neon is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Structura Biotechnology Inc.
+</details>
