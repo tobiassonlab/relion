@@ -27,6 +27,7 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -171,24 +172,7 @@ void Reconstructor::usage()
 void Reconstructor::initThreading()
 {
 	nr_threads = std::max(1, nr_threads);
-#ifdef _OPENMP
-	omp_set_num_threads(nr_threads);
-#endif
-#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
-	static bool fftw_threads_inited = false;
-	if (!fftw_threads_inited)
-	{
-#ifdef RELION_SINGLE_PRECISION
-		int ok = fftwf_init_threads();
-#else
-		int ok = fftw_init_threads();
-#endif
-		if (ok == 0)
-			REPORT_ERROR("Multithreaded FFTW failed to initialize");
-		fftw_threads_inited = true;
-	}
-	FourierTransformer::setFftwPlanThreads(nr_threads);
-#endif
+	relionInitCpuThreading(nr_threads);
 }
 
 void Reconstructor::resolveGpuDevice(int rank)
@@ -715,274 +699,554 @@ void Reconstructor::backproject(int rank, int size)
 			cfg.intact_ctf_first_peak = intact_ctf_first_peak ? 1 : 0;
 			cfg.do_fom_weighting = do_fom_weighting ? 1 : 0;
 			cfg.avg_mtf = avg_mtf_ptr;
+			cfg.force_num_slabs = 0;
 
-			int batch_cap = 0;
-			std::string fail_reason;
-			CudaBackproject2DContext *ctx = cudaBackproject2DCreate(
-				cfg,
-				optics_host.empty() ? NULL : optics_host.data(),
-				static_cast<int>(optics_host.size()),
-				batch_cap,
-				fail_reason);
-
-			if (ctx != NULL)
+			auto fillParams = [&](long int p, CudaBp2DParticleParams &out_p)
 			{
+				RFLOAT rot = 0., tilt = 0., psi = 0.;
+				DF.getValue(EMDL_ORIENT_ROT, rot, p);
+				DF.getValue(EMDL_ORIENT_TILT, tilt, p);
+				DF.getValue(EMDL_ORIENT_PSI, psi, p);
+				Matrix2D<RFLOAT> A3D;
+				Euler_angles2matrix(rot, tilt, psi, A3D);
+
+				int og = -1;
+				int og_slot = -1;
+				RFLOAT myPixelSize = angpix;
+				bool ctf_premult = false;
+				if (!do_ignore_optics)
+				{
+					og = obsModel.getOpticsGroup(DF, p);
+					myPixelSize = obsModel.getPixelSize(og);
+					ctf_premult = obsModel.getCtfPremultiplied(og);
+					A3D = obsModel.applyAnisoMag(A3D, og);
+					A3D = obsModel.applyScaleDifference(A3D, og, output_boxsize, angpix);
+					auto it = og_to_slot.find(og);
+					if (it != og_to_slot.end())
+						og_slot = it->second;
+				}
+				Matrix2D<RFLOAT> Ainv = A3D.inv();
+				Ainv *= static_cast<RFLOAT>(backprojector.padding_factor);
+
+				RFLOAT tx = 0., ty = 0.;
+				DF.getValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, tx, p);
+				DF.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, ty, p);
+				tx /= myPixelSize;
+				ty /= myPixelSize;
+
+				const double xshift = static_cast<double>(tx) / -static_cast<double>(uniform_box);
+				const double yshift = static_cast<double>(ty) / -static_cast<double>(uniform_box);
+				const bool has_shift = (std::fabs(static_cast<double>(tx)) > 0.0 || std::fabs(static_cast<double>(ty)) > 0.0) &&
+				                       !(std::fabs(xshift) < XMIPP_EQUAL_ACCURACY && std::fabs(yshift) < XMIPP_EQUAL_ACCURACY);
+
+				RFLOAT fom_val = 1.0;
+				if (do_fom_weighting)
+					DF.getValue(EMDL_PARTICLE_FOM, fom_val, p);
+
+				out_p.a00 = static_cast<double>(Ainv(0, 0));
+				out_p.a01 = static_cast<double>(Ainv(0, 1));
+				out_p.a10 = static_cast<double>(Ainv(1, 0));
+				out_p.a11 = static_cast<double>(Ainv(1, 1));
+				out_p.a20 = static_cast<double>(Ainv(2, 0));
+				out_p.a21 = static_cast<double>(Ainv(2, 1));
+				out_p.twopi_xshift = 2.0 * PI * xshift;
+				out_p.twopi_yshift = 2.0 * PI * yshift;
+				out_p.has_shift = has_shift ? 1 : 0;
+				out_p.og_idx = og_slot;
+				out_p.ctf_premultiplied = ctf_premult ? 1 : 0;
+				out_p._pad0 = 0;
+				out_p.inv_s_angpix = 1.0 / (static_cast<double>(uniform_box) * static_cast<double>(myPixelSize));
+				out_p.fom = static_cast<double>(fom_val);
+
+				if (do_ctf)
+				{
+					CTF ctf;
+					if (do_ignore_optics)
+						ctf.read(DF, DF, p);
+					else
+						ctf.readByGroup(DF, &obsModel, p);
+					const double k1 = static_cast<double>(ctf.getK1());
+					out_p.K1_Axx = k1 * static_cast<double>(ctf.getAxx());
+					out_p.K1_2Axy = k1 * 2.0 * static_cast<double>(ctf.getAxy());
+					out_p.K1_Ayy = k1 * static_cast<double>(ctf.getAyy());
+					out_p.K2 = static_cast<double>(ctf.getK2());
+					out_p.gamma_const = -static_cast<double>(ctf.getK5()) - static_cast<double>(ctf.getK3());
+					out_p.K4 = static_cast<double>(ctf.getK4());
+					out_p.scale = static_cast<double>(ctf.scale);
+					out_p.dose = static_cast<double>(ctf.dose);
+				}
+				else
+				{
+					out_p.K1_Axx = out_p.K1_2Axy = out_p.K1_Ayy = out_p.K2 = 0.0;
+					out_p.gamma_const = out_p.K4 = out_p.dose = 0.0;
+					out_p.scale = 1.0;
+				}
+			};
+
+			auto runGpuBpSession = [&](const CudaBp2DConfig &run_cfg,
+			                           Complex *dst_data,
+			                           RFLOAT *dst_weight,
+			                           size_t dst_elems,
+			                           int &out_num_slabs,
+			                           bool show_progress,
+			                           std::string &out_fail) -> bool
+			{
+				out_num_slabs = 0;
+				out_fail.clear();
+				int batch_cap = 0;
+				CudaBackproject2DContext *ctx = cudaBackproject2DCreate(
+					run_cfg,
+					optics_host.empty() ? NULL : optics_host.data(),
+					static_cast<int>(optics_host.size()),
+					batch_cap,
+					out_fail);
+				if (ctx == NULL)
+					return false;
+
 				std::unique_ptr<CudaBackproject2DContext, decltype(&cudaBackproject2DDestroy)>
 					ctx_guard(ctx, &cudaBackproject2DDestroy);
 
+				const int num_slabs = cudaBackproject2DGetNumSlabs(ctx);
+				out_num_slabs = num_slabs;
+
 				const size_t box_pix = static_cast<size_t>(uniform_box) * static_cast<size_t>(uniform_box);
-				const size_t barstep = std::max<size_t>(1, my_count / 120);
-				size_t done_cnt = 0;
-				int cur_slot = 0;
-				int cur_n = 0;
-				CudaBp2DParticleParams *cur_params = NULL;
-				double *cur_real = cudaBackproject2DAcquireSlot(ctx, cur_slot, &cur_params);
-				bool ok = (cur_real != NULL);
-				if (!ok)
-					fail_reason = "GPU initial slot acquisition failed";
+				const int sh = uniform_box / 2 + 1;
+				const size_t max_sbytes = box_pix * 4ULL; // all supported MRC modes are <= 4 bytes/pixel
+				const size_t max_coalesce_bytes = std::max<size_t>(16ULL << 20, static_cast<size_t>(batch_cap) * max_sbytes);
+				const bool use_nfs_opt = (MrcsFastReader::getIoNfsOptMode() > 0);
+				const size_t max_gap_bytes = use_nfs_opt ? MrcsFastReader::getMaxCoalesceGapBytes() : 0ULL;
 
-				auto fillParams = [&](long int p, CudaBp2DParticleParams &out_p)
+				// For multi-slab mode (num_slabs > 1): precompute exact particle params once in parallel
+				// and build per-slab Z-range-culled particle lists preserving stack locality.
+				std::vector<CudaBp2DParticleParams> precomp_params;
+				std::vector<std::vector<size_t>> slab_lists;
+				size_t total_work = my_count;
+				const bool use_multi_slab = (num_slabs > 1);
+				if (use_multi_slab)
 				{
-					RFLOAT rot = 0., tilt = 0., psi = 0.;
-					DF.getValue(EMDL_ORIENT_ROT, rot, p);
-					DF.getValue(EMDL_ORIENT_TILT, tilt, p);
-					DF.getValue(EMDL_ORIENT_PSI, psi, p);
-					Matrix2D<RFLOAT> A3D;
-					Euler_angles2matrix(rot, tilt, psi, A3D);
-
-					int og = -1;
-					int og_slot = -1;
-					RFLOAT myPixelSize = angpix;
-					bool ctf_premult = false;
-					if (!do_ignore_optics)
+					precomp_params.resize(my_count);
+					std::vector<int> p_zmin(my_count, 0);
+					std::vector<int> p_zmax(my_count, run_cfg.vol_zdim - 1);
+					const double max_r_d = std::sqrt(static_cast<double>(run_cfg.max_r2));
+					const double sh_m1 = static_cast<double>(sh - 1);
+					const int prep_thr = static_cast<int>(std::max<size_t>(1, std::min<size_t>(static_cast<size_t>(nr_threads), my_count)));
+					#pragma omp parallel for schedule(static) num_threads(prep_thr) if(prep_thr > 1 && my_count >= 64)
+					for (size_t li = 0; li < my_count; li++)
 					{
-						og = obsModel.getOpticsGroup(DF, p);
-						myPixelSize = obsModel.getPixelSize(og);
-						ctf_premult = obsModel.getCtfPremultiplied(og);
-						A3D = obsModel.applyAnisoMag(A3D, og);
-						A3D = obsModel.applyScaleDifference(A3D, og, output_boxsize, angpix);
-						auto it = og_to_slot.find(og);
-						if (it != og_to_slot.end())
-							og_slot = it->second;
+						fillParams(active[r_begin + li].particle_id, precomp_params[li]);
+						const CudaBp2DParticleParams &pp = precomp_params[li];
+						// Exact ellipsoid bound: max |a20*j + a21*y| s.t. ||Ainv * [j,y]^T||^2 <= max_r2
+						const double g00 = pp.a00 * pp.a00 + pp.a10 * pp.a10 + pp.a20 * pp.a20;
+						const double g01 = pp.a00 * pp.a01 + pp.a10 * pp.a11 + pp.a20 * pp.a21;
+						const double g11 = pp.a01 * pp.a01 + pp.a11 * pp.a11 + pp.a21 * pp.a21;
+						const double det = g00 * g11 - g01 * g01;
+						double z_bound = max_r_d;
+						if (det > 1e-24)
+						{
+							const double quad = (g11 * pp.a20 * pp.a20 - 2.0 * g01 * pp.a20 * pp.a21 + g00 * pp.a21 * pp.a21) / det;
+							if (quad >= 0.0)
+								z_bound = std::min(z_bound, std::sqrt(static_cast<double>(run_cfg.max_r2) * quad));
+						}
+						// Exact 2D square bound: |j| <= sh-1, |y| <= sh-1
+						z_bound = std::min(z_bound, (std::fabs(pp.a20) + std::fabs(pp.a21)) * sh_m1);
+						if (!std::isfinite(z_bound))
+							z_bound = max_r_d;
+						p_zmin[li] = static_cast<int>(std::floor(-z_bound)) - run_cfg.vol_start_z - 2;
+						p_zmax[li] = static_cast<int>(std::ceil(z_bound)) - run_cfg.vol_start_z + 2;
 					}
-					Matrix2D<RFLOAT> Ainv = A3D.inv();
-					Ainv *= static_cast<RFLOAT>(backprojector.padding_factor);
 
-					RFLOAT tx = 0., ty = 0.;
-					DF.getValue(EMDL_ORIENT_ORIGIN_X_ANGSTROM, tx, p);
-					DF.getValue(EMDL_ORIENT_ORIGIN_Y_ANGSTROM, ty, p);
-					tx /= myPixelSize;
-					ty /= myPixelSize;
-
-					const double xshift = static_cast<double>(tx) / -static_cast<double>(uniform_box);
-					const double yshift = static_cast<double>(ty) / -static_cast<double>(uniform_box);
-					const bool has_shift = (std::fabs(static_cast<double>(tx)) > 0.0 || std::fabs(static_cast<double>(ty)) > 0.0) &&
-					                       !(std::fabs(xshift) < XMIPP_EQUAL_ACCURACY && std::fabs(yshift) < XMIPP_EQUAL_ACCURACY);
-
-					RFLOAT fom_val = 1.0;
-					if (do_fom_weighting)
-						DF.getValue(EMDL_PARTICLE_FOM, fom_val, p);
-
-					out_p.a00 = static_cast<double>(Ainv(0, 0));
-					out_p.a01 = static_cast<double>(Ainv(0, 1));
-					out_p.a10 = static_cast<double>(Ainv(1, 0));
-					out_p.a11 = static_cast<double>(Ainv(1, 1));
-					out_p.a20 = static_cast<double>(Ainv(2, 0));
-					out_p.a21 = static_cast<double>(Ainv(2, 1));
-					out_p.twopi_xshift = 2.0 * PI * xshift;
-					out_p.twopi_yshift = 2.0 * PI * yshift;
-					out_p.has_shift = has_shift ? 1 : 0;
-					out_p.og_idx = og_slot;
-					out_p.ctf_premultiplied = ctf_premult ? 1 : 0;
-					out_p._pad0 = 0;
-					out_p.inv_s_angpix = 1.0 / (static_cast<double>(uniform_box) * static_cast<double>(myPixelSize));
-					out_p.fom = static_cast<double>(fom_val);
-
-					if (do_ctf)
+					slab_lists.resize(static_cast<size_t>(num_slabs));
+					total_work = 0;
+					for (int s = 0; s < num_slabs; s++)
 					{
-						CTF ctf;
-						if (do_ignore_optics)
-							ctf.read(DF, DF, p);
-						else
-							ctf.readByGroup(DF, &obsModel, p);
-						const double k1 = static_cast<double>(ctf.getK1());
-						out_p.K1_Axx = k1 * static_cast<double>(ctf.getAxx());
-						out_p.K1_2Axy = k1 * 2.0 * static_cast<double>(ctf.getAxy());
-						out_p.K1_Ayy = k1 * static_cast<double>(ctf.getAyy());
-						out_p.K2 = static_cast<double>(ctf.getK2());
-						out_p.gamma_const = -static_cast<double>(ctf.getK5()) - static_cast<double>(ctf.getK3());
-						out_p.K4 = static_cast<double>(ctf.getK4());
-						out_p.scale = static_cast<double>(ctf.scale);
-						out_p.dose = static_cast<double>(ctf.dose);
+						int zs = 0, ze = 0;
+						cudaBackproject2DGetSlabRange(ctx, s, zs, ze);
+						auto &sl = slab_lists[static_cast<size_t>(s)];
+						sl.reserve(my_count / static_cast<size_t>(std::max(1, num_slabs / 2)));
+						for (size_t li = 0; li < my_count; li++)
+						{
+							if (!(p_zmax[li] < zs || p_zmin[li] >= ze))
+								sl.push_back(li);
+						}
+						total_work += sl.size();
 					}
-					else
+					if (show_progress && verb > 0)
 					{
-						out_p.K1_Axx = out_p.K1_2Axy = out_p.K1_Ayy = out_p.K2 = 0.0;
-						out_p.gamma_const = out_p.K4 = out_p.dose = 0.0;
-						out_p.scale = 1.0;
+						int zs0 = 0, ze0 = 0;
+						cudaBackproject2DGetSlabRange(ctx, 0, zs0, ze0);
+						const double avg_pct = (my_count > 0)
+							? (100.0 * static_cast<double>(total_work) / (static_cast<double>(num_slabs) * static_cast<double>(my_count)))
+							: 0.0;
+						std::cout << " + NOTE: GPU 2D->3D backprojection using Z-slab mode ("
+						          << num_slabs << " slabs, slab_z=" << (ze0 - zs0)
+						          << ", avg " << static_cast<int>(avg_pct + 0.5) << "% particles/slab)." << std::endl;
 					}
+				}
+
+				const size_t barstep = std::max<size_t>(1, total_work / 120);
+				size_t done_work = 0;
+				bool ok = true;
+
+				struct PendingSlice
+				{
+					size_t pass_pos;
+					const uint8_t *raw_ptr;
+					int mode;
+					bool swap;
 				};
+				std::vector<uint8_t> raw_buf;
+				std::vector<MrcsFastReader::SliceRequest> reqs;
+				std::vector<PendingSlice> pending;
+				reqs.reserve(static_cast<size_t>(batch_cap));
+				pending.reserve(static_cast<size_t>(batch_cap));
+				Image<RFLOAT> fallback_img;
+				MrcsFastReader::MrcsFdCache recon_fd_cache;
 
-				auto flushSlotIfFull = [&](bool force) -> bool
+				for (int s = 0; ok && s < num_slabs; s++)
 				{
-					if (cur_n == 0 || (!force && cur_n < batch_cap))
-						return true;
-					if (!cudaBackproject2DSubmitSlot(ctx, cur_slot, cur_n))
+					if (!cudaBackproject2DBeginSlab(ctx, s))
 					{
 						ok = false;
-						fail_reason = "GPU batch submission failed";
-						return false;
+						out_fail = "GPU slab initialization failed";
+						break;
 					}
-					done_cnt += static_cast<size_t>(cur_n);
-					if (verb > 0 && (force || (done_cnt % barstep) < static_cast<size_t>(cur_n)))
-						progress_bar(static_cast<long int>(done_cnt));
-					cur_n = 0;
-					if (!force)
+
+					const size_t pass_count = use_multi_slab ? slab_lists[static_cast<size_t>(s)].size() : my_count;
+					const size_t *slab_ptr = (use_multi_slab && !slab_lists[static_cast<size_t>(s)].empty())
+						? slab_lists[static_cast<size_t>(s)].data() : NULL;
+					auto getLocalIdx = [&](size_t pos) -> size_t {
+						return use_multi_slab ? slab_ptr[pos] : pos;
+					};
+
+					int cur_slot = 0;
+					int cur_n = 0;
+					CudaBp2DParticleParams *cur_params = NULL;
+					double *cur_real = NULL;
+					if (pass_count > 0)
 					{
-						cur_slot ^= 1;
 						cur_real = cudaBackproject2DAcquireSlot(ctx, cur_slot, &cur_params);
 						if (!cur_real)
 						{
 							ok = false;
-							fail_reason = "GPU slot synchronization failed";
-							return false;
+							out_fail = "GPU initial slot acquisition failed";
+							break;
 						}
 					}
-					return true;
-				};
 
-				std::vector<uint8_t> raw_buf;
-				Image<RFLOAT> fallback_img;
-
-				size_t idx = r_begin;
-				while (ok && idx < r_end)
-				{
-					if (active[idx].fast_mrcs)
+					auto flushSlotIfFull = [&](bool force) -> bool
 					{
-						const FileName &stk = active[idx].fn_stack;
-						size_t run_end = idx + 1;
-						while (run_end < r_end && active[run_end].fast_mrcs && active[run_end].fn_stack == stk)
-							run_end++;
-
-						std::vector<MrcsFastReader::SliceRequest> reqs;
-						reqs.reserve(run_end - idx);
-						for (size_t k = idx; k < run_end; k++)
-							reqs.push_back({active[k].slice_idx, k});
-
-						size_t processed_in_stack = 0;
-						bool dim_mismatch = false;
-						bool cuda_err = false;
-						bool fast_ok = MrcsFastReader::readSortedStackRaw(
-							stk, reqs, raw_buf,
-							[&](size_t item_idx, const uint8_t *raw_ptr, const MrcsFastReader::MrcsStackMeta &meta) -> bool
-							{
-								if (meta.nx != uniform_box || meta.ny != uniform_box)
-								{
-									dim_mismatch = true;
-									return false;
-								}
-								double *dst_pix = cur_real + static_cast<size_t>(cur_n) * box_pix;
-								MrcsFastReader::decodeSlice<double>(raw_ptr, box_pix, meta.mode, meta.swap, dst_pix);
-								fillParams(active[item_idx].particle_id, cur_params[cur_n]);
-								cur_n++;
-								processed_in_stack++;
-								if (!flushSlotIfFull(false))
-								{
-									cuda_err = true;
-									fail_reason = "GPU batch submission failed";
-									return false;
-								}
-								return true;
-							},
-							/*advise_dontneed=*/false);
-
-						if (!fast_ok)
+						if (cur_n == 0 || (!force && cur_n < batch_cap))
+							return true;
+						if (!cudaBackproject2DSubmitSlot(ctx, cur_slot, cur_n))
 						{
-							if (dim_mismatch || cuda_err)
+							ok = false;
+							out_fail = "GPU batch submission failed";
+							return false;
+						}
+						done_work += static_cast<size_t>(cur_n);
+						if (show_progress && verb > 0 && (force || (done_work % barstep) < static_cast<size_t>(cur_n)))
+						{
+							const size_t mapped = (total_work > 0)
+								? std::min(my_count, (done_work * my_count) / total_work)
+								: my_count;
+							progress_bar(static_cast<long int>(mapped));
+						}
+						cur_n = 0;
+						if (!force)
+						{
+							cur_slot ^= 1;
+							cur_real = cudaBackproject2DAcquireSlot(ctx, cur_slot, &cur_params);
+							if (!cur_real)
 							{
-								if (dim_mismatch)
-									fail_reason = "image dimensions differ from uniform box size";
 								ok = false;
+								out_fail = "GPU slot synchronization failed";
+								return false;
 							}
-							else
+						}
+						return true;
+					};
+
+					size_t pos = 0;
+					while (ok && pos < pass_count)
+					{
+						const size_t active_idx0 = r_begin + getLocalIdx(pos);
+						if (active[active_idx0].fast_mrcs)
+						{
+							const FileName &stk = active[active_idx0].fn_stack;
+							size_t run_end = pos + 1;
+							while (run_end < pass_count)
 							{
-								// Fallback cleanly only for remaining unprocessed items in this stack
-								for (size_t k = idx + processed_in_stack; ok && k < run_end; k++)
+								const size_t aidx = r_begin + getLocalIdx(run_end);
+								if (!active[aidx].fast_mrcs || active[aidx].fn_stack != stk)
+									break;
+								run_end++;
+							}
+
+							size_t sub_pos = pos;
+							while (ok && sub_pos < run_end)
+							{
+								const size_t avail_slots = static_cast<size_t>(batch_cap - cur_n);
+								reqs.clear();
+								const long int first_slice = active[r_begin + getLocalIdx(sub_pos)].slice_idx;
+								long int last_slice = first_slice;
+								size_t sub_end = sub_pos;
+								while (sub_end < run_end && reqs.size() < avail_slots)
 								{
-									FileName fn_img_p;
-									DF.getValue(EMDL_IMAGE_NAME, fn_img_p, active[k].particle_id);
-									fallback_img.read(fn_img_p);
-									if (static_cast<int>(XSIZE(fallback_img())) != uniform_box ||
-										static_cast<int>(YSIZE(fallback_img())) != uniform_box ||
-										static_cast<int>(ZSIZE(fallback_img())) != 1 ||
-										static_cast<int>(NSIZE(fallback_img())) != 1)
+									const long int sidx = active[r_begin + getLocalIdx(sub_end)].slice_idx;
+									if (sub_end > sub_pos)
 									{
-										fail_reason = "image dimensions differ from uniform box size";
-										ok = false;
-										break;
+										if (sidx < last_slice)
+											break;
+										const uint64_t gap = static_cast<uint64_t>(sidx - last_slice);
+										if (use_nfs_opt)
+										{
+											const uint64_t gap_bytes = (gap > 1ULL) ? (gap - 1ULL) * static_cast<uint64_t>(max_sbytes) : 0ULL;
+											if (gap > 2ULL && gap_bytes > static_cast<uint64_t>(max_gap_bytes))
+												break;
+										}
+										else if (gap > 2ULL)
+										{
+											break;
+										}
+										const uint64_t span_slices = static_cast<uint64_t>(sidx - first_slice) + 1ULL;
+										if (span_slices > static_cast<uint64_t>(max_coalesce_bytes) / static_cast<uint64_t>(max_sbytes))
+											break;
 									}
-									double *dst_pix = cur_real + static_cast<size_t>(cur_n) * box_pix;
-									const RFLOAT *src_pix = MULTIDIM_ARRAY(fallback_img());
-									for (size_t q = 0; q < box_pix; q++)
-										dst_pix[q] = static_cast<double>(src_pix[q]);
-									fillParams(active[k].particle_id, cur_params[cur_n]);
-									cur_n++;
+									reqs.push_back({sidx, sub_end});
+									last_slice = sidx;
+									sub_end++;
+								}
+
+								pending.clear();
+								bool dim_mismatch = false;
+								bool fast_ok = MrcsFastReader::readSortedStackRaw(
+									stk, reqs, raw_buf,
+									[&](size_t p_pos, const uint8_t *raw_ptr, const MrcsFastReader::MrcsStackMeta &meta) -> bool
+									{
+										if (meta.nx != uniform_box || meta.ny != uniform_box)
+										{
+											dim_mismatch = true;
+											return false;
+										}
+										pending.push_back({p_pos, raw_ptr, meta.mode, meta.swap});
+										return true;
+									},
+									/*advise_dontneed=*/false,
+									max_coalesce_bytes,
+									&recon_fd_cache);
+
+								if (fast_ok && pending.size() == reqs.size())
+								{
+									const int base_n = cur_n;
+									const int m_cnt = static_cast<int>(pending.size());
+									const int dec_thr = std::max(1, std::min<int>(nr_threads, m_cnt));
+									// Parallelize decodeSlice + fillParams across the batch into pinned slot cur_slot
+									// while GPU asynchronously processes cur_slot ^ 1
+									#pragma omp parallel for schedule(static) num_threads(dec_thr) if(dec_thr > 1 && m_cnt >= 2)
+									for (int t = 0; t < m_cnt; t++)
+									{
+										const PendingSlice &ps = pending[static_cast<size_t>(t)];
+										const size_t l_idx = getLocalIdx(ps.pass_pos);
+										double *dst_pix = cur_real + static_cast<size_t>(base_n + t) * box_pix;
+										MrcsFastReader::decodeSlice<double>(ps.raw_ptr, box_pix, ps.mode, ps.swap, dst_pix);
+										if (use_multi_slab)
+											cur_params[base_n + t] = precomp_params[l_idx];
+										else
+											fillParams(active[r_begin + l_idx].particle_id, cur_params[base_n + t]);
+									}
+									cur_n += m_cnt;
 									if (!flushSlotIfFull(false))
 										ok = false;
 								}
+								else if (dim_mismatch)
+								{
+									out_fail = "image dimensions differ from uniform box size";
+									ok = false;
+								}
+								else
+								{
+									for (size_t k = sub_pos; ok && k < sub_end; k++)
+									{
+										const size_t l_idx = getLocalIdx(k);
+										FileName fn_img_p;
+										DF.getValue(EMDL_IMAGE_NAME, fn_img_p, active[r_begin + l_idx].particle_id);
+										fallback_img.read(fn_img_p);
+										if (static_cast<int>(XSIZE(fallback_img())) != uniform_box ||
+											static_cast<int>(YSIZE(fallback_img())) != uniform_box ||
+											static_cast<int>(ZSIZE(fallback_img())) != 1 ||
+											static_cast<int>(NSIZE(fallback_img())) != 1)
+										{
+											out_fail = "image dimensions differ from uniform box size";
+											ok = false;
+											break;
+										}
+										double *dst_pix = cur_real + static_cast<size_t>(cur_n) * box_pix;
+										const RFLOAT *src_pix = MULTIDIM_ARRAY(fallback_img());
+										for (size_t q = 0; q < box_pix; q++)
+											dst_pix[q] = static_cast<double>(src_pix[q]);
+										if (use_multi_slab)
+											cur_params[cur_n] = precomp_params[l_idx];
+										else
+											fillParams(active[r_begin + l_idx].particle_id, cur_params[cur_n]);
+										cur_n++;
+										if (!flushSlotIfFull(false))
+											ok = false;
+									}
+								}
+								sub_pos = sub_end;
 							}
+							pos = run_end;
 						}
-						idx = run_end;
-					}
-					else
-					{
-						FileName fn_img_p;
-						DF.getValue(EMDL_IMAGE_NAME, fn_img_p, active[idx].particle_id);
-						fallback_img.read(fn_img_p);
-						if (static_cast<int>(XSIZE(fallback_img())) != uniform_box ||
-							static_cast<int>(YSIZE(fallback_img())) != uniform_box ||
-							static_cast<int>(ZSIZE(fallback_img())) != 1 ||
-							static_cast<int>(NSIZE(fallback_img())) != 1)
+						else
 						{
-							fail_reason = "image dimensions differ from uniform box size";
-							ok = false;
-							break;
+							const size_t l_idx = getLocalIdx(pos);
+							FileName fn_img_p;
+							DF.getValue(EMDL_IMAGE_NAME, fn_img_p, active[r_begin + l_idx].particle_id);
+							fallback_img.read(fn_img_p);
+							if (static_cast<int>(XSIZE(fallback_img())) != uniform_box ||
+								static_cast<int>(YSIZE(fallback_img())) != uniform_box ||
+								static_cast<int>(ZSIZE(fallback_img())) != 1 ||
+								static_cast<int>(NSIZE(fallback_img())) != 1)
+							{
+								out_fail = "image dimensions differ from uniform box size";
+								ok = false;
+								break;
+							}
+							double *dst_pix = cur_real + static_cast<size_t>(cur_n) * box_pix;
+							const RFLOAT *src_pix = MULTIDIM_ARRAY(fallback_img());
+							for (size_t q = 0; q < box_pix; q++)
+								dst_pix[q] = static_cast<double>(src_pix[q]);
+							if (use_multi_slab)
+								cur_params[cur_n] = precomp_params[l_idx];
+							else
+								fillParams(active[r_begin + l_idx].particle_id, cur_params[cur_n]);
+							cur_n++;
+							if (!flushSlotIfFull(false))
+								ok = false;
+							pos++;
 						}
-						double *dst_pix = cur_real + static_cast<size_t>(cur_n) * box_pix;
-						const RFLOAT *src_pix = MULTIDIM_ARRAY(fallback_img());
-						for (size_t q = 0; q < box_pix; q++)
-							dst_pix[q] = static_cast<double>(src_pix[q]);
-						fillParams(active[idx].particle_id, cur_params[cur_n]);
-						cur_n++;
-						if (!flushSlotIfFull(false))
-							ok = false;
-						idx++;
 					}
-				}
 
-				if (ok && !flushSlotIfFull(true))
-					ok = false;
+					if (ok && !flushSlotIfFull(true))
+						ok = false;
 
-				if (ok)
-				{
-					ok = cudaBackproject2DFinishAndCopy(
-						ctx,
-						MULTIDIM_ARRAY(backprojector.data),
-						MULTIDIM_ARRAY(backprojector.weight),
-						static_cast<size_t>(MULTIDIM_SIZE(backprojector.data)));
-					if (!ok)
-						fail_reason = "GPU D2H copy failed";
+					if (ok)
+					{
+						ok = use_multi_slab
+							? cudaBackproject2DFinishSlabAndCopy(ctx, s, dst_data, dst_weight, dst_elems)
+							: cudaBackproject2DFinishAndCopy(ctx, dst_data, dst_weight, dst_elems);
+						if (!ok)
+							out_fail = "GPU D2H copy failed";
+					}
 				}
 
 				ctx_guard.reset();
+				if (ok && show_progress && verb > 0)
+					progress_bar(static_cast<long int>(my_count));
+				return ok;
+			};
 
-				if (ok)
+			int actual_num_slabs = 0;
+			std::string fail_reason;
+			const size_t vol_elems = static_cast<size_t>(MULTIDIM_SIZE(backprojector.data));
+			bool ok = runGpuBpSession(
+				cfg,
+				MULTIDIM_ARRAY(backprojector.data),
+				MULTIDIM_ARRAY(backprojector.weight),
+				vol_elems,
+				actual_num_slabs,
+				/*show_progress=*/true,
+				fail_reason);
+
+			if (ok)
+			{
+				gpu_bp_done = true;
+
+				// Live self-check (RELION_RECON_BP_SLAB=2): force num_slabs=2 on a fitting box and compare vs num_slabs=1
+				if (cudaReconBpSlabMode() == 2)
 				{
-					gpu_bp_done = true;
-					if (verb > 0 && done_cnt < my_count)
-						progress_bar(static_cast<long int>(my_count));
+					if (actual_num_slabs == 1 && cfg.vol_zdim >= 2)
+					{
+						CudaBp2DConfig chk_cfg = cfg;
+						chk_cfg.force_num_slabs = 2;
+						MultidimArray<Complex> chk_data;
+						MultidimArray<RFLOAT> chk_weight;
+						chk_data.initZeros(backprojector.data);
+						chk_weight.initZeros(backprojector.weight);
+						int chk_slabs = 0;
+						std::string chk_fail;
+						if (!runGpuBpSession(chk_cfg, MULTIDIM_ARRAY(chk_data), MULTIDIM_ARRAY(chk_weight),
+						                     vol_elems, chk_slabs, /*show_progress=*/false, chk_fail) ||
+						    chk_slabs < 2)
+						{
+							REPORT_ERROR("RELION_RECON_BP_SLAB=2 self-check FAILED: forced 2-slab run failed (" + chk_fail + ")");
+						}
+						double max_d = 0.0, ref_d = 0.0, max_w = 0.0, ref_w = 0.0;
+						const Complex *ref_dp = MULTIDIM_ARRAY(backprojector.data);
+						const Complex *chk_dp = MULTIDIM_ARRAY(chk_data);
+						const RFLOAT *ref_wp = MULTIDIM_ARRAY(backprojector.weight);
+						const RFLOAT *chk_wp = MULTIDIM_ARRAY(chk_weight);
+						for (size_t q = 0; q < vol_elems; q++)
+						{
+							const double rdr = static_cast<double>(ref_dp[q].real);
+							const double rdi = static_cast<double>(ref_dp[q].imag);
+							const double cdr = static_cast<double>(chk_dp[q].real);
+							const double cdi = static_cast<double>(chk_dp[q].imag);
+							const double rw  = static_cast<double>(ref_wp[q]);
+							const double cw  = static_cast<double>(chk_wp[q]);
+							if (!std::isfinite(rdr) || !std::isfinite(rdi) || !std::isfinite(cdr) ||
+							    !std::isfinite(cdi) || !std::isfinite(rw) || !std::isfinite(cw))
+							{
+								REPORT_ERROR("RELION_RECON_BP_SLAB=2 self-check FAILED: non-finite value detected");
+							}
+							ref_d = std::max(ref_d, std::max(std::fabs(rdr), std::fabs(rdi)));
+							max_d = std::max(max_d, std::max(std::fabs(rdr - cdr), std::fabs(rdi - cdi)));
+							ref_w = std::max(ref_w, std::fabs(rw));
+							max_w = std::max(max_w, std::fabs(rw - cw));
+						}
+						const double rel_d = (ref_d > 0.0) ? (max_d / ref_d) : max_d;
+						const double rel_w = (ref_w > 0.0) ? (max_w / ref_w) : max_w;
+						const double slab_tol = (sizeof(RFLOAT) == sizeof(double)) ? 1e-12 : 1e-6;
+						if (!std::isfinite(rel_d) || !std::isfinite(rel_w) || rel_d > slab_tol || rel_w > slab_tol)
+						{
+							std::ostringstream oss;
+							oss << "RELION_RECON_BP_SLAB=2 self-check FAILED: rel_data=" << rel_d
+							    << " rel_weight=" << rel_w << " (tol=1e-12)";
+							REPORT_ERROR(oss.str());
+						}
+						if (verb > 0)
+						{
+							std::cout << " [RELION_RECON_BP_SLAB=2] PASS (vol_zdim=" << cfg.vol_zdim
+							          << ", num_slabs=" << chk_slabs
+							          << ", rel_data=" << rel_d
+							          << ", rel_weight=" << rel_w << ")" << std::endl;
+						}
+					}
+					else if (actual_num_slabs >= 2)
+					{
+						const Complex *dp = MULTIDIM_ARRAY(backprojector.data);
+						const RFLOAT *wp = MULTIDIM_ARRAY(backprojector.weight);
+						for (size_t q = 0; q < vol_elems; q++)
+						{
+							if (!std::isfinite(static_cast<double>(dp[q].real)) ||
+							    !std::isfinite(static_cast<double>(dp[q].imag)) ||
+							    !std::isfinite(static_cast<double>(wp[q])))
+							{
+								REPORT_ERROR("RELION_RECON_BP_SLAB=2 self-check FAILED: non-finite value in multi-slab output");
+							}
+						}
+						if (verb > 0)
+						{
+							std::cout << " [RELION_RECON_BP_SLAB=2] INFO (vol_zdim=" << cfg.vol_zdim
+							          << ", num_slabs=" << actual_num_slabs
+							          << "; volume already exceeded single-slab VRAM, finiteness verified)" << std::endl;
+						}
+					}
 				}
-				else
+			}
+			else
+			{
+				if (actual_num_slabs > 0)
 				{
 					// Reset host accumulators cleanly before falling back to Phase 1B CPU
 					backprojector.data.initZeros();
@@ -990,10 +1254,10 @@ void Reconstructor::backproject(int rank, int size)
 					if (verb > 0)
 						std::cerr << " + NOTE: GPU 2D->3D backprojection fell back to CPU (" << fail_reason << ")." << std::endl;
 				}
-			}
-			else if (verb > 0 && !fail_reason.empty())
-			{
-				std::cerr << " + NOTE: GPU 2D->3D backprojection unavailable (" << fail_reason << "); using multi-threaded CPU." << std::endl;
+				else if (verb > 0 && !fail_reason.empty())
+				{
+					std::cerr << " + NOTE: GPU 2D->3D backprojection unavailable (" << fail_reason << "); using multi-threaded CPU." << std::endl;
+				}
 			}
 		}
 	}
@@ -1046,6 +1310,9 @@ void Reconstructor::backproject(int rank, int size)
 
 	{
 		ScopedFftwPlanThreads plan_guard(1);
+		MrcsFastReader::MrcsFdCache cpu_fd_cache;
+		MrcsFastReader::MrcsFdCache *cpu_fd_ptr =
+			(MrcsFastReader::getIoNfsOptMode() > 0) ? &cpu_fd_cache : nullptr;
 
 		#pragma omp parallel num_threads(n_thr) if(n_thr > 1)
 		{
@@ -1097,7 +1364,9 @@ void Reconstructor::backproject(int rank, int size)
 								}
 								return !abort_flag.load(std::memory_order_relaxed);
 							},
-							/*advise_dontneed=*/false);
+							/*advise_dontneed=*/false,
+							(8ULL << 20),
+							cpu_fd_ptr);
 
 						if (!fast_ok && !abort_flag.load(std::memory_order_relaxed))
 						{
@@ -1667,7 +1936,8 @@ void Reconstructor::reconstruct()
 	if (verb > 0)
 		std::cout << " + Starting the reconstruction ..." << std::endl;
 
-	backprojector.symmetrise(nr_helical_asu, helical_twist, helical_rise/angpix, nr_threads);
+	backprojector.symmetrise(nr_helical_asu, helical_twist, helical_rise/angpix, nr_threads,
+	                         do_gpu, recon_gpu_id, min_free_gpu_bytes);
 
 	if (do_reconstruct_ctf)
 	{

@@ -7,6 +7,7 @@
 #include <vector>
 #include <stdio.h>
 #include <stdlib.h>
+#include <cstdlib>
 #include <unistd.h>
 
 #include "src/macros.h"
@@ -156,5 +157,45 @@ static void LaunchHandleError( cudaError_t err, const char *file, int line )
 
 //The approximate minimum amount of memory each process occupies on a device (in MBs)
 #define GPU_THREAD_MEMORY_OVERHEAD_MB 200
+
+// STA relion_refine GPU compute optimizations runtime toggle:
+// 0 = off (stock behavior), 1 = on (default), 2 = live self-check vs stock path.
+// Respects RELION_STOCK_PARITY=1 -> 0.
+inline int tomoRefineOptMode()
+{
+	static const int mode = []() {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
+			return 0;
+		const char *e = std::getenv("RELION_TOMO_REFINE_OPT");
+		if (e == nullptr || e[0] == '\0')
+			return 1;
+		int v = std::atoi(e);
+		if (v < 0) v = 0;
+		if (v > 2) v = 2;
+		return v;
+	}();
+	return mode;
+}
+
+// Z-plane compact 3D device back-projector runtime toggle:
+// 0 = off (dense volume), 1 = on (default), 2 = live self-check vs dense.
+// Respects RELION_STOCK_PARITY=1 -> 0.
+inline int bpCompactMode()
+{
+	static const int mode = []() {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
+			return 0;
+		const char *e = std::getenv("RELION_BP_COMPACT");
+		if (e == nullptr || e[0] == '\0')
+			return 1;
+		int v = std::atoi(e);
+		if (v < 0) v = 0;
+		if (v > 2) v = 2;
+		return v;
+	}();
+	return mode;
+}
 
 #endif /* CUDA_SETTINGS_H_ */

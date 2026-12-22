@@ -26,6 +26,8 @@
 
 #include "src/backprojector.h"
 #include "src/blush_daemon.h"
+#include "src/cpu_skip_align_kernels.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -1037,6 +1039,724 @@ void BackProjector::backrotate3D(const MultidimArray<Complex > &f3d,
 	} // endif z-loop
 }
 
+// ============================================================================
+// CPU-SA2: Hybrid contention-free multi-class CPU backprojection
+// ============================================================================
+
+void BPrefCoreBuffer::configure(int r)
+{
+	if (r <= 0)
+	{
+		r_core = dim_x = dim_y = dim_z = yxdim = 0;
+		touched = false;
+		data.clear();
+		weight.clear();
+		return;
+	}
+	if (r_core != r)
+	{
+		r_core = r;
+		dim_x = r + 1;
+		dim_y = 2 * r + 1;
+		dim_z = 2 * r + 1;
+		yxdim = dim_y * dim_x;
+		touched = false;
+		data.clear();
+		weight.clear();
+	}
+	else
+	{
+		resetIfTouched();
+	}
+}
+
+void BPrefCoreBuffer::ensureAllocated()
+{
+	if (r_core <= 0)
+		return;
+	const size_t n_vox = (size_t)dim_z * (size_t)dim_y * (size_t)dim_x;
+	if (data.size() != n_vox)
+	{
+		data.assign(n_vox, Complex(0., 0.));
+		weight.assign(n_vox, (RFLOAT)0.);
+	}
+	touched = true;
+}
+
+void BPrefCoreBuffer::resetIfTouched()
+{
+	if (!touched)
+		return;
+	if (!data.empty())
+		std::memset(data.data(), 0, data.size() * sizeof(Complex));
+	if (!weight.empty())
+		std::memset(weight.data(), 0, weight.size() * sizeof(RFLOAT));
+	touched = false;
+}
+
+void BPrefCoreBuffer::mergeInto(BackProjector &bp) const
+{
+	if (!touched || r_core <= 0 || data.empty() || bp.data.data == NULL)
+		return;
+
+	const int start_y = STARTINGY(bp.data);
+	const int start_z = STARTINGZ(bp.data);
+	const int mdlX = (int)bp.data.xdim;
+	const int mdlY = (int)bp.data.ydim;
+	const int mdlZ = (int)bp.data.zdim;
+	const int lx_max = std::min(dim_x, mdlX);
+
+	for (int cz = 0; cz < dim_z; cz++)
+	{
+		const int lz = cz - r_core;
+		const int z_phys = lz - start_z;
+		if (z_phys < 0 || z_phys >= mdlZ)
+			continue;
+		for (int cy = 0; cy < dim_y; cy++)
+		{
+			const int ly = cy - r_core;
+			const int y_phys = ly - start_y;
+			if (y_phys < 0 || y_phys >= mdlY)
+				continue;
+			const size_t c_row = (size_t)cz * (size_t)yxdim + (size_t)cy * (size_t)dim_x;
+			Complex * __restrict__ dst_d = &DIRECT_A3D_ELEM(bp.data, z_phys, y_phys, 0);
+			RFLOAT * __restrict__ dst_w = &DIRECT_A3D_ELEM(bp.weight, z_phys, y_phys, 0);
+			const Complex * __restrict__ src_d = data.data() + c_row;
+			const RFLOAT * __restrict__ src_w = weight.data() + c_row;
+			for (int lx = 0; lx < lx_max; lx++)
+			{
+				dst_d[lx].real += src_d[lx].real;
+				dst_d[lx].imag += src_d[lx].imag;
+				dst_w[lx] += src_w[lx];
+			}
+		}
+	}
+}
+
+void BPrefHybridContext::prepare(
+		int num_threads,
+		int num_classes,
+		const std::vector<BackProjector> &BPrefs,
+		int requested_r_core)
+{
+	const int nt = std::max(1, num_threads);
+	const int nc = std::max(0, num_classes);
+
+	if (nc != n_classes || !slab_locks)
+	{
+		n_classes = nc;
+		if (nc > 0)
+			slab_locks.reset(new BPrefZSlabLock[(size_t)nc * (size_t)N_Z_SLABS]);
+		else
+			slab_locks.reset();
+	}
+
+	int eff_r = requested_r_core;
+	if (nc > 0 && !BPrefs.empty())
+	{
+		for (int c = 0; c < nc && c < (int)BPrefs.size(); c++)
+		{
+			if (BPrefs[c].ref_dim == 3 && BPrefs[c].data.data != NULL)
+			{
+				const int lim_x = (int)BPrefs[c].data.xdim - 1;
+				const int lim_y = std::min((int)(-STARTINGY(BPrefs[c].data)), (int)(BPrefs[c].data.ydim + STARTINGY(BPrefs[c].data) - 1));
+				const int lim_z = std::min((int)(-STARTINGZ(BPrefs[c].data)), (int)(BPrefs[c].data.zdim + STARTINGZ(BPrefs[c].data) - 1));
+				eff_r = std::min(eff_r, std::min(lim_x, std::min(lim_y, lim_z)));
+			}
+		}
+	}
+	if (eff_r < 2)
+		eff_r = 0;
+
+	// Cap aggregate core memory at 512 MiB for pathological T * K combinations
+	if (eff_r > 0 && nt > 0 && nc > 0)
+	{
+		const size_t vox = (size_t)(2 * eff_r + 1) * (size_t)(2 * eff_r + 1) * (size_t)(eff_r + 1);
+		const size_t bytes_per_core = vox * (sizeof(Complex) + sizeof(RFLOAT));
+		const size_t max_core_bytes = 512ULL * 1024ULL * 1024ULL;
+		if ((size_t)nt * (size_t)nc * bytes_per_core > max_core_bytes)
+			eff_r = 0;
+	}
+
+	n_threads = nt;
+	r_core = eff_r;
+	thread_cores.resize((size_t)nt);
+	for (int t = 0; t < nt; t++)
+	{
+		thread_cores[t].resize((size_t)nc);
+		for (int c = 0; c < nc; c++)
+			thread_cores[t][c].configure(eff_r);
+	}
+}
+
+void BPrefHybridContext::mergeAllCores(std::vector<BackProjector> &BPrefs)
+{
+	if (r_core <= 0 || n_classes <= 0 || n_threads <= 0)
+		return;
+	const int nc = std::min(n_classes, (int)BPrefs.size());
+	const bool use_omp = (nc > 1 && n_threads > 1)
+#ifdef _OPENMP
+		&& !omp_in_parallel()
+#endif
+		;
+	// Parallel across independent classes; deterministic thread order 0..T-1 within each class
+	#pragma omp parallel for schedule(dynamic, 1) num_threads(std::min(nc, n_threads)) if(use_omp)
+	for (int c = 0; c < nc; c++)
+	{
+		for (int t = 0; t < n_threads; t++)
+		{
+			if (thread_cores[t][c].touched)
+			{
+				thread_cores[t][c].mergeInto(BPrefs[c]);
+				thread_cores[t][c].resetIfTouched();
+			}
+		}
+	}
+}
+
+void BPrefHybridContext::clear()
+{
+	thread_cores.clear();
+	slab_locks.reset();
+	n_threads = 0;
+	n_classes = 0;
+	r_core = 0;
+}
+
+namespace
+{
+struct BpShellEntry
+{
+	int64_t base;
+	int s0;
+	int s1;
+	RFLOAT dd000, dd001, dd010, dd011, dd100, dd101, dd110, dd111;
+	RFLOAT val_r;
+	RFLOAT val_i;
+	RFLOAT base_wt;
+};
+
+static constexpr int BP_SHELL_TILE = 64;
+
+inline void scatterCoreEntry(
+		BPrefCoreBuffer &core,
+		int cx, int cy, int cz,
+		RFLOAT dd000, RFLOAT dd001, RFLOAT dd010, RFLOAT dd011,
+		RFLOAT dd100, RFLOAT dd101, RFLOAT dd110, RFLOAT dd111,
+		RFLOAT vr, RFLOAT vi, RFLOAT mw)
+{
+	if (!core.touched)
+		core.ensureAllocated();
+	const int dx = core.dim_x;
+	const int dyx = core.yxdim;
+	const int64_t b00 = (int64_t)cz * dyx + (int64_t)cy * dx + cx;
+	const int64_t b01 = b00 + dx;
+	const int64_t b10 = b00 + dyx;
+	const int64_t b11 = b10 + dx;
+
+	Complex * __restrict__ d = core.data.data();
+	RFLOAT * __restrict__ w = core.weight.data();
+
+	d[b00    ].real += dd000 * vr; d[b00    ].imag += dd000 * vi;
+	d[b00 + 1].real += dd001 * vr; d[b00 + 1].imag += dd001 * vi;
+	d[b01    ].real += dd010 * vr; d[b01    ].imag += dd010 * vi;
+	d[b01 + 1].real += dd011 * vr; d[b01 + 1].imag += dd011 * vi;
+	d[b10    ].real += dd100 * vr; d[b10    ].imag += dd100 * vi;
+	d[b10 + 1].real += dd101 * vr; d[b10 + 1].imag += dd101 * vi;
+	d[b11    ].real += dd110 * vr; d[b11    ].imag += dd110 * vi;
+	d[b11 + 1].real += dd111 * vr; d[b11 + 1].imag += dd111 * vi;
+
+	w[b00    ] += dd000 * mw; w[b00 + 1] += dd001 * mw;
+	w[b01    ] += dd010 * mw; w[b01 + 1] += dd011 * mw;
+	w[b10    ] += dd100 * mw; w[b10 + 1] += dd101 * mw;
+	w[b11    ] += dd110 * mw; w[b11 + 1] += dd111 * mw;
+}
+
+inline void flushShellTile(
+		const BpShellEntry *tile,
+		int cnt,
+		std::vector<BackProjector> &BPrefs,
+		const int *class_ids,
+		const RFLOAT *class_weights,
+		int n_sig,
+		BPrefHybridContext *hybrid_ctx)
+{
+	if (cnt <= 0)
+		return;
+
+	for (int s = 0; s < n_sig; s++)
+	{
+		const int cls = class_ids[s];
+		const RFLOAT cw = class_weights[s];
+		if (cw <= (RFLOAT)0.)
+			continue;
+
+		BackProjector &bp = BPrefs[cls];
+		Complex * __restrict__ d = MULTIDIM_ARRAY(bp.data);
+		RFLOAT * __restrict__ w = MULTIDIM_ARRAY(bp.weight);
+		const int64_t dx = (int64_t)bp.data.xdim;
+		const int64_t dyx = (int64_t)bp.data.yxdim;
+
+		BPrefZSlabLock *locks = (hybrid_ctx != nullptr && hybrid_ctx->slab_locks)
+			? hybrid_ctx->classLocks(cls) : nullptr;
+
+		int held_s0 = -1, held_s1 = -1;
+#ifdef _OPENMP
+		auto unlock_held = [&]() {
+			if (locks != nullptr && held_s0 >= 0)
+			{
+				if (held_s1 > held_s0)
+					omp_unset_lock(&locks[held_s1].lock);
+				omp_unset_lock(&locks[held_s0].lock);
+				held_s0 = held_s1 = -1;
+			}
+		};
+#endif
+
+		for (int t = 0; t < cnt; t++)
+		{
+			const BpShellEntry &e = tile[t];
+			const RFLOAT mw = cw * e.base_wt;
+			if (mw <= (RFLOAT)0.)
+				continue;
+			const RFLOAT vr = cw * e.val_r;
+			const RFLOAT vi = cw * e.val_i;
+
+#ifdef _OPENMP
+			if (locks != nullptr && (e.s0 != held_s0 || e.s1 != held_s1))
+			{
+				unlock_held();
+				omp_set_lock(&locks[e.s0].lock);
+				if (e.s1 > e.s0)
+					omp_set_lock(&locks[e.s1].lock);
+				held_s0 = e.s0;
+				held_s1 = e.s1;
+			}
+#endif
+			const int64_t b00 = e.base;
+			const int64_t b01 = b00 + dx;
+			const int64_t b10 = b00 + dyx;
+			const int64_t b11 = b10 + dx;
+
+			d[b00    ].real += e.dd000 * vr; d[b00    ].imag += e.dd000 * vi;
+			d[b00 + 1].real += e.dd001 * vr; d[b00 + 1].imag += e.dd001 * vi;
+			d[b01    ].real += e.dd010 * vr; d[b01    ].imag += e.dd010 * vi;
+			d[b01 + 1].real += e.dd011 * vr; d[b01 + 1].imag += e.dd011 * vi;
+			d[b10    ].real += e.dd100 * vr; d[b10    ].imag += e.dd100 * vi;
+			d[b10 + 1].real += e.dd101 * vr; d[b10 + 1].imag += e.dd101 * vi;
+			d[b11    ].real += e.dd110 * vr; d[b11    ].imag += e.dd110 * vi;
+			d[b11 + 1].real += e.dd111 * vr; d[b11 + 1].imag += e.dd111 * vi;
+
+			w[b00    ] += e.dd000 * mw; w[b00 + 1] += e.dd001 * mw;
+			w[b01    ] += e.dd010 * mw; w[b01 + 1] += e.dd011 * mw;
+			w[b10    ] += e.dd100 * mw; w[b10 + 1] += e.dd101 * mw;
+			w[b11    ] += e.dd110 * mw; w[b11 + 1] += e.dd111 * mw;
+		}
+#ifdef _OPENMP
+		unlock_held();
+#endif
+	}
+}
+} // anonymous namespace
+
+bool BackProjector::backprojectorsShareGeometry3D(
+		const std::vector<BackProjector> &BPrefs,
+		const int *class_ids,
+		int n_sig)
+{
+	if (n_sig <= 0 || class_ids == nullptr)
+		return false;
+	const int c0 = class_ids[0];
+	if (c0 < 0 || c0 >= (int)BPrefs.size())
+		return false;
+	const BackProjector &b0 = BPrefs[c0];
+	if (b0.ref_dim != 3 || b0.interpolator != TRILINEAR || b0.data.data == NULL || b0.weight.data == NULL)
+		return false;
+	for (int s = 1; s < n_sig; s++)
+	{
+		const int cs = class_ids[s];
+		if (cs < 0 || cs >= (int)BPrefs.size())
+			return false;
+		const BackProjector &bs = BPrefs[cs];
+		if (bs.ref_dim != 3 || bs.interpolator != TRILINEAR || bs.data.data == NULL || bs.weight.data == NULL)
+			return false;
+		if (bs.r_max != b0.r_max || bs.padding_factor != b0.padding_factor ||
+		    STARTINGX(bs.data) != STARTINGX(b0.data) ||
+		    STARTINGY(bs.data) != STARTINGY(b0.data) ||
+		    STARTINGZ(bs.data) != STARTINGZ(b0.data) ||
+		    bs.data.xdim != b0.data.xdim || bs.data.ydim != b0.data.ydim || bs.data.zdim != b0.data.zdim)
+			return false;
+	}
+	return true;
+}
+
+void BackProjector::backprojectMultiClass(
+		std::vector<BackProjector> &BPrefs,
+		const int *class_ids,
+		const RFLOAT *class_weights,
+		int n_sig,
+		const MultidimArray<Complex > &fimg_in,
+		const Matrix2D<RFLOAT> &A,
+		const RFLOAT *fctf_p,
+		RFLOAT myscale,
+		const RFLOAT *minvsigma2_p,
+		bool ctf_premultiplied,
+		BPrefHybridContext *hybrid_ctx,
+		int thread_id)
+{
+	if (n_sig <= 0)
+		return;
+
+	const BackProjector &b0 = BPrefs[class_ids[0]];
+	RFLOAT a[9];
+	cpu_sa::computeScaledAinv3x3(A, (RFLOAT)b0.padding_factor, a);
+	const RFLOAT a00 = a[0], a01 = a[1];
+	const RFLOAT a10 = a[3], a11 = a[4];
+	const RFLOAT a20 = a[6], a21 = a[7];
+
+	const int max_r2 = ROUND(b0.r_max * b0.padding_factor) * ROUND(b0.r_max * b0.padding_factor);
+
+	const RFLOAT AtA_xx = a00 * a00 + a10 * a10 + a20 * a20;
+	const RFLOAT AtA_xy = a00 * a01 + a10 * a11 + a20 * a21;
+	const RFLOAT AtA_yy = a01 * a01 + a11 * a11 + a21 * a21;
+	const RFLOAT AtA_xy2 = AtA_xy * AtA_xy;
+
+	const int s_dim = (int)YSIZE(fimg_in);
+	const int sh = (int)XSIZE(fimg_in);
+	const Complex * __restrict__ fimg_p = MULTIDIM_ARRAY(fimg_in);
+
+	const int start_y = STARTINGY(b0.data);
+	const int start_z = STARTINGZ(b0.data);
+	const int mdlX = (int)b0.data.xdim;
+	const int mdlY = (int)b0.data.ydim;
+	const int mdlZ = (int)b0.data.zdim;
+	const int64_t dx = (int64_t)mdlX;
+	const int64_t dyx = (int64_t)b0.data.yxdim;
+
+	const bool use_core = (hybrid_ctx != nullptr && hybrid_ctx->r_core > 0 &&
+	                       thread_id >= 0 && thread_id < hybrid_ctx->n_threads);
+	const int core_r = use_core ? hybrid_ctx->r_core : 0;
+
+	BpShellEntry shell_tile[BP_SHELL_TILE];
+	int shell_cnt = 0;
+
+	for (int i = 0; i < s_dim; i++)
+	{
+		const int y = (i < sh) ? i : (i - s_dim);
+		const int first_allowed_x = (i < sh) ? 0 : 1;
+
+		const RFLOAT discr = AtA_xy2 * (RFLOAT)y * (RFLOAT)y - AtA_xx * (AtA_yy * (RFLOAT)y * (RFLOAT)y - (RFLOAT)max_r2);
+		if (discr < (RFLOAT)0.0)
+			continue;
+
+		const RFLOAT d_ell = sqrt(discr) / AtA_xx;
+		const RFLOAT q_ell = -AtA_xy * (RFLOAT)y / AtA_xx;
+		int first_x = CEIL(q_ell - d_ell);
+		int last_x = FLOOR(q_ell + d_ell);
+		if (first_x < first_allowed_x) first_x = first_allowed_x;
+		if (last_x > sh - 1) last_x = sh - 1;
+
+		const RFLOAT xp_y = a01 * (RFLOAT)y;
+		const RFLOAT yp_y = a11 * (RFLOAT)y;
+		const RFLOAT zp_y = a21 * (RFLOAT)y;
+		const int64_t row_off = (int64_t)i * (int64_t)sh;
+
+		for (int x = first_x; x <= last_x; x++)
+		{
+			const int64_t idx = row_off + x;
+			const RFLOAT inv_s2 = (minvsigma2_p != nullptr) ? minvsigma2_p[idx] : (RFLOAT)1.0;
+			const RFLOAT myctf = ((fctf_p != nullptr) ? fctf_p[idx] : (RFLOAT)1.0) * myscale;
+
+			RFLOAT base_val_scale, base_wt;
+			if (ctf_premultiplied)
+			{
+				base_val_scale = inv_s2;
+				base_wt = inv_s2 * myctf;
+			}
+			else
+			{
+				base_val_scale = myctf * inv_s2;
+				base_wt = base_val_scale * myctf;
+			}
+			if (base_wt <= (RFLOAT)0.)
+				continue;
+
+			RFLOAT xp = a00 * (RFLOAT)x + xp_y;
+			RFLOAT yp = a10 * (RFLOAT)x + yp_y;
+			RFLOAT zp = a20 * (RFLOAT)x + zp_y;
+
+			const double r2_3D = (double)xp * (double)xp + (double)yp * (double)yp + (double)zp * (double)zp;
+			if (r2_3D > (double)max_r2)
+				continue;
+
+			const bool is_neg_x = (xp < (RFLOAT)0.);
+			if (is_neg_x)
+			{
+				xp = -xp;
+				yp = -yp;
+				zp = -zp;
+			}
+
+			const int x0 = FLOOR(xp);
+			const RFLOAT fx = xp - (RFLOAT)x0;
+			const int y0_log = FLOOR(yp);
+			const RFLOAT fy = yp - (RFLOAT)y0_log;
+			const int y0 = y0_log - start_y;
+			const int z0_log = FLOOR(zp);
+			const RFLOAT fz = zp - (RFLOAT)z0_log;
+			const int z0 = z0_log - start_z;
+
+			if (x0 < 0 || x0 + 1 >= mdlX || y0 < 0 || y0 + 1 >= mdlY || z0 < 0 || z0 + 1 >= mdlZ)
+				continue;
+
+			const RFLOAT mfx = (RFLOAT)1. - fx;
+			const RFLOAT mfy = (RFLOAT)1. - fy;
+			const RFLOAT mfz = (RFLOAT)1. - fz;
+
+			const RFLOAT dd000 = mfz * mfy * mfx;
+			const RFLOAT dd001 = mfz * mfy *  fx;
+			const RFLOAT dd010 = mfz *  fy * mfx;
+			const RFLOAT dd011 = mfz *  fy *  fx;
+			const RFLOAT dd100 =  fz * mfy * mfx;
+			const RFLOAT dd101 =  fz * mfy *  fx;
+			const RFLOAT dd110 =  fz *  fy * mfx;
+			const RFLOAT dd111 =  fz *  fy *  fx;
+
+			const RFLOAT vr = fimg_p[idx].real * base_val_scale;
+			const RFLOAT vi = is_neg_x ? -(fimg_p[idx].imag * base_val_scale) : (fimg_p[idx].imag * base_val_scale);
+
+			if (use_core &&
+			    (x0 + 1 <= core_r) &&
+			    (y0_log >= -core_r) && (y0_log + 1 <= core_r) &&
+			    (z0_log >= -core_r) && (z0_log + 1 <= core_r))
+			{
+				const int cx = x0;
+				const int cy = y0_log + core_r;
+				const int cz = z0_log + core_r;
+				for (int s = 0; s < n_sig; s++)
+				{
+					const RFLOAT cw = class_weights[s];
+					const RFLOAT mw = cw * base_wt;
+					if (mw <= (RFLOAT)0.)
+						continue;
+					scatterCoreEntry(
+						hybrid_ctx->thread_cores[thread_id][class_ids[s]],
+						cx, cy, cz,
+						dd000, dd001, dd010, dd011, dd100, dd101, dd110, dd111,
+						cw * vr, cw * vi, mw);
+				}
+			}
+			else
+			{
+				BpShellEntry &e = shell_tile[shell_cnt++];
+				e.base = (int64_t)z0 * dyx + (int64_t)y0 * dx + (int64_t)x0;
+				e.s0 = (int)(((int64_t)z0 * (int64_t)BPrefHybridContext::N_Z_SLABS) / (int64_t)mdlZ);
+				e.s1 = (int)(((int64_t)(z0 + 1) * (int64_t)BPrefHybridContext::N_Z_SLABS) / (int64_t)mdlZ);
+				e.dd000 = dd000; e.dd001 = dd001; e.dd010 = dd010; e.dd011 = dd011;
+				e.dd100 = dd100; e.dd101 = dd101; e.dd110 = dd110; e.dd111 = dd111;
+				e.val_r = vr;
+				e.val_i = vi;
+				e.base_wt = base_wt;
+
+				if (shell_cnt == BP_SHELL_TILE)
+				{
+					flushShellTile(shell_tile, shell_cnt, BPrefs, class_ids, class_weights, n_sig, hybrid_ctx);
+					shell_cnt = 0;
+				}
+			}
+		}
+	}
+
+	if (shell_cnt > 0)
+		flushShellTile(shell_tile, shell_cnt, BPrefs, class_ids, class_weights, n_sig, hybrid_ctx);
+}
+
+void BackProjector::backrotate3DMultiClass(
+		std::vector<BackProjector> &BPrefs,
+		const int *class_ids,
+		const RFLOAT *class_weights,
+		int n_sig,
+		const MultidimArray<Complex > &fimg_in,
+		const Matrix2D<RFLOAT> &A,
+		const RFLOAT *fctf_p,
+		RFLOAT myscale,
+		const RFLOAT *minvsigma2_p,
+		bool ctf_premultiplied,
+		BPrefHybridContext *hybrid_ctx,
+		int thread_id)
+{
+	if (n_sig <= 0)
+		return;
+
+	const BackProjector &b0 = BPrefs[class_ids[0]];
+	RFLOAT a[9];
+	cpu_sa::computeScaledAinv3x3(A, (RFLOAT)b0.padding_factor, a);
+	const RFLOAT a00 = a[0], a01 = a[1], a02 = a[2];
+	const RFLOAT a10 = a[3], a11 = a[4], a12 = a[5];
+	const RFLOAT a20 = a[6], a21 = a[7], a22 = a[8];
+
+	const int zdim = (int)ZSIZE(fimg_in);
+	const int ydim = (int)YSIZE(fimg_in);
+	const int xdim = (int)XSIZE(fimg_in);
+	const int r_max_src = xdim - 1;
+	const int r_max_src_2 = r_max_src * r_max_src;
+	const int r_max_ref = (int)(b0.r_max * b0.padding_factor);
+	const int r_max_ref_2 = r_max_ref * r_max_ref;
+
+	const Complex * __restrict__ fimg_p = MULTIDIM_ARRAY(fimg_in);
+	const int64_t f_yxdim = (int64_t)ydim * (int64_t)xdim;
+
+	const int start_y = STARTINGY(b0.data);
+	const int start_z = STARTINGZ(b0.data);
+	const int mdlX = (int)b0.data.xdim;
+	const int mdlY = (int)b0.data.ydim;
+	const int mdlZ = (int)b0.data.zdim;
+	const int64_t dx = (int64_t)mdlX;
+	const int64_t dyx = (int64_t)b0.data.yxdim;
+
+	const bool use_core = (hybrid_ctx != nullptr && hybrid_ctx->r_core > 0 &&
+	                       thread_id >= 0 && thread_id < hybrid_ctx->n_threads);
+	const int core_r = use_core ? hybrid_ctx->r_core : 0;
+
+	BpShellEntry shell_tile[BP_SHELL_TILE];
+	int shell_cnt = 0;
+
+	for (int k = 0; k < zdim; k++)
+	{
+		const int z = (k <= r_max_src) ? k : (k - zdim);
+		const int x_min = (k <= r_max_src) ? 0 : 1;
+		const int z2 = z * z;
+		const RFLOAT xp_z = a02 * (RFLOAT)z;
+		const RFLOAT yp_z = a12 * (RFLOAT)z;
+		const RFLOAT zp_z = a22 * (RFLOAT)z;
+		const int64_t z_off = (int64_t)k * f_yxdim;
+
+		for (int i = 0; i < ydim; i++)
+		{
+			const int y = (i <= r_max_src) ? i : (i - ydim);
+			const int y2 = y * y;
+			const RFLOAT yz2 = (RFLOAT)(y2 + z2);
+			if (yz2 > (RFLOAT)r_max_src_2)
+				continue;
+
+			const int x_max = FLOOR(sqrt((RFLOAT)r_max_src_2 - yz2));
+			const RFLOAT xp_yz = a01 * (RFLOAT)y + xp_z;
+			const RFLOAT yp_yz = a11 * (RFLOAT)y + yp_z;
+			const RFLOAT zp_yz = a21 * (RFLOAT)y + zp_z;
+			const int64_t row_off = z_off + (int64_t)i * (int64_t)xdim;
+
+			for (int x = x_min; x <= x_max; x++)
+			{
+				RFLOAT xp = a00 * (RFLOAT)x + xp_yz;
+				RFLOAT yp = a10 * (RFLOAT)x + yp_yz;
+				RFLOAT zp = a20 * (RFLOAT)x + zp_yz;
+
+				// Stock BackProjector::backrotate3D truncates r_ref_2 to int
+				const int r_ref_2 = (int)(xp * xp + yp * yp + zp * zp);
+				if (r_ref_2 > r_max_ref_2)
+					continue;
+
+				const int64_t idx = row_off + x;
+				const RFLOAT inv_s2 = (minvsigma2_p != nullptr) ? minvsigma2_p[idx] : (RFLOAT)1.0;
+				const RFLOAT myctf = ((fctf_p != nullptr) ? fctf_p[idx] : (RFLOAT)1.0) * myscale;
+
+				RFLOAT base_val_scale, base_wt;
+				if (ctf_premultiplied)
+				{
+					base_val_scale = inv_s2;
+					base_wt = inv_s2 * myctf;
+				}
+				else
+				{
+					base_val_scale = myctf * inv_s2;
+					base_wt = base_val_scale * myctf;
+				}
+				if (base_wt <= (RFLOAT)0.)
+					continue;
+
+				const bool is_neg_x = (xp < (RFLOAT)0.);
+				if (is_neg_x)
+				{
+					xp = -xp;
+					yp = -yp;
+					zp = -zp;
+				}
+
+				const int x0 = FLOOR(xp);
+				const RFLOAT fx = xp - (RFLOAT)x0;
+				const int y0_log = FLOOR(yp);
+				const RFLOAT fy = yp - (RFLOAT)y0_log;
+				const int y0 = y0_log - start_y;
+				const int z0_log = FLOOR(zp);
+				const RFLOAT fz = zp - (RFLOAT)z0_log;
+				const int z0 = z0_log - start_z;
+
+				if (x0 < 0 || x0 + 1 >= mdlX || y0 < 0 || y0 + 1 >= mdlY || z0 < 0 || z0 + 1 >= mdlZ)
+					continue;
+
+				const RFLOAT mfx = (RFLOAT)1. - fx;
+				const RFLOAT mfy = (RFLOAT)1. - fy;
+				const RFLOAT mfz = (RFLOAT)1. - fz;
+
+				const RFLOAT dd000 = mfz * mfy * mfx;
+				const RFLOAT dd001 = mfz * mfy *  fx;
+				const RFLOAT dd010 = mfz *  fy * mfx;
+				const RFLOAT dd011 = mfz *  fy *  fx;
+				const RFLOAT dd100 =  fz * mfy * mfx;
+				const RFLOAT dd101 =  fz * mfy *  fx;
+				const RFLOAT dd110 =  fz *  fy * mfx;
+				const RFLOAT dd111 =  fz *  fy *  fx;
+
+				const RFLOAT vr = fimg_p[idx].real * base_val_scale;
+				const RFLOAT vi = is_neg_x ? -(fimg_p[idx].imag * base_val_scale) : (fimg_p[idx].imag * base_val_scale);
+
+				if (use_core &&
+				    (x0 + 1 <= core_r) &&
+				    (y0_log >= -core_r) && (y0_log + 1 <= core_r) &&
+				    (z0_log >= -core_r) && (z0_log + 1 <= core_r))
+				{
+					const int cx = x0;
+					const int cy = y0_log + core_r;
+					const int cz = z0_log + core_r;
+					for (int s = 0; s < n_sig; s++)
+					{
+						const RFLOAT cw = class_weights[s];
+						const RFLOAT mw = cw * base_wt;
+						if (mw <= (RFLOAT)0.)
+							continue;
+						scatterCoreEntry(
+							hybrid_ctx->thread_cores[thread_id][class_ids[s]],
+							cx, cy, cz,
+							dd000, dd001, dd010, dd011, dd100, dd101, dd110, dd111,
+							cw * vr, cw * vi, mw);
+					}
+				}
+				else
+				{
+					BpShellEntry &e = shell_tile[shell_cnt++];
+					e.base = (int64_t)z0 * dyx + (int64_t)y0 * dx + (int64_t)x0;
+					e.s0 = (int)(((int64_t)z0 * (int64_t)BPrefHybridContext::N_Z_SLABS) / (int64_t)mdlZ);
+					e.s1 = (int)(((int64_t)(z0 + 1) * (int64_t)BPrefHybridContext::N_Z_SLABS) / (int64_t)mdlZ);
+					e.dd000 = dd000; e.dd001 = dd001; e.dd010 = dd010; e.dd011 = dd011;
+					e.dd100 = dd100; e.dd101 = dd101; e.dd110 = dd110; e.dd111 = dd111;
+					e.val_r = vr;
+					e.val_i = vi;
+					e.base_wt = base_wt;
+
+					if (shell_cnt == BP_SHELL_TILE)
+					{
+						flushShellTile(shell_tile, shell_cnt, BPrefs, class_ids, class_weights, n_sig, hybrid_ctx);
+						shell_cnt = 0;
+					}
+				}
+			}
+		}
+	}
+
+	if (shell_cnt > 0)
+		flushShellTile(shell_tile, shell_cnt, BPrefs, class_ids, class_weights, n_sig, hybrid_ctx);
+}
+
 void BackProjector::getLowResDataAndWeight(MultidimArray<Complex > &lowres_data, MultidimArray<RFLOAT> &lowres_weight,
                                            int lowres_r_max)
 {
@@ -1560,7 +2280,8 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
                                         bool do_blush,
                                         std::string blush_args,
                                         RFLOAT tau2_fudge,
-                                        int verb)
+                                        int verb,
+                                        std::string ext_gpu_spec)
 {
 
 	FileName fn_recons = fn_out+"_external_reconstruct.mrc";
@@ -1698,6 +2419,23 @@ void BackProjector::externalReconstruct(MultidimArray<RFLOAT> &vol_out,
 		if (my_exec == NULL)
 			my_exec = default_exec;
 		std::string command = std::string(my_exec) + " " + fn_star;
+		// Auto-forward active --gpu device IDs to SIDESPLITTER_GPU when unset (CLI convenience, thread-safe prefix).
+		// Set RELION_SIDESPLITTER_AUTO_GPU=0 to disable, or set SIDESPLITTER_GPU explicitly (e.g. SIDESPLITTER_GPU=none).
+		const char *auto_gpu_env = getenv("RELION_SIDESPLITTER_AUTO_GPU");
+		const bool allow_auto_gpu = (auto_gpu_env == NULL || auto_gpu_env[0] == '\0' || std::atoi(auto_gpu_env) != 0);
+		if (allow_auto_gpu && !ext_gpu_spec.empty() && getenv("SIDESPLITTER_GPU") == NULL)
+		{
+			bool safe_spec = (ext_gpu_spec.front() >= '0' && ext_gpu_spec.front() <= '9' &&
+			                  ext_gpu_spec.back() >= '0' && ext_gpu_spec.back() <= '9');
+			for (size_t si = 0; safe_spec && si < ext_gpu_spec.size(); si++)
+			{
+				const char ch = ext_gpu_spec[si];
+				if (!((ch >= '0' && ch <= '9') || ch == ':' || ch == ','))
+					safe_spec = false;
+			}
+			if (safe_spec)
+				command = "SIDESPLITTER_GPU=" + ext_gpu_spec + " " + command;
+		}
 		if (verb > 0)
 			std::cout << std::endl << " + Making system call for external reconstruction: " << command << std::endl;
 		int res = system(command.c_str());
@@ -3261,6 +3999,9 @@ void BackProjector::applyPointGroupSymmetry(int threads, bool use_gpu, int gpu_d
 		// I49-S3 (adapted from genisvalentin/relion): exact FP64 GPU point-group symmetrisation.
 		// RELION_I49_SYMM: 0 = CPU, 1 = GPU (default), 2 = run both and compare.
 		static const int i49_symm_mode = [] {
+			const char *sp = std::getenv("RELION_STOCK_PARITY");
+			if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
+				return 0;
 			const char *e = std::getenv("RELION_I49_SYMM");
 			return (e == NULL || e[0] == '\0') ? 1 : std::atoi(e);
 		}();
@@ -3286,7 +4027,7 @@ void BackProjector::applyPointGroupSymmetry(int threads, bool use_gpu, int gpu_d
 						MULTIDIM_ARRAY(data), MULTIDIM_ARRAY(weight),
 						(int)XSIZE(data), (int)YSIZE(data), (int)ZSIZE(data),
 						STARTINGY(data), STARTINGZ(data), rmax2,
-						Rs.data(), nsym, gpu_dev_id, min_free_gpu_bytes))
+						Rs.data(), nsym, gpu_dev_id, min_free_gpu_bytes, threads))
 					return;
 			}
 			else if (i49_symm_mode == 2)
@@ -3297,7 +4038,7 @@ void BackProjector::applyPointGroupSymmetry(int threads, bool use_gpu, int gpu_d
 						MULTIDIM_ARRAY(symm_gpu_data), MULTIDIM_ARRAY(symm_gpu_weight),
 						(int)XSIZE(symm_gpu_data), (int)YSIZE(symm_gpu_data), (int)ZSIZE(symm_gpu_data),
 						STARTINGY(symm_gpu_data), STARTINGZ(symm_gpu_data), rmax2,
-						Rs.data(), nsym, gpu_dev_id, min_free_gpu_bytes);
+						Rs.data(), nsym, gpu_dev_id, min_free_gpu_bytes, threads);
 			}
 		}
 #else
@@ -3435,7 +4176,7 @@ void BackProjector::applyPointGroupSymmetry(int threads, bool use_gpu, int gpu_d
 			const double rel_d = (ref_d > 0.) ? max_d / ref_d : max_d;
 			const double rel_w = (ref_w > 0.) ? max_w / ref_w : max_w;
 			std::fprintf(stderr, "I49_SYMM_CHECK nsym=%d n=%zu rel_data=%.3e rel_weight=%.3e\n", nsym, n, rel_d, rel_w);
-			if (rel_d > 1e-12 || rel_w > 1e-12)
+			if (!std::isfinite(rel_d) || !std::isfinite(rel_w) || rel_d > 1e-12 || rel_w > 1e-12)
 				REPORT_ERROR("I49_SYMM_CHECK: GPU point-group symmetry differs from CPU beyond 1e-12");
 		}
 #endif

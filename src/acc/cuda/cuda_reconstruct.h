@@ -16,12 +16,37 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 #include "src/macros.h"
 #include "src/complex.h"
 
 #ifdef _CUDA_ENABLED
+
+/**
+ * Runtime toggle for Z-slab partitioned 2D->3D FP64 GPU backprojection (SPA-U4):
+ *   0 = single-pass full-volume GPU backprojection only (CPU fallback if volume exceeds VRAM)
+ *   1 = automatic Z-slab partitioned GPU backprojection when volume exceeds VRAM [default]
+ *   2 = live self-check forcing num_slabs=2 on a fitting volume and comparing vs num_slabs=1 (tol <= 1e-12)
+ * Forced to 0 when RELION_STOCK_PARITY=1.
+ */
+inline int cudaReconBpSlabMode()
+{
+	static const int mode = []() -> int {
+		const char *sp = std::getenv("RELION_STOCK_PARITY");
+		if (sp != NULL && sp[0] != '\0' && std::atoi(sp) != 0)
+			return 0;
+		const char *env = std::getenv("RELION_RECON_BP_SLAB");
+		if (env == NULL || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
 
 /**
  * Per-physical-GPU RAII System V semaphore serializing heavy cuFFT operations on the same
@@ -121,6 +146,7 @@ struct CudaBp2DConfig
 	int intact_ctf_first_peak;
 	int do_fom_weighting;
 	const RFLOAT *avg_mtf; // [s * sh] shared across optics groups (when any og has mtf_img), else NULL
+	int force_num_slabs;   // 0 = auto, >= 2 = force at least N slabs (used by RELION_RECON_BP_SLAB=2 self-check)
 };
 
 struct CudaBackproject2DContext;
@@ -132,6 +158,18 @@ CudaBackproject2DContext *cudaBackproject2DCreate(
 	int &out_batch_cap,
 	std::string &fail_reason);
 
+int cudaBackproject2DGetNumSlabs(const CudaBackproject2DContext *ctx);
+
+void cudaBackproject2DGetSlabRange(
+	const CudaBackproject2DContext *ctx,
+	int slab_idx,
+	int &z_start,
+	int &z_end);
+
+bool cudaBackproject2DBeginSlab(
+	CudaBackproject2DContext *ctx,
+	int slab_idx);
+
 double *cudaBackproject2DAcquireSlot(
 	CudaBackproject2DContext *ctx,
 	int slot,
@@ -141,6 +179,13 @@ bool cudaBackproject2DSubmitSlot(
 	CudaBackproject2DContext *ctx,
 	int slot,
 	int n_particles);
+
+bool cudaBackproject2DFinishSlabAndCopy(
+	CudaBackproject2DContext *ctx,
+	int slab_idx,
+	Complex *h_data,
+	RFLOAT *h_weight,
+	size_t vol_elems);
 
 bool cudaBackproject2DFinishAndCopy(
 	CudaBackproject2DContext *ctx,
@@ -266,7 +311,8 @@ bool cudaApplyPointGroupSymmetry3D(
 	const double *h_R_mats,
 	int nops,
 	int gpu_dev_id,
-	size_t min_free_bytes);
+	size_t min_free_bytes,
+	int nr_threads = 0);
 
 #endif // _CUDA_ENABLED
 

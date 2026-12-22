@@ -58,6 +58,13 @@ constexpr bool isLargeL2(const DeviceProfile &p)
 	return p.l2Bytes >= (32 << 20);
 }
 
+// Mid-or-large L2 (>= 16 MiB: RTX 4060 / A30 24 MB, A100 40 MB, Ada/Hopper/Blackwell 48-96 MB)
+// vs tiny-L2 (3-6 MB Turing / Ampere consumer).
+constexpr bool isMidOrLargeL2(const DeviceProfile &p)
+{
+	return p.l2Bytes >= (16 << 20);
+}
+
 #ifdef _CUDA_ENABLED
 inline DeviceProfile queryDeviceProfileDirect(int dev)
 {

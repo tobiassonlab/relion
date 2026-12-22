@@ -780,5 +780,29 @@ class TestCLISubcommandsEndToEnd(unittest.TestCase):
                 self.assertAlmostEqual(j_t40["fsc3d"]["sphericity"], 0.883323, delta=0.005)
 
 
+class TestCLIAliases(unittest.TestCase):
+    """Verify -o / --out aliases work across all filtering/export subcommands."""
+
+    def test_short_o_alias_all_subcommands(self):
+        from neon_diag.__main__ import build_parser
+
+        parser = build_parser()
+        a_scale = parser.parse_args(["scale", "in.star", "-o", "out_scale.star"])
+        self.assertEqual(a_scale.filter_out, "out_scale.star")
+        a_scale2 = parser.parse_args(["scale", "in.star", "--out", "out_scale2.star"])
+        self.assertEqual(a_scale2.filter_out, "out_scale2.star")
+
+        a_orient = parser.parse_args(["orient", "-i", "in.star", "--rebalance", "-o", "out_orient.star"])
+        self.assertEqual(a_orient.out, "out_orient.star")
+
+        a_c3d = parser.parse_args(["class3d", "in.star", "--select-classes", "1", "-o", "out_c3d.star"])
+        self.assertEqual(a_c3d.out, "out_c3d.star")
+
+        a_ctf = parser.parse_args(["ctf", "in.star", "-o", "out_ctf.star"])
+        self.assertEqual(a_ctf.filter_out, "out_ctf.star")
+        a_ctf2 = parser.parse_args(["ctf", "in.star", "--out", "out_ctf2.star"])
+        self.assertEqual(a_ctf2.filter_out, "out_ctf2.star")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -214,11 +215,93 @@ inline bool envFlagIsTrue(const char *name)
 	return (s == "1" || s == "true" || s == "yes" || s == "on");
 }
 
-inline void savePersistedUiScale(double s)
+inline bool isSafeRcPath(const std::string &p)
 {
-	const char *lit = scaleToLiteral(s);
-	setenv("RELION_GUI_SCALE", lit, 1);
+	if (p.size() < 2 || p.size() > 512 || p[0] != '/')
+		return false;
+	for (size_t i = 0; i < p.size(); i++)
+	{
+		unsigned char ch = static_cast<unsigned char>(p[i]);
+		if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+		      (ch >= '0' && ch <= '9') || ch == '/' || ch == '_' || ch == '-' || ch == '.'))
+			return false;
+	}
+	// Reject bare "/" and any "." or ".." path traversal segments
+	size_t pos = 0;
+	bool has_nonempty_seg = false;
+	while (pos < p.size())
+	{
+		size_t slash = p.find('/', pos);
+		size_t end = (slash == std::string::npos) ? p.size() : slash;
+		if (end > pos)
+		{
+			std::string seg = p.substr(pos, end - pos);
+			if (seg == "." || seg == "..")
+				return false;
+			has_nonempty_seg = true;
+		}
+		if (slash == std::string::npos)
+			break;
+		pos = slash + 1;
+	}
+	return has_nonempty_seg;
+}
 
+inline bool isSafeRcGb(const std::string &s)
+{
+	if (s.empty() || s.size() > 16)
+		return false;
+	char *endp = NULL;
+	double v = std::strtod(s.c_str(), &endp);
+	return (endp != s.c_str() && *endp == '\0' && std::isfinite(v) && v >= 1.0 && v <= 100000.0);
+}
+
+inline bool isSafeRcScale(const std::string &s)
+{
+	if (s.empty() || s.size() > 16)
+		return false;
+	char *endp = NULL;
+	double v = std::strtod(s.c_str(), &endp);
+	return (endp != s.c_str() && *endp == '\0' && std::isfinite(v) && v >= 0.8 && v <= 2.5);
+}
+
+inline void readNeonRc(std::string &out_scale, std::string &out_cache_dir, std::string &out_cache_gb)
+{
+	out_scale.clear();
+	out_cache_dir.clear();
+	out_cache_gb.clear();
+	std::string rc = getNeonRcPath();
+	if (rc.empty())
+		return;
+	std::ifstream in(rc.c_str());
+	std::string line;
+	while (std::getline(in, line))
+	{
+		while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+			line.pop_back();
+		if (line.compare(0, 9, "ui_scale=") == 0)
+		{
+			std::string v = line.substr(9);
+			if (isSafeRcScale(v))
+				out_scale = v;
+		}
+		else if (line.compare(0, 16, "local_cache_dir=") == 0)
+		{
+			std::string v = line.substr(16);
+			if (isSafeRcPath(v))
+				out_cache_dir = v;
+		}
+		else if (line.compare(0, 15, "local_cache_gb=") == 0)
+		{
+			std::string v = line.substr(15);
+			if (isSafeRcGb(v))
+				out_cache_gb = v;
+		}
+	}
+}
+
+inline void writeNeonRc(const std::string &scale_lit, const std::string &cache_dir, const std::string &cache_gb)
+{
 	std::string rc = getNeonRcPath();
 	if (rc.empty())
 		return;
@@ -227,7 +310,12 @@ inline void savePersistedUiScale(double s)
 		std::ofstream out(tmp.c_str(), std::ios::out | std::ios::trunc);
 		if (!out.good())
 			return;
-		out << "ui_scale=" << lit << "\n";
+		if (isSafeRcScale(scale_lit))
+			out << "ui_scale=" << scale_lit << "\n";
+		if (isSafeRcPath(cache_dir))
+			out << "local_cache_dir=" << cache_dir << "\n";
+		if (isSafeRcGb(cache_gb))
+			out << "local_cache_gb=" << cache_gb << "\n";
 		out.flush();
 		if (!out.good())
 		{
@@ -237,6 +325,45 @@ inline void savePersistedUiScale(double s)
 	}
 	if (std::rename(tmp.c_str(), rc.c_str()) != 0)
 		std::remove(tmp.c_str());
+}
+
+inline void loadPersistedLocalCacheSettings()
+{
+	std::string s_scale, s_dir, s_gb;
+	readNeonRc(s_scale, s_dir, s_gb);
+	// Respect explicit environment variables (including explicit empty export to disable)
+	if (getenv("RELION_LOCAL_CACHE_DIR") == NULL && isSafeRcPath(s_dir))
+		setenv("RELION_LOCAL_CACHE_DIR", s_dir.c_str(), 0);
+	if (getenv("RELION_LOCAL_CACHE_GB") == NULL && isSafeRcGb(s_gb))
+		setenv("RELION_LOCAL_CACHE_GB", s_gb.c_str(), 0);
+}
+
+inline void savePersistedLocalCacheDir(const std::string &cache_dir)
+{
+	std::string cur_scale, cur_dir, cur_gb;
+	readNeonRc(cur_scale, cur_dir, cur_gb);
+	if (cur_scale.empty())
+		cur_scale = scaleToLiteral(loadPersistedUiScale());
+	writeNeonRc(cur_scale, cache_dir, cur_gb);
+}
+
+inline void savePersistedLocalCacheGb(const std::string &cache_gb)
+{
+	std::string cur_scale, cur_dir, cur_gb;
+	readNeonRc(cur_scale, cur_dir, cur_gb);
+	if (cur_scale.empty())
+		cur_scale = scaleToLiteral(loadPersistedUiScale());
+	writeNeonRc(cur_scale, cur_dir, cache_gb);
+}
+
+inline void savePersistedUiScale(double s)
+{
+	const char *lit = scaleToLiteral(s);
+	setenv("RELION_GUI_SCALE", lit, 1);
+
+	std::string cur_scale, cur_dir, cur_gb;
+	readNeonRc(cur_scale, cur_dir, cur_gb);
+	writeNeonRc(lit, cur_dir, cur_gb);
 }
 
 inline void setGlobalFontScale(double s)
@@ -292,6 +419,10 @@ inline void prependExecutableDirToPath(const char *argv0)
 // Display-free theme setup: safe to call before X11 display connection!
 inline void applyRelionNeonTheme()
 {
+	// Enforce POSIX decimal-point formatting ('.') regardless of host desktop locale
+	// (e.g. sv_SE / de_DE where ',' breaks sscanf/floatToString/STAR parsing).
+	std::setlocale(LC_NUMERIC, "C");
+
 	// "none" ("base") avoids plastic's XTranslateCoordinates sync round-trips and
 	// gtk+/gleam's light-bevel washout on dark themes.
 	Fl::scheme("none");
@@ -336,6 +467,7 @@ inline void applyRelionNeonTheme()
 inline void applyRelionNeonDisplayInit(const char *argv0 = NULL)
 {
 	static bool initialized = false;
+	std::setlocale(LC_NUMERIC, "C");
 	applyRelionNeonTheme();
 	if (initialized)
 		return;
@@ -404,10 +536,38 @@ struct LogFileCacheEntry
 	}
 };
 
-// Strips carriage returns within a single line (emulates awk -F"\r" '{print $NF}'),
-// preserving the last non-empty segment on lines with progress-bar overwrites.
-inline std::string stripCarriageReturnsLine(const std::string &line)
+// Strips ANSI CSI escape sequences (e.g. \x1b[32m, \x1b[2K) so progress/colored logs
+// render cleanly in FLTK Fl_Text_Display.
+inline std::string stripAnsiEscapes(const std::string &s)
 {
+	if (s.find('\x1b') == std::string::npos)
+		return s;
+	std::string out;
+	out.reserve(s.size());
+	for (size_t i = 0; i < s.size(); )
+	{
+		if (s[i] == '\x1b' && i + 1 < s.size() && s[i + 1] == '[')
+		{
+			size_t j = i + 2;
+			while (j < s.size() && ((s[j] >= '0' && s[j] <= '?') || (s[j] >= ' ' && s[j] <= '/')))
+				j++;
+			if (j < s.size() && s[j] >= '@' && s[j] <= '~')
+				j++;
+			i = j;
+		}
+		else
+		{
+			out.push_back(s[i++]);
+		}
+	}
+	return out;
+}
+
+// Strips ANSI CSI escapes and carriage returns within a single line (emulates awk -F"\r" '{print $NF}'),
+// preserving the last non-empty segment on lines with progress-bar overwrites.
+inline std::string stripCarriageReturnsLine(const std::string &raw_line)
+{
+	const std::string line = stripAnsiEscapes(raw_line);
 	size_t cr = line.find('\r');
 	if (cr == std::string::npos)
 		return line;

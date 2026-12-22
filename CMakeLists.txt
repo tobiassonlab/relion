@@ -683,6 +683,34 @@ if (RECOVAR_PYTHON_PATH)
 	message(STATUS "Using isolated RECOVAR Python interpreter: ${RECOVAR_PYTHON_PATH}")
 endif()
 
+if (NOT DEFINED NEON_WARP_SOURCE_DIR)
+	if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/warp/__main__.py")
+		get_filename_component(_DEFAULT_NEON_WARP_SOURCE_DIR "${CMAKE_SOURCE_DIR}/neon_tools/warp" ABSOLUTE)
+		set(NEON_WARP_SOURCE_DIR "${_DEFAULT_NEON_WARP_SOURCE_DIR}" CACHE PATH "Local RELION-5 Neon Warp/WarpTools bridge directory")
+	else()
+		set(NEON_WARP_SOURCE_DIR "" CACHE PATH "Local RELION-5 Neon Warp/WarpTools bridge directory")
+	endif()
+endif()
+if (NEON_WARP_SOURCE_DIR)
+	message(STATUS "Using local Neon Warp bridge directory: ${NEON_WARP_SOURCE_DIR}")
+endif()
+
+if (NOT DEFINED WARP_ENV_PREFIX)
+	get_filename_component(_PYTHON_BIN_DIR "${PYTHON_EXE_PATH}" DIRECTORY)
+	get_filename_component(_CAND_WARP_NEON "${_PYTHON_BIN_DIR}/../../warp-neon" ABSOLUTE)
+	get_filename_component(_CAND_WARP_STD "${_PYTHON_BIN_DIR}/../../warp" ABSOLUTE)
+	if (EXISTS "${_CAND_WARP_NEON}/bin/WarpTools")
+		set(WARP_ENV_PREFIX "${_CAND_WARP_NEON}" CACHE PATH "Optional isolated Warp/WarpTools environment prefix")
+	elseif (EXISTS "${_CAND_WARP_STD}/bin/WarpTools")
+		set(WARP_ENV_PREFIX "${_CAND_WARP_STD}" CACHE PATH "Optional isolated Warp/WarpTools environment prefix")
+	else()
+		set(WARP_ENV_PREFIX "" CACHE PATH "Optional isolated Warp/WarpTools environment prefix")
+	endif()
+endif()
+if (WARP_ENV_PREFIX)
+	message(STATUS "Using isolated Warp environment prefix: ${WARP_ENV_PREFIX}")
+endif()
+
 list(APPEND RELION_PYTHON_WRAPPERS
         python_classranker
         python_blush
@@ -692,6 +720,7 @@ list(APPEND RELION_PYTHON_WRAPPERS
         python_neon_diag
         python_spisonet
         python_recovar
+        python_warp
         sidesplitter_neon
         neon_gui_tool
         python_modelangelo
@@ -737,6 +766,12 @@ configure_file(
 configure_file(
         ${CMAKE_SOURCE_DIR}/scripts/python_recovar.in
         ${CMAKE_BINARY_DIR}/bin/relion_recovar
+        @ONLY
+)
+
+configure_file(
+        ${CMAKE_SOURCE_DIR}/scripts/python_warp.in
+        ${CMAKE_BINARY_DIR}/bin/relion_warp
         @ONLY
 )
 
@@ -830,6 +865,12 @@ if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/spisonet/daemon.py")
 endif()
 if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/recovar/launcher.py")
     install( DIRECTORY ${CMAKE_SOURCE_DIR}/neon_tools/recovar
+             DESTINATION share/relion/neon_tools
+             PATTERN "__pycache__" EXCLUDE
+             PATTERN "*.pyc" EXCLUDE)
+endif()
+if (EXISTS "${CMAKE_SOURCE_DIR}/neon_tools/warp/__main__.py")
+    install( DIRECTORY ${CMAKE_SOURCE_DIR}/neon_tools/warp
              DESTINATION share/relion/neon_tools
              PATTERN "__pycache__" EXCLUDE
              PATTERN "*.pyc" EXCLUDE)

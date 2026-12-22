@@ -33,6 +33,9 @@
 #include <sstream>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 // Defined in src/funcs.cpp (host RNG matching stock RELION hot-pixel repair)
 float rnd_gaus(float mu, float sigma);
@@ -562,6 +565,38 @@ __global__ void k_scaleAndExtractPatchCcf(
 	d_dst[idx] = v;
 }
 
+// Batched variant of k_scaleAndExtractPatchCcf for P patches sharing identical (nfy, nfx)
+__global__ void k_scaleAndExtractPatchCcfBatch(
+	const cufftComplex * __restrict__ d_src,
+	cufftComplex * __restrict__ d_Fccf_pool,
+	const size_t * __restrict__ d_dst_offsets,
+	int igroup,
+	int nfy,
+	int nfx,
+	int ccf_nfy,
+	int ccf_nfx,
+	float scale,
+	int P)
+{
+	const int p = static_cast<int>(blockIdx.y);
+	if (p >= P) return;
+	const size_t ccf_plane = static_cast<size_t>(ccf_nfy) * static_cast<size_t>(ccf_nfx);
+	const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx >= ccf_plane) return;
+
+	const int y = static_cast<int>(idx / static_cast<size_t>(ccf_nfx));
+	const int x = static_cast<int>(idx - static_cast<size_t>(y) * static_cast<size_t>(ccf_nfx));
+	const int ccf_half = ccf_nfy / 2;
+	const int ly = (y > ccf_half) ? (y - ccf_nfy + nfy) : y;
+
+	const size_t src_plane = static_cast<size_t>(nfy) * static_cast<size_t>(nfx);
+	cufftComplex v = d_src[static_cast<size_t>(p) * src_plane + static_cast<size_t>(ly) * static_cast<size_t>(nfx) + static_cast<size_t>(x)];
+	v.x /= scale;
+	v.y /= scale;
+	cufftComplex *d_dst = d_Fccf_pool + d_dst_offsets[p] + static_cast<size_t>(igroup) * ccf_plane;
+	d_dst[idx] = v;
+}
+
 // Power spectrum accumulation from a group of frames in d_Fgroup [g_len * ny * nfx]
 // Matches stock motioncorr_runner.cpp:1424-1440 bit-for-bit!
 __global__ void k_accumPsFromFrames(
@@ -651,6 +686,29 @@ __global__ void k_clipPatch2D(
 	const int py = static_cast<int>(idx / static_cast<size_t>(pnx));
 	const int px = static_cast<int>(idx - static_cast<size_t>(py) * static_cast<size_t>(pnx));
 	d_dst[idx] = d_src[static_cast<size_t>(y_start + py) * static_cast<size_t>(src_nx) + static_cast<size_t>(x_start + px)];
+}
+
+// Batched variant of k_clipPatch2D for P patches sharing identical (pny, pnx)
+__global__ void k_clipPatchBatch2D(
+	const float * __restrict__ d_src,
+	float * __restrict__ d_dst,
+	int src_nx,
+	const int * __restrict__ d_patch_xy, // [2 * P]: (x_start, y_start)
+	int pnx,
+	int pny,
+	int P)
+{
+	const int p = static_cast<int>(blockIdx.y);
+	if (p >= P) return;
+	const size_t n = static_cast<size_t>(pnx) * static_cast<size_t>(pny);
+	const size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+	if (idx >= n) return;
+	const int py = static_cast<int>(idx / static_cast<size_t>(pnx));
+	const int px = static_cast<int>(idx - static_cast<size_t>(py) * static_cast<size_t>(pnx));
+	const int x_start = d_patch_xy[2 * p + 0];
+	const int y_start = d_patch_xy[2 * p + 1];
+	d_dst[static_cast<size_t>(p) * n + idx] =
+		d_src[static_cast<size_t>(y_start + py) * static_cast<size_t>(src_nx) + static_cast<size_t>(x_start + px)];
 }
 
 // Precompute B-factor weight matching stock motioncorr_runner.cpp:2335-2343
@@ -953,7 +1011,13 @@ __global__ void k_doseWeightInPlace(
 		for (int f = 0; f < n_frames; f++)
 		{
 			sum_w2 += w * w;
-			const float wf = static_cast<float>(w);
+			w *= r;
+		}
+		const double inv_sf = (sum_w2 > 0.0) ? (1.0 / sqrt(sum_w2)) : 0.0;
+		w = w0;
+		for (int f = 0; f < n_frames; f++)
+		{
+			const float wf = static_cast<float>(w * inv_sf);
 			cufftComplex v = d_Fframes[static_cast<size_t>(f) * plane + idx];
 			v.x *= wf;
 			v.y *= wf;
@@ -967,21 +1031,16 @@ __global__ void k_doseWeightInPlace(
 		{
 			const double w = exp(-d_doses[f] / Ne);
 			sum_w2 += w * w;
-			const float wf = static_cast<float>(w);
+		}
+		const double inv_sf = (sum_w2 > 0.0) ? (1.0 / sqrt(sum_w2)) : 0.0;
+		for (int f = 0; f < n_frames; f++)
+		{
+			const float wf = static_cast<float>(exp(-d_doses[f] / Ne) * inv_sf);
 			cufftComplex v = d_Fframes[static_cast<size_t>(f) * plane + idx];
 			v.x *= wf;
 			v.y *= wf;
 			d_Fframes[static_cast<size_t>(f) * plane + idx] = v;
 		}
-	}
-
-	const float sf = static_cast<float>(sqrt(sum_w2));
-	for (int f = 0; f < n_frames; f++)
-	{
-		cufftComplex v = d_Fframes[static_cast<size_t>(f) * plane + idx];
-		v.x /= sf;
-		v.y /= sf;
-		d_Fframes[static_cast<size_t>(f) * plane + idx] = v;
 	}
 }
 
@@ -1041,14 +1100,14 @@ __global__ void k_doseWeightBatchAnalytical(
 			sum_w2 += w * w;
 			w *= r;
 		}
-		const float sf = static_cast<float>(sqrt(sum_w2));
+		const double inv_sf = (sum_w2 > 0.0) ? (1.0 / sqrt(sum_w2)) : 0.0;
 		double wb = exp(-d_doses[f0] / Ne);
 		for (int b = 0; b < B_cur; b++)
 		{
-			const float wf = static_cast<float>(wb);
+			const float wf = static_cast<float>(wb * inv_sf);
 			cufftComplex v = d_Fbuf[static_cast<size_t>(b) * plane + idx];
-			v.x = (v.x * wf) / sf;
-			v.y = (v.y * wf) / sf;
+			v.x *= wf;
+			v.y *= wf;
 			d_Fbuf[static_cast<size_t>(b) * plane + idx] = v;
 			wb *= r;
 		}
@@ -1060,13 +1119,13 @@ __global__ void k_doseWeightBatchAnalytical(
 			const double w = exp(-d_doses[f] / Ne);
 			sum_w2 += w * w;
 		}
-		const float sf = static_cast<float>(sqrt(sum_w2));
+		const double inv_sf = (sum_w2 > 0.0) ? (1.0 / sqrt(sum_w2)) : 0.0;
 		for (int b = 0; b < B_cur; b++)
 		{
-			const float wf = static_cast<float>(exp(-d_doses[f0 + b] / Ne));
+			const float wf = static_cast<float>(exp(-d_doses[f0 + b] / Ne) * inv_sf);
 			cufftComplex v = d_Fbuf[static_cast<size_t>(b) * plane + idx];
-			v.x = (v.x * wf) / sf;
-			v.y = (v.y * wf) / sf;
+			v.x *= wf;
+			v.y *= wf;
 			d_Fbuf[static_cast<size_t>(b) * plane + idx] = v;
 		}
 	}
@@ -1221,13 +1280,13 @@ struct CudaMotionCorrEngine::Impl
 	int *shared_alloc_counter = NULL;
 	bool registered_in_shared_counter = false;
 
-	// Shape signature for reuse
-	int nx_raw = 0, ny_raw = 0, n_frames = 0;
+	// Shape signature & high-water-mark capacities for reuse across variable-frame movies
+	int nx_raw = 0, ny_raw = 0, n_frames = 0, cap_frames = 0;
 	int nx = 0, ny = 0, out_nx = 0, out_ny = 0;
 	bool early_binning = false, late_binning = false;
 	bool do_local = false, skip_defect = false;
 	bool do_dose_weighting = false, save_noDW = false, even_odd_split = false;
-	int patch_x = 1, patch_y = 1, n_groups = 0;
+	int patch_x = 1, patch_y = 1, n_groups = 0, cap_groups = 0;
 	int grouping_for_ps = -1, ps_size = 512;
 	double bfactor = 150.0, ccf_downsample = 0.0, prescaling = 1.0;
 	double ps_angpix_in = 1.0;
@@ -1242,8 +1301,23 @@ struct CudaMotionCorrEngine::Impl
 	double ps_angpix_out = 1.0;
 	CcfDims global_ccf;
 	std::vector<PatchSpec> patches;
+	struct PatchBatchGroup
+	{
+		int pny = 0, pnx = 0;
+		int ccf_nx = 0, ccf_nfy = 0, ccf_nfx = 0;
+		std::vector<int> patch_indices;
+		size_t dev_offset = 0;
+	};
+	std::vector<PatchBatchGroup> patch_batch_groups;
 
-	cudaStream_t stream = NULL;
+	cudaStream_t compute_stream = NULL;
+	cudaStream_t copy_stream = NULL;
+	cudaEvent_t h2d_done[2] = {NULL, NULL};
+	cudaEvent_t r2c_done[2] = {NULL, NULL};
+	bool pipe_allocated = false;
+	bool dual_ibuf = false;
+	bool h2d_inflight[2] = {false, false};
+	bool ibuf_inflight[2] = {false, false};
 
 	// cuFFT plans (ALL with cufftSetAutoAllocation(plan, 0), sharing d_work!)
 	cufftHandle plan_r2c_raw_B = 0;
@@ -1260,7 +1334,9 @@ struct CudaMotionCorrEngine::Impl
 
 	struct PatchPlanSet
 	{
-		cufftHandle r2c = 0;
+		cufftHandle r2c_1 = 0;
+		cufftHandle r2c_batch = 0;
+		int r2c_B = 1;
 		cufftHandle ccf_B = 0;
 		cufftHandle ccf_1 = 0;
 	};
@@ -1272,7 +1348,7 @@ struct CudaMotionCorrEngine::Impl
 
 	// Persistent GPU buffers
 	cufftComplex *d_Fframes = NULL;   // Tier 1 only: [n_frames * ny * nfx]
-	float *d_Ibuf = NULL;             // [B * max(raw, work)]
+	float *d_Ibuf[2] = {NULL, NULL};  // [B * max(raw, work)] x (2 when dual_ibuf, else 1)
 	cufftComplex *d_Fbuf = NULL;      // [B * max(raw_f, work_f)]
 	cufftComplex *d_Fbuf2 = NULL;     // Tier 2: [max(B, 1) * ny * nfx] for noDW+DW / PS group
 	float *d_aux_real = NULL;         // [max(raw, work)] shared by Isum / PS / Igroup / out_f16
@@ -1286,8 +1362,10 @@ struct CudaMotionCorrEngine::Impl
 	cufftComplex *d_Fccs = NULL;      // max(B_ccf_g * global, B_ccf_p * patch)
 	float *d_Iccs = NULL;             // max(B_ccf_g * global_r, B_ccf_p * patch_r)
 	float *d_weight = NULL;           // max single CCF plane
-	float *d_patch_real = NULL;       // max(pny * pnx)
-	cufftComplex *d_patch_fft = NULL; // max(pny * (pnx/2+1))
+	float *d_patch_real = NULL;       // max(r2c_B * pny * pnx)
+	cufftComplex *d_patch_fft = NULL; // max(r2c_B * pny * (pnx/2+1))
+	int *d_patch_xy = NULL;           // [2 * patches.size()]
+	size_t *d_patch_ccf_off = NULL;   // [patches.size()]
 
 	// Small helper buffers
 	double *d_shifts_xy = NULL;       // [max(n_frames, n_groups) * 2]
@@ -1311,10 +1389,15 @@ struct CudaMotionCorrEngine::Impl
 	size_t bad_cap = 0;
 	size_t repair_cap = 0;
 
-	// Host staging (pinned when available, pageable fallback)
-	float *h_stage = NULL;
-	bool h_stage_pinned = false;
+	// Host staging (double-buffered pinned when pipelined; pageable fallback)
+	float *h_stage[2] = {NULL, NULL};
+	bool h_stage_pinned[2] = {false, false};
 	size_t h_stage_elems = 0;
+
+	// Saved Pass-1 RNG plan for RELION_MC_GPU_PIPE=2 self-check replay
+	int saved_pass1_n_bad = 0;
+	std::vector<uint8_t> saved_pass1_pick;
+	std::vector<float> saved_pass1_gaus;
 
 	void destroyPlans()
 	{
@@ -1334,7 +1417,8 @@ struct CudaMotionCorrEngine::Impl
 		killPlan(plan_bin_c2r);
 		for (auto &kv : patch_plans)
 		{
-			killPlan(kv.second.r2c);
+			killPlan(kv.second.r2c_1);
+			killPlan(kv.second.r2c_batch);
 			killPlan(kv.second.ccf_B);
 			killPlan(kv.second.ccf_1);
 		}
@@ -1348,7 +1432,9 @@ struct CudaMotionCorrEngine::Impl
 		};
 		dfree(d_work); work_bytes = 0;
 		dfree(d_Fframes);
-		dfree(d_Ibuf);
+		dfree(d_Ibuf[0]);
+		dfree(d_Ibuf[1]);
+		dual_ibuf = false;
 		dfree(d_Fbuf);
 		dfree(d_Fbuf2);
 		dfree(d_aux_real);
@@ -1363,6 +1449,8 @@ struct CudaMotionCorrEngine::Impl
 		dfree(d_weight);
 		dfree(d_patch_real);
 		dfree(d_patch_fft);
+		dfree(d_patch_xy);
+		dfree(d_patch_ccf_off);
 		dfree(d_shifts_xy);
 		dfree(d_cosx); dfree(d_sinx);
 		dfree(d_cosy); dfree(d_siny);
@@ -1381,14 +1469,19 @@ struct CudaMotionCorrEngine::Impl
 		bad_cap = 0;
 		repair_cap = 0;
 
-		if (h_stage != NULL)
+		for (int s = 0; s < 2; s++)
 		{
-			if (h_stage_pinned) cudaFreeHost(h_stage);
-			else delete[] h_stage;
-			h_stage = NULL;
-			h_stage_pinned = false;
-			h_stage_elems = 0;
+			if (h_stage[s] != NULL)
+			{
+				if (h_stage_pinned[s]) cudaFreeHost(h_stage[s]);
+				else delete[] h_stage[s];
+				h_stage[s] = NULL;
+				h_stage_pinned[s] = false;
+			}
 		}
+		h_stage_elems = 0;
+		h2d_inflight[0] = h2d_inflight[1] = false;
+		ibuf_inflight[0] = ibuf_inflight[1] = false;
 	}
 
 	void releaseAll()
@@ -1398,14 +1491,26 @@ struct CudaMotionCorrEngine::Impl
 			ScopedCudaDeviceGuard dev_guard(true, dev_id);
 			if (dev_guard.ok())
 			{
-				if (stream != NULL)
-					cudaStreamSynchronize(stream);
+				if (copy_stream != NULL)
+					cudaStreamSynchronize(copy_stream);
+				if (compute_stream != NULL)
+					cudaStreamSynchronize(compute_stream);
 				destroyPlans();
 				freeDeviceBuffers();
-				if (stream != NULL)
+				for (int s = 0; s < 2; s++)
 				{
-					cudaStreamDestroy(stream);
-					stream = NULL;
+					if (h2d_done[s] != NULL) { cudaEventDestroy(h2d_done[s]); h2d_done[s] = NULL; }
+					if (r2c_done[s] != NULL) { cudaEventDestroy(r2c_done[s]); r2c_done[s] = NULL; }
+				}
+				if (copy_stream != NULL)
+				{
+					cudaStreamDestroy(copy_stream);
+					copy_stream = NULL;
+				}
+				if (compute_stream != NULL)
+				{
+					cudaStreamDestroy(compute_stream);
+					compute_stream = NULL;
 				}
 			}
 			if (registered_in_shared_counter && shared_alloc_counter != NULL)
@@ -1420,29 +1525,40 @@ struct CudaMotionCorrEngine::Impl
 		}
 		shared_alloc_counter = NULL;
 		allocated = false;
+		pipe_allocated = false;
+		dual_ibuf = false;
 		tier = 0;
+		cap_frames = 0;
+		cap_groups = 0;
+		patch_batch_groups.clear();
 	}
 
 	bool matchesConfig(const CudaMotionCorrConfig &cfg) const
 	{
 		if (!allocated) return false;
+		if (cfg.gpu_pipe_mode > 0 && !pipe_allocated) return false;
 		return dev_id == cfg.gpu_dev_id &&
-		       nx_raw == cfg.nx_raw && ny_raw == cfg.ny_raw && n_frames == cfg.n_frames &&
+		       nx_raw == cfg.nx_raw && ny_raw == cfg.ny_raw &&
+		       cfg.n_frames > 0 && cfg.n_frames <= cap_frames &&
 		       nx == cfg.nx && ny == cfg.ny && out_nx == cfg.out_nx && out_ny == cfg.out_ny &&
 		       early_binning == cfg.early_binning && late_binning == cfg.late_binning &&
 		       do_local == cfg.do_local && skip_defect == cfg.skip_defect &&
 		       do_dose_weighting == cfg.do_dose_weighting && save_noDW == cfg.save_noDW &&
 		       even_odd_split == cfg.even_odd_split &&
-		       patch_x == cfg.patch_x && patch_y == cfg.patch_y && n_groups == cfg.n_groups &&
+		       patch_x == cfg.patch_x && patch_y == cfg.patch_y &&
+		       cfg.n_groups >= 0 && cfg.n_groups <= cap_groups &&
 		       grouping_for_ps == cfg.grouping_for_ps && ps_size == cfg.ps_size &&
 		       bfactor == cfg.bfactor && ccf_downsample == cfg.ccf_downsample &&
 		       prescaling == cfg.prescaling && ps_angpix_in == cfg.ps_angpix_in;
 	}
 
-	bool tryBuildForTierAndBatch(
+	bool tryBuildVariant(
 		const CudaMotionCorrConfig &cfg,
 		int try_tier,
 		int try_B,
+		bool want_pipe,
+		bool try_dual_ibuf,
+		int try_patch_r2c_cap,
 		size_t vram_budget,
 		std::string &fail_reason)
 	{
@@ -1511,13 +1627,17 @@ struct CudaMotionCorrEngine::Impl
 			fail_reason = "cufftMakePlanMany(ccf_g_B) failed";
 			return false;
 		}
-		if (B_ccf_g > 1 && (cfg.n_frames % B_ccf_g) != 0)
+		if (B_ccf_g > 1)
 		{
 			if (!accPlan(plan_ccf_g_1, global_ccf.ccf_ny, global_ccf.ccf_nx, CUFFT_C2R, 1))
 			{
 				fail_reason = "cufftMakePlanMany(ccf_g_1) failed";
 				return false;
 			}
+		}
+		else
+		{
+			plan_ccf_g_1 = 0;
 		}
 
 		// Power spectrum plans
@@ -1548,13 +1668,9 @@ struct CudaMotionCorrEngine::Impl
 				fail_reason = "cufftMakePlanMany(bin_c2r) failed";
 				return false;
 			}
-			if (try_B == 1)
-			{
-				// Reuse plan_r2c_raw_B directly (same dims as ny, nx when !early_binning)
-			}
 		}
 
-		// Patch plans
+		// Patch plans (exact stock (pny, pnx) dimensions, ZERO padding; batched per identical (pny, pnx)!)
 		size_t max_patch_real = 0;
 		size_t max_patch_fft = 0;
 		size_t max_patch_ccf_plane = 0;
@@ -1567,34 +1683,50 @@ struct CudaMotionCorrEngine::Impl
 		{
 			for (const auto &ps : patches)
 			{
-				max_patch_real = std::max(max_patch_real, static_cast<size_t>(ps.pnx) * static_cast<size_t>(ps.pny));
-				max_patch_fft = std::max(max_patch_fft, static_cast<size_t>(ps.pnx / 2 + 1) * static_cast<size_t>(ps.pny));
 				const size_t pplane = static_cast<size_t>(ps.ccf_nfx) * static_cast<size_t>(ps.ccf_nfy);
 				const size_t preal = static_cast<size_t>(ps.ccf_nx) * static_cast<size_t>(ps.ccf_ny);
 				max_patch_ccf_plane = std::max(max_patch_ccf_plane, pplane);
 				max_patch_ccf_real = std::max(max_patch_ccf_real, preal);
 				total_patches_ccf_elems += static_cast<size_t>(cfg.n_groups) * pplane;
+			}
 
-				const std::pair<int, int> key(ps.pny, ps.pnx);
-				if (patch_plans.find(key) == patch_plans.end())
+			for (const auto &grp : patch_batch_groups)
+			{
+				const std::pair<int, int> key(grp.pny, grp.pnx);
+				const int grp_n = static_cast<int>(grp.patch_indices.size());
+				const int r2c_B = std::max(1, std::min(grp_n, try_patch_r2c_cap));
+				max_patch_real = std::max(
+					max_patch_real,
+					static_cast<size_t>(r2c_B) * static_cast<size_t>(grp.pnx) * static_cast<size_t>(grp.pny));
+				max_patch_fft = std::max(
+					max_patch_fft,
+					static_cast<size_t>(r2c_B) * static_cast<size_t>(grp.pnx / 2 + 1) * static_cast<size_t>(grp.pny));
+
+				PatchPlanSet pset;
+				pset.r2c_B = r2c_B;
+				if (!accPlan(pset.r2c_1, grp.pny, grp.pnx, CUFFT_R2C, 1) ||
+				    !accPlan(pset.ccf_B, grp.ccf_nfy, grp.ccf_nx, CUFFT_C2R, B_ccf_p))
 				{
-					PatchPlanSet pset;
-					if (!accPlan(pset.r2c, ps.pny, ps.pnx, CUFFT_R2C, 1) ||
-					    !accPlan(pset.ccf_B, ps.ccf_ny, ps.ccf_nx, CUFFT_C2R, B_ccf_p))
+					fail_reason = "cufftMakePlanMany(patch) failed";
+					return false;
+				}
+				if (r2c_B > 1)
+				{
+					if (!accPlan(pset.r2c_batch, grp.pny, grp.pnx, CUFFT_R2C, r2c_B))
 					{
-						fail_reason = "cufftMakePlanMany(patch) failed";
+						fail_reason = "cufftMakePlanMany(patch_r2c_batch) failed";
 						return false;
 					}
-					if (B_ccf_p > 1 && (cfg.n_groups % B_ccf_p) != 0)
-					{
-						if (!accPlan(pset.ccf_1, ps.ccf_ny, ps.ccf_nx, CUFFT_C2R, 1))
-						{
-							fail_reason = "cufftMakePlanMany(patch_1) failed";
-							return false;
-						}
-					}
-					patch_plans[key] = pset;
 				}
+				if (B_ccf_p > 1)
+				{
+					if (!accPlan(pset.ccf_1, grp.ccf_nfy, grp.ccf_nx, CUFFT_C2R, 1))
+					{
+						fail_reason = "cufftMakePlanMany(patch_1) failed";
+						return false;
+					}
+				}
+				patch_plans[key] = pset;
 			}
 		}
 
@@ -1642,14 +1774,16 @@ struct CudaMotionCorrEngine::Impl
 		const int st_B = std::max(try_B, std::max(cfg.n_frames, cfg.n_groups));
 		const int st_nfx = std::max(nfx, global_ccf.ccf_nfx);
 		const int st_nfy = std::max(cfg.ny, global_ccf.ccf_nfy);
-		// Cap shift table batch to avoid wasting memory if n_frames is huge
 		const int st_B_alloc = std::min(st_B, std::max(try_B, 16));
+
+		const size_t ibuf_single_bytes = static_cast<size_t>(try_B) * max_real_elems * sizeof(float);
+		const int n_ibuf = try_dual_ibuf ? 2 : 1;
 
 		size_t total_bytes = 0;
 		total_bytes += max_ws;
 		if (try_tier == 1)
 			total_bytes += static_cast<size_t>(cfg.n_frames) * work_comp_elems * sizeof(cufftComplex);
-		total_bytes += static_cast<size_t>(try_B) * max_real_elems * sizeof(float);       // d_Ibuf
+		total_bytes += static_cast<size_t>(n_ibuf) * ibuf_single_bytes;                   // d_Ibuf[0..n_ibuf-1]
 		total_bytes += static_cast<size_t>(try_B) * max_comp_elems * sizeof(cufftComplex); // d_Fbuf
 		if (need_Fbuf2)
 			total_bytes += static_cast<size_t>(try_B) * work_comp_elems * sizeof(cufftComplex);
@@ -1668,6 +1802,7 @@ struct CudaMotionCorrEngine::Impl
 		{
 			total_bytes += max_patch_real * sizeof(float);
 			total_bytes += max_patch_fft * sizeof(cufftComplex);
+			total_bytes += patches.size() * (2ULL * sizeof(int) + sizeof(size_t));
 		}
 		total_bytes += static_cast<size_t>(st_B_alloc) * (static_cast<size_t>(st_nfx) + static_cast<size_t>(st_nfy)) * 2ULL * sizeof(double);
 		if (!cfg.skip_defect)
@@ -1704,7 +1839,9 @@ struct CudaMotionCorrEngine::Impl
 		ok = ok && dalloc(d_work, work_bytes);
 		if (try_tier == 1)
 			ok = ok && dalloc(d_Fframes, static_cast<size_t>(cfg.n_frames) * work_comp_elems * sizeof(cufftComplex));
-		ok = ok && dalloc(d_Ibuf, static_cast<size_t>(try_B) * max_real_elems * sizeof(float));
+		ok = ok && dalloc(d_Ibuf[0], ibuf_single_bytes);
+		if (try_dual_ibuf)
+			ok = ok && dalloc(d_Ibuf[1], ibuf_single_bytes);
 		ok = ok && dalloc(d_Fbuf, static_cast<size_t>(try_B) * max_comp_elems * sizeof(cufftComplex));
 		if (need_Fbuf2)
 			ok = ok && dalloc(d_Fbuf2, static_cast<size_t>(try_B) * work_comp_elems * sizeof(cufftComplex));
@@ -1726,9 +1863,11 @@ struct CudaMotionCorrEngine::Impl
 		{
 			ok = ok && dalloc(d_patch_real, max_patch_real * sizeof(float));
 			ok = ok && dalloc(d_patch_fft, max_patch_fft * sizeof(cufftComplex));
+			ok = ok && dalloc(d_patch_xy, patches.size() * 2ULL * sizeof(int));
+			ok = ok && dalloc(d_patch_ccf_off, patches.size() * sizeof(size_t));
 		}
 
-		const size_t max_sh = static_cast<size_t>(std::max(cfg.n_frames, std::max(cfg.n_groups, 1)));
+		const size_t max_sh = static_cast<size_t>(std::max(std::max(cfg.n_frames, cfg.n_groups), std::max(st_B_alloc, 1)));
 		ok = ok && dalloc(d_shifts_xy, max_sh * 2ULL * sizeof(double));
 		shift_table_B = st_B_alloc;
 		shift_table_nfx = st_nfx;
@@ -1755,11 +1894,38 @@ struct CudaMotionCorrEngine::Impl
 			return false;
 		}
 
-		// Attach shared d_work and stream to EVERY cuFFT plan
+		// Upload static patch geometry metadata once for batched patch R2C
+		if (cfg.do_local && !patches.empty())
+		{
+			std::vector<int> h_xy;
+			std::vector<size_t> h_off;
+			h_xy.reserve(patches.size() * 2);
+			h_off.reserve(patches.size());
+			for (const auto &grp : patch_batch_groups)
+			{
+				for (int pidx : grp.patch_indices)
+				{
+					h_xy.push_back(patches[pidx].x_start);
+					h_xy.push_back(patches[pidx].y_start);
+					h_off.push_back(patches[pidx].ccf_offset_elems);
+				}
+			}
+			if (cudaMemcpy(d_patch_xy, h_xy.data(), h_xy.size() * sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess ||
+			    cudaMemcpy(d_patch_ccf_off, h_off.data(), h_off.size() * sizeof(size_t), cudaMemcpyHostToDevice) != cudaSuccess)
+			{
+				cudaGetLastError();
+				fail_reason = "cudaMemcpy failed for patch metadata";
+				destroyPlans();
+				freeDeviceBuffers();
+				return false;
+			}
+		}
+
+		// Attach shared d_work and compute_stream to EVERY cuFFT plan
 		auto bindPlan = [&](cufftHandle p) -> bool {
 			if (p == 0) return true;
 			if (cufftSetWorkArea(p, d_work) != CUFFT_SUCCESS) return false;
-			if (cufftSetStream(p, stream) != CUFFT_SUCCESS) return false;
+			if (cufftSetStream(p, compute_stream) != CUFFT_SUCCESS) return false;
 			return true;
 		};
 		ok = ok && bindPlan(plan_r2c_raw_B);
@@ -1775,7 +1941,8 @@ struct CudaMotionCorrEngine::Impl
 		ok = ok && bindPlan(plan_bin_c2r);
 		for (auto &kv : patch_plans)
 		{
-			ok = ok && bindPlan(kv.second.r2c);
+			ok = ok && bindPlan(kv.second.r2c_1);
+			ok = ok && bindPlan(kv.second.r2c_batch);
 			ok = ok && bindPlan(kv.second.ccf_B);
 			ok = ok && bindPlan(kv.second.ccf_1);
 		}
@@ -1787,34 +1954,73 @@ struct CudaMotionCorrEngine::Impl
 			return false;
 		}
 
-		// Allocate pinned host staging buffer [try_B * raw_real_elems] (fallback to pageable if pinned fails)
+		// Allocate pinned host staging buffer(s) [try_B * raw_real_elems] (2 slots when pipelined)
 		h_stage_elems = static_cast<size_t>(try_B) * raw_real_elems;
-		if (cudaHostAlloc(&h_stage, h_stage_elems * sizeof(float), cudaHostAllocDefault) == cudaSuccess)
+		const int n_stage = want_pipe ? 2 : 1;
+		for (int s = 0; s < n_stage; s++)
 		{
-			h_stage_pinned = true;
-		}
-		else
-		{
-			cudaGetLastError();
-			h_stage = new float[h_stage_elems];
-			h_stage_pinned = false;
+			if (cudaHostAlloc(&h_stage[s], h_stage_elems * sizeof(float), cudaHostAllocDefault) == cudaSuccess)
+			{
+				h_stage_pinned[s] = true;
+			}
+			else
+			{
+				cudaGetLastError();
+				h_stage[s] = new float[h_stage_elems];
+				h_stage_pinned[s] = false;
+			}
 		}
 
 		tier = try_tier;
 		B = try_B;
+		dual_ibuf = try_dual_ibuf;
 		return true;
+	}
+
+	bool tryBuildForTierAndBatch(
+		const CudaMotionCorrConfig &cfg,
+		int try_tier,
+		int try_B,
+		bool want_pipe,
+		size_t vram_budget,
+		std::string &fail_reason)
+	{
+		if (!want_pipe)
+		{
+			return tryBuildVariant(cfg, try_tier, try_B, false, false, 1, vram_budget, fail_reason);
+		}
+
+		const size_t raw_pix = static_cast<size_t>(cfg.nx_raw) * static_cast<size_t>(cfg.ny_raw);
+		const int full_patch_cap = cfg.do_local ? ((raw_pix > 30000000ULL) ? 8 : 64) : 1;
+
+		// Prefer dual d_Ibuf[2] + full batched patch R2C; gracefully step down under tight VRAM
+		// without downgrading Tier or full-frame batch B!
+		if (tryBuildVariant(cfg, try_tier, try_B, true, true, full_patch_cap, vram_budget, fail_reason))
+			return true;
+		if (tryBuildVariant(cfg, try_tier, try_B, true, false, full_patch_cap, vram_budget, fail_reason))
+			return true;
+		if (full_patch_cap > 1 &&
+		    tryBuildVariant(cfg, try_tier, try_B, true, false, 1, vram_budget, fail_reason))
+			return true;
+		return false;
 	}
 
 	bool ensureContext(const CudaMotionCorrConfig &cfg, std::string &fail_reason)
 	{
 		if (matchesConfig(cfg))
+		{
+			// Reuse high-water-mark device buffers and cuFFT plans with updated live counts
+			n_frames = cfg.n_frames;
+			n_groups = cfg.n_groups;
 			return true;
+		}
 
 		// Release any previous context before acquiring semaphore and re-allocating
 		releaseAll();
 
 		dev_id = cfg.gpu_dev_id;
 		shared_alloc_counter = cfg.shared_gpu_alloc_counter;
+		const bool want_pipe = (cfg.gpu_pipe_mode > 0);
 
 		ScopedCudaDeviceGuard dev_guard(true, dev_id);
 		if (!dev_guard.ok())
@@ -1847,11 +2053,13 @@ struct CudaMotionCorrEngine::Impl
 		}
 
 		patches.clear();
+		patch_batch_groups.clear();
 		if (cfg.do_local)
 		{
 			const int patch_nx = cfg.nx / cfg.patch_x;
 			const int patch_ny = cfg.ny / cfg.patch_y;
 			size_t cur_off = 0;
+			std::map<std::pair<int, int>, size_t> grp_map;
 			for (int iy = 0; iy < cfg.patch_y; iy++)
 			{
 				for (int ix = 0; ix < cfg.patch_x; ix++)
@@ -1885,16 +2093,63 @@ struct CudaMotionCorrEngine::Impl
 					ps.search_range = pc.search_range;
 					ps.ccf_offset_elems = cur_off;
 					cur_off += static_cast<size_t>(cfg.n_groups) * static_cast<size_t>(ps.ccf_nfx) * static_cast<size_t>(ps.ccf_nfy);
+					const int pidx = static_cast<int>(patches.size());
 					patches.push_back(ps);
+
+					const std::pair<int, int> key(ps.pny, ps.pnx);
+					auto it = grp_map.find(key);
+					if (it == grp_map.end())
+					{
+						PatchBatchGroup g;
+						g.pny = ps.pny;
+						g.pnx = ps.pnx;
+						g.ccf_nx = ps.ccf_nx;
+						g.ccf_nfy = ps.ccf_nfy;
+						g.ccf_nfx = ps.ccf_nfx;
+						g.patch_indices.push_back(pidx);
+						grp_map[key] = patch_batch_groups.size();
+						patch_batch_groups.push_back(std::move(g));
+					}
+					else
+					{
+						patch_batch_groups[it->second].patch_indices.push_back(pidx);
+					}
 				}
+			}
+			size_t doff = 0;
+			for (auto &grp : patch_batch_groups)
+			{
+				grp.dev_offset = doff;
+				doff += grp.patch_indices.size();
 			}
 		}
 
-		if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess)
+		if (cudaStreamCreateWithFlags(&compute_stream, cudaStreamNonBlocking) != cudaSuccess)
 		{
 			cudaGetLastError();
-			fail_reason = "cudaStreamCreateWithFlags failed";
+			fail_reason = "cudaStreamCreateWithFlags(compute) failed";
 			return false;
+		}
+		if (want_pipe)
+		{
+			if (cudaStreamCreateWithFlags(&copy_stream, cudaStreamNonBlocking) != cudaSuccess)
+			{
+				cudaGetLastError();
+				fail_reason = "cudaStreamCreateWithFlags(copy) failed";
+				releaseAll();
+				return false;
+			}
+			for (int s = 0; s < 2; s++)
+			{
+				if (cudaEventCreateWithFlags(&h2d_done[s], cudaEventDisableTiming) != cudaSuccess ||
+				    cudaEventCreateWithFlags(&r2c_done[s], cudaEventDisableTiming) != cudaSuccess)
+				{
+					cudaGetLastError();
+					fail_reason = "cudaEventCreateWithFlags failed";
+					releaseAll();
+					return false;
+				}
+			}
 		}
 
 		// Acquire per-physical-GPU semaphore ONLY around VRAM budgeting & persistent allocation
@@ -1942,7 +2197,7 @@ struct CudaMotionCorrEngine::Impl
 		std::string last_err;
 		for (const auto &cand : candidates)
 		{
-			if (tryBuildForTierAndBatch(cfg, cand.first, cand.second, my_vram_budget, last_err))
+			if (tryBuildForTierAndBatch(cfg, cand.first, cand.second, want_pipe, my_vram_budget, last_err))
 			{
 				built = true;
 				break;
@@ -1964,52 +2219,129 @@ struct CudaMotionCorrEngine::Impl
 		}
 		sem.unlock();
 
-		// Record config signature
-		nx_raw = cfg.nx_raw; ny_raw = cfg.ny_raw; n_frames = cfg.n_frames;
+		// Record config signature & high-water-mark capacities
+		nx_raw = cfg.nx_raw; ny_raw = cfg.ny_raw;
+		n_frames = cfg.n_frames; cap_frames = cfg.n_frames;
 		nx = cfg.nx; ny = cfg.ny; out_nx = cfg.out_nx; out_ny = cfg.out_ny;
 		early_binning = cfg.early_binning; late_binning = cfg.late_binning;
 		do_local = cfg.do_local; skip_defect = cfg.skip_defect;
 		do_dose_weighting = cfg.do_dose_weighting; save_noDW = cfg.save_noDW;
 		even_odd_split = cfg.even_odd_split;
-		patch_x = cfg.patch_x; patch_y = cfg.patch_y; n_groups = cfg.n_groups;
+		patch_x = cfg.patch_x; patch_y = cfg.patch_y;
+		n_groups = cfg.n_groups; cap_groups = cfg.n_groups;
 		grouping_for_ps = cfg.grouping_for_ps; ps_size = cfg.ps_size;
 		bfactor = cfg.bfactor; ccf_downsample = cfg.ccf_downsample;
 		prescaling = cfg.prescaling; ps_angpix_in = cfg.ps_angpix_in;
+		pipe_allocated = want_pipe;
 		allocated = true;
 		return true;
 	}
 
-	// Execute R2C on cnt frames in d_Ibuf -> d_Fdst (size cnt * ny_raw * nfx_raw)
-	bool execRawR2C(int cnt, cufftComplex *d_Fdst)
+	int ibufIdxFor(int batch_idx, bool use_pipe) const
+	{
+		return (use_pipe && dual_ibuf) ? (batch_idx & 1) : 0;
+	}
+
+	bool markIbufComputeDone(int ibuf_idx, bool use_pipe)
+	{
+		if (!use_pipe) return true;
+		if (cudaEventRecord(r2c_done[ibuf_idx], compute_stream) != cudaSuccess)
+			return false;
+		ibuf_inflight[ibuf_idx] = true;
+		return true;
+	}
+
+	bool syncPipeHostAndDevice(bool use_pipe)
+	{
+		if (use_pipe)
+		{
+			for (int s = 0; s < 2; s++)
+			{
+				if (h2d_inflight[s])
+				{
+					if (cudaEventSynchronize(h2d_done[s]) != cudaSuccess)
+						return false;
+					h2d_inflight[s] = false;
+				}
+			}
+		}
+		if (cudaStreamSynchronize(compute_stream) != cudaSuccess)
+			return false;
+		ibuf_inflight[0] = false;
+		ibuf_inflight[1] = false;
+		return true;
+	}
+
+	static void copyHostFramesToStage(
+		const float * const *host_repaired_frames,
+		int f0,
+		int cnt,
+		size_t raw_elems,
+		float *dst_stage,
+		int n_host_threads,
+		bool use_pipe)
+	{
+		const size_t frame_bytes = raw_elems * sizeof(float);
+#ifdef _OPENMP
+		const int copy_thr = use_pipe ? std::min(4, std::max(1, n_host_threads)) : 1;
+		if (copy_thr > 1 && static_cast<size_t>(cnt) * frame_bytes >= (4ULL << 20))
+		{
+			const int stripes = (cnt >= copy_thr) ? 1 : copy_thr;
+			const int total_tasks = cnt * stripes;
+			#pragma omp parallel for schedule(static) num_threads(copy_thr)
+			for (int t = 0; t < total_tasks; t++)
+			{
+				const int b = t / stripes;
+				const int s = t % stripes;
+				const size_t b0 = (frame_bytes * static_cast<size_t>(s)) / static_cast<size_t>(stripes);
+				const size_t b1 = (frame_bytes * static_cast<size_t>(s + 1)) / static_cast<size_t>(stripes);
+				std::memcpy(
+					reinterpret_cast<char*>(dst_stage + static_cast<size_t>(b) * raw_elems) + b0,
+					reinterpret_cast<const char*>(host_repaired_frames[f0 + b]) + b0,
+					b1 - b0);
+			}
+			return;
+		}
+#endif
+		(void)n_host_threads;
+		(void)use_pipe;
+		for (int b = 0; b < cnt; b++)
+			std::memcpy(dst_stage + static_cast<size_t>(b) * raw_elems,
+			            host_repaired_frames[f0 + b], frame_bytes);
+	}
+
+	// Execute R2C on cnt frames in d_Isrc -> d_Fdst (size cnt * ny_raw * nfx_raw)
+	bool execRawR2C(int cnt, float *d_Isrc, cufftComplex *d_Fdst)
 	{
 		if (cnt == B)
 		{
-			return cufftExecR2C(plan_r2c_raw_B, d_Ibuf, d_Fdst) == CUFFT_SUCCESS;
+			return cufftExecR2C(plan_r2c_raw_B, d_Isrc, d_Fdst) == CUFFT_SUCCESS;
 		}
 		const size_t r_stride = static_cast<size_t>(nx_raw) * static_cast<size_t>(ny_raw);
 		const size_t c_stride = static_cast<size_t>(nx_raw / 2 + 1) * static_cast<size_t>(ny_raw);
 		for (int b = 0; b < cnt; b++)
 		{
-			if (cufftExecR2C(plan_r2c_raw_1, d_Ibuf + static_cast<size_t>(b) * r_stride,
+			if (cufftExecR2C(plan_r2c_raw_1, d_Isrc + static_cast<size_t>(b) * r_stride,
 			                 d_Fdst + static_cast<size_t>(b) * c_stride) != CUFFT_SUCCESS)
 				return false;
 		}
 		return true;
 	}
 
-	// Execute C2R on cnt frames in d_Fsrc (clobbered!) -> d_Ibuf
-	bool execWorkC2R(int cnt, cufftComplex *d_Fsrc)
+	// Execute C2R on cnt frames in d_Fsrc (clobbered!) -> d_Idst
+	bool execWorkC2R(int cnt, cufftComplex *d_Fsrc, float *d_Idst = NULL)
 	{
+		if (d_Idst == NULL) d_Idst = d_Ibuf[0];
 		if (cnt == B)
 		{
-			return cufftExecC2R(plan_c2r_work_B, d_Fsrc, d_Ibuf) == CUFFT_SUCCESS;
+			return cufftExecC2R(plan_c2r_work_B, d_Fsrc, d_Idst) == CUFFT_SUCCESS;
 		}
 		const size_t c_stride = static_cast<size_t>(nx / 2 + 1) * static_cast<size_t>(ny);
 		const size_t r_stride = static_cast<size_t>(nx) * static_cast<size_t>(ny);
 		for (int b = 0; b < cnt; b++)
 		{
 			if (cufftExecC2R(plan_c2r_work_1, d_Fsrc + static_cast<size_t>(b) * c_stride,
-			                 d_Ibuf + static_cast<size_t>(b) * r_stride) != CUFFT_SUCCESS)
+			                 d_Idst + static_cast<size_t>(b) * r_stride) != CUFFT_SUCCESS)
 				return false;
 		}
 		return true;
@@ -2029,16 +2361,16 @@ struct CudaMotionCorrEngine::Impl
 			const int cur = std::min(shift_table_B, cnt - s0);
 			if (cudaMemcpyAsync(d_shifts_xy, h_shift_xy_rel + static_cast<size_t>(s0) * 2,
 			                    static_cast<size_t>(cur) * 2 * sizeof(double),
-			                    cudaMemcpyHostToDevice, stream) != cudaSuccess)
+			                    cudaMemcpyHostToDevice, compute_stream) != cudaSuccess)
 				return false;
 
 			const int max_dim = std::max(nfx_cur, nfy_cur);
 			dim3 g1((max_dim + 255) / 256, cur);
-			k_makeShiftTables1D<<<g1, 256, 0, stream>>>(
+			k_makeShiftTables1D<<<g1, 256, 0, compute_stream>>>(
 				d_shifts_xy, d_cosx, d_sinx, d_cosy, d_siny, nfx_cur, nfy_cur, cur);
 
 			dim3 g2(static_cast<unsigned int>((plane + 255) / 256), cur);
-			k_applyFourierShiftBatch<<<g2, 256, 0, stream>>>(
+			k_applyFourierShiftBatch<<<g2, 256, 0, compute_stream>>>(
 				d_Fstart + static_cast<size_t>(s0) * plane,
 				d_cosx, d_sinx, d_cosy, d_siny, nfx_cur, nfy_cur, cur);
 		}
@@ -2071,7 +2403,7 @@ struct CudaMotionCorrEngine::Impl
 		const int nfy_orig = pny;
 		const size_t ccf_plane = static_cast<size_t>(cd.ccf_nfx) * static_cast<size_t>(cd.ccf_nfy);
 
-		k_makeAlignWeight<<<static_cast<unsigned int>((ccf_plane + 255) / 256), 256, 0, stream>>>(
+		k_makeAlignWeight<<<static_cast<unsigned int>((ccf_plane + 255) / 256), 256, 0, compute_stream>>>(
 			d_weight, nfy_orig, nfx_orig, cd.ccf_nfy, cd.ccf_nfx, scaled_B);
 
 		std::vector<double> h_cur_xy(static_cast<size_t>(nf) * 2, 0.0);
@@ -2081,14 +2413,14 @@ struct CudaMotionCorrEngine::Impl
 
 		for (int iter = 1; iter <= max_iter; iter++)
 		{
-			k_alignMakeRef<<<static_cast<unsigned int>((ccf_plane + 255) / 256), 256, 0, stream>>>(
+			k_alignMakeRef<<<static_cast<unsigned int>((ccf_plane + 255) / 256), 256, 0, compute_stream>>>(
 				d_Fccf, d_Fref, ccf_plane, nf);
 
 			for (int f0 = 0; f0 < nf; f0 += B_ccf)
 			{
 				const int cur = std::min(B_ccf, nf - f0);
 				dim3 gc(static_cast<unsigned int>((ccf_plane + 255) / 256), cur);
-				k_alignMakeCcfBatch<<<gc, 256, 0, stream>>>(
+				k_alignMakeCcfBatch<<<gc, 256, 0, compute_stream>>>(
 					d_Fref, d_Fccf + static_cast<size_t>(f0) * ccf_plane,
 					d_weight, d_Fccs, ccf_plane, cur);
 
@@ -2108,7 +2440,7 @@ struct CudaMotionCorrEngine::Impl
 					}
 				}
 
-				k_alignFindPeakBatch<<<cur, 256, 0, stream>>>(
+				k_alignFindPeakBatch<<<cur, 256, 0, compute_stream>>>(
 					d_Iccs, d_shifts_xy + static_cast<size_t>(f0) * 2,
 					cd.ccf_nx, cd.ccf_ny, cd.search_range,
 					cd.ccf_scale_x, cd.ccf_scale_y, cur);
@@ -2116,9 +2448,9 @@ struct CudaMotionCorrEngine::Impl
 
 			if (cudaMemcpyAsync(h_cur_xy.data(), d_shifts_xy,
 			                    static_cast<size_t>(nf) * 2 * sizeof(double),
-			                    cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+			                    cudaMemcpyDeviceToHost, compute_stream) != cudaSuccess)
 				return false;
-			if (cudaStreamSynchronize(stream) != cudaSuccess)
+			if (cudaStreamSynchronize(compute_stream) != cudaSuccess)
 				return false;
 
 			for (int f = 0; f < nf; f++)
@@ -2169,8 +2501,6 @@ struct CudaMotionCorrEngine::Impl
 	}
 
 	// Clean, race-free PS finalizer using the proven d_Iref bound when nx != ny
-	// Proof: when nx != ny are both even, max(nx, ny) >= min(nx, ny) + 2 = ps_sq + 2,
-	// so ps_sq * (ps_sq/2 + 1) * sizeof(cufftComplex) = 4*ps_sq*(ps_sq+2) <= 4*nx*ny <= bytes(d_Iref).
 	bool finalizePowerSpectrumClean(CudaMotionCorrResult &out)
 	{
 		const int nfx = nx / 2 + 1;
@@ -2181,49 +2511,41 @@ struct CudaMotionCorrEngine::Impl
 			if (cufftExecR2C(plan_ps_r2c_full, d_aux_real, d_Fbuf) != CUFFT_SUCCESS)
 				return false;
 			const int sq_nfx = ps_sq / 2 + 1;
-			// Proven above: since nx != ny are both even, max(nx,ny) >= ps_sq + 2, so
-			// ps_sq * (ps_sq/2 + 1) * sizeof(cufftComplex) <= nx * ny * sizeof(float) <= bytes(d_Iref).
 			cufftComplex *d_Fsq = reinterpret_cast<cufftComplex*>(d_Iref);
 			const float scale = static_cast<float>(static_cast<size_t>(nx) * static_cast<size_t>(ny));
 			const size_t n_sq_comp = static_cast<size_t>(ps_sq) * static_cast<size_t>(sq_nfx);
 			dim3 g(static_cast<unsigned int>((n_sq_comp + 255) / 256), 1);
-			k_scaleAndCropR2C<<<g, 256, 0, stream>>>(
+			k_scaleAndCropR2C<<<g, 256, 0, compute_stream>>>(
 				d_Fbuf, d_Fsq, ny, nfx, ps_sq, sq_nfx, scale, 1);
 			if (cufftExecC2R(plan_ps_c2r_sq, d_Fsq, d_aux_real) != CUFFT_SUCCESS)
 				return false;
 			d_ps_sq = d_aux_real;
 		}
 
-		// Step 2: Crop center (ps_nx_needed x ps_nx_needed) into d_Ibuf
+		// Step 2: Crop center (ps_nx_needed x ps_nx_needed) into d_Ibuf[0]
 		const size_t crop_elems = static_cast<size_t>(ps_nx_needed) * static_cast<size_t>(ps_nx_needed);
-		k_cropCenter2D<<<static_cast<unsigned int>((crop_elems + 255) / 256), 256, 0, stream>>>(
-			d_ps_sq, d_Ibuf, ps_sq, ps_sq, ps_nx_needed, ps_nx_needed);
+		k_cropCenter2D<<<static_cast<unsigned int>((crop_elems + 255) / 256), 256, 0, compute_stream>>>(
+			d_ps_sq, d_Ibuf[0], ps_sq, ps_sq, ps_nx_needed, ps_nx_needed);
 
 		// Step 3: R2C(ps_nx_needed) -> crop to (ps_size, ps_size/2+1) -> C2R(ps_size)
-		if (cufftExecR2C(plan_ps_r2c_crop, d_Ibuf, d_Fbuf) != CUFFT_SUCCESS)
+		if (cufftExecR2C(plan_ps_r2c_crop, d_Ibuf[0], d_Fbuf) != CUFFT_SUCCESS)
 			return false;
 		const int crop_nfx = ps_nx_needed / 2 + 1;
 		const int out_nfx = ps_size / 2 + 1;
 		const float scale2 = static_cast<float>(crop_elems);
 		const size_t out_comp = static_cast<size_t>(ps_size) * static_cast<size_t>(out_nfx);
-		// ps_size <= ps_nx_needed <= ps_sq <= min(nx,ny), so d_Iref always fits out_comp cufftComplexes
-		// (unless ps_size == ps_sq == nx == ny, where ps_sq*(ps_sq/2+1)*8 = 4*nx*ny + 8*nx, so use d_Fref/d_Iref carefully:
-		//  actually d_Fbuf has ny*nfx*8 bytes >= ps_size*out_nfx*8, and d_Ibuf has nx*ny*4.
-		//  Wait: if ps_size == nx == ny, crop is an identity copy -> just scale d_Fbuf in-place!)
 		cufftComplex *d_Fout = NULL;
 		if (ps_size == ps_nx_needed)
 		{
-			k_scaleR2CInPlace<<<static_cast<unsigned int>((out_comp + 255) / 256), 256, 0, stream>>>(
+			k_scaleR2CInPlace<<<static_cast<unsigned int>((out_comp + 255) / 256), 256, 0, compute_stream>>>(
 				d_Fbuf, out_comp, scale2);
 			d_Fout = d_Fbuf;
 		}
 		else
 		{
-			// Since ps_size < ps_nx_needed (both even), ps_size + 2 <= ps_nx_needed <= min(nx,ny),
-			// so ps_size * (ps_size/2 + 1) * 8 <= ps_size * ps_nx_needed * 4 <= nx * ny * 4 <= bytes(d_Iref)!
 			d_Fout = reinterpret_cast<cufftComplex*>(d_Iref);
 			dim3 g2(static_cast<unsigned int>((out_comp + 255) / 256), 1);
-			k_scaleAndCropR2C<<<g2, 256, 0, stream>>>(
+			k_scaleAndCropR2C<<<g2, 256, 0, compute_stream>>>(
 				d_Fbuf, d_Fout, ps_nx_needed, crop_nfx, ps_size, out_nfx, scale2, 1);
 		}
 		if (cufftExecC2R(plan_ps_c2r_out, d_Fout, d_aux_real) != CUFFT_SUCCESS)
@@ -2232,9 +2554,9 @@ struct CudaMotionCorrEngine::Impl
 		const size_t ps_out_elems = static_cast<size_t>(ps_size) * static_cast<size_t>(ps_size);
 		out.ps_data.resize(ps_out_elems);
 		if (cudaMemcpyAsync(out.ps_data.data(), d_aux_real, ps_out_elems * sizeof(float),
-		                    cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+		                    cudaMemcpyDeviceToHost, compute_stream) != cudaSuccess)
 			return false;
-		if (cudaStreamSynchronize(stream) != cudaSuccess)
+		if (cudaStreamSynchronize(compute_stream) != cudaSuccess)
 			return false;
 
 		out.has_ps = true;
@@ -2256,11 +2578,9 @@ struct CudaMotionCorrEngine::Impl
 			const int out_nfx = out_nx / 2 + 1;
 			const float scale = static_cast<float>(static_cast<size_t>(nx) * static_cast<size_t>(ny));
 			const size_t out_comp = static_cast<size_t>(out_ny) * static_cast<size_t>(out_nfx);
-			// out_nx <= nx, out_ny <= ny and late_binning implies bin_factor != 1 => strictly smaller
-			// Use d_aux_real if it fits out_comp * 8, else d_Ibuf (d_Ibuf has B * max_real * 4)
-			cufftComplex *d_Fbin = reinterpret_cast<cufftComplex*>(d_Ibuf);
+			cufftComplex *d_Fbin = reinterpret_cast<cufftComplex*>(d_Ibuf[0]);
 			dim3 g(static_cast<unsigned int>((out_comp + 255) / 256), 1);
-			k_scaleAndCropR2C<<<g, 256, 0, stream>>>(
+			k_scaleAndCropR2C<<<g, 256, 0, compute_stream>>>(
 				d_Fbuf, d_Fbin, ny, nfx, out_ny, out_nfx, scale, 1);
 			if (cufftExecC2R(plan_bin_c2r, d_Fbin, d_img) != CUFFT_SUCCESS)
 				return false;
@@ -2276,31 +2596,30 @@ struct CudaMotionCorrEngine::Impl
 
 		if (write_f16)
 		{
-			// Alias uint16_t output buffer onto d_aux_real (size >= max_real * 4 >= out_elems * 2)
 			uint16_t *d_f16 = reinterpret_cast<uint16_t*>(d_aux_real);
-			k_quantizeF16AndStatsBlockFP64<<<nblocks, 256, 0, stream>>>(d_final, d_f16, d_block_stats, out_elems);
+			k_quantizeF16AndStatsBlockFP64<<<nblocks, 256, 0, compute_stream>>>(d_final, d_f16, d_block_stats, out_elems);
 			img_out.data_f16.resize(out_elems);
 			img_out.data_f32.clear();
 			if (cudaMemcpyAsync(img_out.data_f16.data(), d_f16, out_elems * sizeof(uint16_t),
-			                    cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+			                    cudaMemcpyDeviceToHost, compute_stream) != cudaSuccess)
 				return false;
 		}
 		else
 		{
-			k_reduceStatsBlockFP64<<<nblocks, 256, 0, stream>>>(d_final, d_block_stats, out_elems);
+			k_reduceStatsBlockFP64<<<nblocks, 256, 0, compute_stream>>>(d_final, d_block_stats, out_elems);
 			img_out.data_f32.resize(out_elems);
 			img_out.data_f16.clear();
 			if (cudaMemcpyAsync(img_out.data_f32.data(), d_final, out_elems * sizeof(float),
-			                    cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+			                    cudaMemcpyDeviceToHost, compute_stream) != cudaSuccess)
 				return false;
 		}
 
 		std::vector<BlockStatsFP64> h_stats(nblocks);
 		if (cudaMemcpyAsync(h_stats.data(), d_block_stats,
 		                    static_cast<size_t>(nblocks) * sizeof(BlockStatsFP64),
-		                    cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+		                    cudaMemcpyDeviceToHost, compute_stream) != cudaSuccess)
 			return false;
-		if (cudaStreamSynchronize(stream) != cudaSuccess)
+		if (cudaStreamSynchronize(compute_stream) != cudaSuccess)
 			return false;
 
 		double mn = DBL_MAX, mx = -DBL_MAX, sm = 0.0, sm2 = 0.0;
@@ -2360,6 +2679,7 @@ struct CudaMotionCorrEngine::Impl
 	// Pass 1 GPU hot-pixel detection & deterministic host RNG repair plan (when host_repaired_frames == NULL && !skip_defect)
 	bool runGpuPass1HotPixels(
 		const CudaMotionCorrConfig &cfg,
+		bool use_pipe,
 		const CudaMotionCorrFrameReader &frame_reader,
 		const unsigned char *static_bad_mask,
 		CudaMotionCorrResult &out,
@@ -2372,46 +2692,86 @@ struct CudaMotionCorrEngine::Impl
 		h_gaus_all.clear();
 
 		const size_t raw_elems = static_cast<size_t>(nx_raw) * static_cast<size_t>(ny_raw);
-		if (cudaMemsetAsync(d_aux_real, 0, raw_elems * sizeof(float), stream) != cudaSuccess)
+		if (cudaMemsetAsync(d_aux_real, 0, raw_elems * sizeof(float), compute_stream) != cudaSuccess)
 			return false;
 
-		std::vector<float*> stage_ptrs(B);
-		for (int b = 0; b < B; b++)
-			stage_ptrs[b] = h_stage + static_cast<size_t>(b) * raw_elems;
+		std::vector<float*> stage_ptrs[2];
+		const int n_slots = use_pipe ? 2 : 1;
+		for (int s = 0; s < n_slots; s++)
+		{
+			stage_ptrs[s].resize(B);
+			for (int b = 0; b < B; b++)
+				stage_ptrs[s][b] = h_stage[s] + static_cast<size_t>(b) * raw_elems;
+		}
 
-		for (int f0 = 0; f0 < n_frames; f0 += B)
+		int batch_idx = 0;
+		for (int f0 = 0; f0 < n_frames; f0 += B, batch_idx++)
 		{
 			const int cnt = std::min(B, n_frames - f0);
-			frame_reader(f0, cnt, stage_ptrs.data());
-			if (cudaMemcpyAsync(d_Ibuf, h_stage, static_cast<size_t>(cnt) * raw_elems * sizeof(float),
-			                    cudaMemcpyHostToDevice, stream) != cudaSuccess)
-				return false;
-			k_accumFrames<<<static_cast<unsigned int>((raw_elems + 255) / 256), 256, 0, stream>>>(
-				d_Ibuf, d_aux_real, raw_elems, cnt);
-			if (cudaStreamSynchronize(stream) != cudaSuccess)
-				return false;
+			if (use_pipe)
+			{
+				const int slot = batch_idx & 1;
+				const int ibuf_idx = ibufIdxFor(batch_idx, true);
+				if (h2d_inflight[slot])
+				{
+					if (cudaEventSynchronize(h2d_done[slot]) != cudaSuccess)
+						return false;
+					h2d_inflight[slot] = false;
+				}
+				frame_reader(f0, cnt, stage_ptrs[slot].data());
+				if (ibuf_inflight[ibuf_idx])
+				{
+					if (cudaStreamWaitEvent(copy_stream, r2c_done[ibuf_idx], 0) != cudaSuccess)
+						return false;
+					ibuf_inflight[ibuf_idx] = false;
+				}
+				if (cudaMemcpyAsync(d_Ibuf[ibuf_idx], h_stage[slot],
+				                    static_cast<size_t>(cnt) * raw_elems * sizeof(float),
+				                    cudaMemcpyHostToDevice, copy_stream) != cudaSuccess ||
+				    cudaEventRecord(h2d_done[slot], copy_stream) != cudaSuccess)
+					return false;
+				h2d_inflight[slot] = true;
+
+				if (cudaStreamWaitEvent(compute_stream, h2d_done[slot], 0) != cudaSuccess)
+					return false;
+				k_accumFrames<<<static_cast<unsigned int>((raw_elems + 255) / 256), 256, 0, compute_stream>>>(
+					d_Ibuf[ibuf_idx], d_aux_real, raw_elems, cnt);
+				if (!markIbufComputeDone(ibuf_idx, true))
+					return false;
+			}
+			else
+			{
+				frame_reader(f0, cnt, stage_ptrs[0].data());
+				if (cudaMemcpyAsync(d_Ibuf[0], h_stage[0], static_cast<size_t>(cnt) * raw_elems * sizeof(float),
+				                    cudaMemcpyHostToDevice, compute_stream) != cudaSuccess)
+					return false;
+				k_accumFrames<<<static_cast<unsigned int>((raw_elems + 255) / 256), 256, 0, compute_stream>>>(
+					d_Ibuf[0], d_aux_real, raw_elems, cnt);
+				if (cudaStreamSynchronize(compute_stream) != cudaSuccess)
+					return false;
+			}
 		}
 
 		// Compute FP64 mean & std of d_Isum (d_aux_real)
 		const int nblocks = static_cast<int>(std::min<size_t>(256, (raw_elems + 255) / 256));
-		k_reduceStatsBlockFP64<<<nblocks, 256, 0, stream>>>(d_aux_real, d_block_stats, raw_elems);
+		k_reduceStatsBlockFP64<<<nblocks, 256, 0, compute_stream>>>(d_aux_real, d_block_stats, raw_elems);
 		std::vector<BlockStatsFP64> h_st(nblocks);
 		if (cudaMemcpyAsync(h_st.data(), d_block_stats, nblocks * sizeof(BlockStatsFP64),
-		                    cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+		                    cudaMemcpyDeviceToHost, compute_stream) != cudaSuccess)
 			return false;
-		if (cudaStreamSynchronize(stream) != cudaSuccess)
+		if (!syncPipeHostAndDevice(use_pipe))
 			return false;
 
 		double sm = 0.0;
 		for (int i = 0; i < nblocks; i++) sm += h_st[i].sum;
 		const double mean = sm / static_cast<double>(raw_elems);
 
-		k_reduceVarIsumBlockFP64<<<nblocks, 256, 0, stream>>>(d_aux_real, mean, d_block_var, raw_elems);
+		k_reduceVarIsumBlockFP64<<<nblocks, 256, 0, compute_stream>>>(d_aux_real, mean, d_block_var, raw_elems);
 		std::vector<double> h_var(nblocks);
 		if (cudaMemcpyAsync(h_var.data(), d_block_var, nblocks * sizeof(double),
-		                    cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+		                    cudaMemcpyDeviceToHost, compute_stream) != cudaSuccess)
 			return false;
-		if (cudaStreamSynchronize(stream) != cudaSuccess)
+		if (cudaStreamSynchronize(compute_stream) != cudaSuccess)
 			return false;
 
 		double vsum = 0.0;
@@ -2430,58 +2790,65 @@ struct CudaMotionCorrEngine::Impl
 		if (static_bad_mask != NULL)
 		{
 			if (cudaMemcpyAsync(d_bBad, static_bad_mask, raw_elems * sizeof(unsigned char),
-			                    cudaMemcpyHostToDevice, stream) != cudaSuccess)
+			                    cudaMemcpyHostToDevice, compute_stream) != cudaSuccess)
 				return false;
 		}
 		else
 		{
-			if (cudaMemsetAsync(d_bBad, 0, raw_elems * sizeof(unsigned char), stream) != cudaSuccess)
+			if (cudaMemsetAsync(d_bBad, 0, raw_elems * sizeof(unsigned char), compute_stream) != cudaSuccess)
 				return false;
 		}
 
 		// Collect bad pixels (grow buffer once if overflow occurs)
 		if (!ensureBadBuffers(65536, 65536))
 			return false;
-		if (cudaMemsetAsync(d_bad_count, 0, sizeof(unsigned int), stream) != cudaSuccess)
+		if (cudaMemsetAsync(d_bad_count, 0, sizeof(unsigned int), compute_stream) != cudaSuccess)
 			return false;
 
-		k_detectHotAndCollectBad<<<static_cast<unsigned int>((raw_elems + 255) / 256), 256, 0, stream>>>(
+		k_detectHotAndCollectBad<<<static_cast<unsigned int>((raw_elems + 255) / 256), 256, 0, compute_stream>>>(
 			d_aux_real, d_bBad, threshold, d_bad_idx, d_bad_tag, d_bad_count,
 			static_cast<unsigned int>(bad_cap), raw_elems);
 		unsigned int total_bad = 0;
-		if (cudaMemcpyAsync(&total_bad, d_bad_count, sizeof(unsigned int), cudaMemcpyDeviceToHost, stream) != cudaSuccess)
+		if (cudaMemcpyAsync(&total_bad, d_bad_count, sizeof(unsigned int), cudaMemcpyDeviceToHost, compute_stream) != cudaSuccess)
 			return false;
-		if (cudaStreamSynchronize(stream) != cudaSuccess)
+		if (cudaStreamSynchronize(compute_stream) != cudaSuccess)
 			return false;
 
 		if (total_bad > static_cast<unsigned int>(bad_cap))
 		{
 			if (!ensureBadBuffers(total_bad, static_cast<size_t>(B) * total_bad))
 				return false;
-			// Re-init d_bBad from static mask and re-collect
 			if (static_bad_mask != NULL)
-				cudaMemcpyAsync(d_bBad, static_bad_mask, raw_elems, cudaMemcpyHostToDevice, stream);
+				cudaMemcpyAsync(d_bBad, static_bad_mask, raw_elems, cudaMemcpyHostToDevice, compute_stream);
 			else
-				cudaMemsetAsync(d_bBad, 0, raw_elems, stream);
-			cudaMemsetAsync(d_bad_count, 0, sizeof(unsigned int), stream);
-			k_detectHotAndCollectBad<<<static_cast<unsigned int>((raw_elems + 255) / 256), 256, 0, stream>>>(
+				cudaMemsetAsync(d_bBad, 0, raw_elems, compute_stream);
+			cudaMemsetAsync(d_bad_count, 0, sizeof(unsigned int), compute_stream);
+			k_detectHotAndCollectBad<<<static_cast<unsigned int>((raw_elems + 255) / 256), 256, 0, compute_stream>>>(
 				d_aux_real, d_bBad, threshold, d_bad_idx, d_bad_tag, d_bad_count,
 				static_cast<unsigned int>(bad_cap), raw_elems);
-			if (cudaStreamSynchronize(stream) != cudaSuccess)
+			if (cudaStreamSynchronize(compute_stream) != cudaSuccess)
 				return false;
 		}
 
 		if (total_bad == 0)
+		{
+			if (!cfg.replay_last_pass1_rng)
+			{
+				saved_pass1_n_bad = 0;
+				saved_pass1_pick.clear();
+				saved_pass1_gaus.clear();
+			}
 			return true;
+		}
 
 		if (!ensureBadBuffers(total_bad, static_cast<size_t>(B) * total_bad))
 			return false;
 
 		std::vector<uint32_t> h_idx(total_bad);
 		std::vector<unsigned char> h_tag(total_bad);
-		if (cudaMemcpyAsync(h_idx.data(), d_bad_idx, total_bad * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-		    cudaMemcpyAsync(h_tag.data(), d_bad_tag, total_bad * sizeof(unsigned char), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-		    cudaStreamSynchronize(stream) != cudaSuccess)
+		if (cudaMemcpyAsync(h_idx.data(), d_bad_idx, total_bad * sizeof(uint32_t), cudaMemcpyDeviceToHost, compute_stream) != cudaSuccess ||
+		    cudaMemcpyAsync(h_tag.data(), d_bad_tag, total_bad * sizeof(unsigned char), cudaMemcpyDeviceToHost, compute_stream) != cudaSuccess ||
+		    cudaStreamSynchronize(compute_stream) != cudaSuccess)
 			return false;
 
 		// Sort into EXACT row-major order (idx ascending)!
@@ -2504,42 +2871,61 @@ struct CudaMotionCorrEngine::Impl
 		}
 
 		// Upload sorted d_bad_idx and count valid neighbors per bad pixel on GPU
-		if (cudaMemcpyAsync(d_bad_idx, h_idx.data(), total_bad * sizeof(uint32_t), cudaMemcpyHostToDevice, stream) != cudaSuccess)
+		if (cudaMemcpyAsync(d_bad_idx, h_idx.data(), total_bad * sizeof(uint32_t), cudaMemcpyHostToDevice, compute_stream) != cudaSuccess)
 			return false;
 		const int d_max = cfg.is_eer ? 4 : 2;
-		k_countBadNeighbors<<<static_cast<unsigned int>((total_bad + 255) / 256), 256, 0, stream>>>(
+		k_countBadNeighbors<<<static_cast<unsigned int>((total_bad + 255) / 256), 256, 0, compute_stream>>>(
 			d_bBad, d_bad_idx, d_bad_nok, static_cast<int>(total_bad), nx_raw, ny_raw, d_max);
 
 		std::vector<int> h_nok(total_bad);
-		if (cudaMemcpyAsync(h_nok.data(), d_bad_nok, total_bad * sizeof(int), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
-		    cudaStreamSynchronize(stream) != cudaSuccess)
+		if (cudaMemcpyAsync(h_nok.data(), d_bad_nok, total_bad * sizeof(int), cudaMemcpyDeviceToHost, compute_stream) != cudaSuccess ||
+		    cudaStreamSynchronize(compute_stream) != cudaSuccess)
 			return false;
 
-		// Deterministic serial host RNG pre-draw in EXACT stock order: (i, j) outer, iframe inner!
-		const double frame_mean = mean / static_cast<double>(n_frames);
-		const double frame_std = stdev / static_cast<double>(n_frames);
-		const int NUM_MIN_OK = 6;
-		h_pick_all.assign(static_cast<size_t>(n_frames) * static_cast<size_t>(total_bad), 255u);
-		h_gaus_all.assign(static_cast<size_t>(n_frames) * static_cast<size_t>(total_bad), 0.0f);
-
-		for (unsigned int k = 0; k < total_bad; k++)
+		if (cfg.replay_last_pass1_rng)
 		{
-			const int nok = h_nok[k];
-			if (nok > NUM_MIN_OK)
+			const size_t expected = static_cast<size_t>(n_frames) * static_cast<size_t>(total_bad);
+			if (saved_pass1_n_bad != static_cast<int>(total_bad) ||
+			    saved_pass1_pick.size() != expected || saved_pass1_gaus.size() != expected)
+				return false;
+			h_pick_all = saved_pass1_pick;
+			h_gaus_all = saved_pass1_gaus;
+		}
+		else
+		{
+			// Deterministic serial host RNG pre-draw in EXACT stock order: (i, j) outer, iframe inner!
+			const double frame_mean = mean / static_cast<double>(n_frames);
+			const double frame_std = stdev / static_cast<double>(n_frames);
+			const int NUM_MIN_OK = 6;
+			h_pick_all.assign(static_cast<size_t>(n_frames) * static_cast<size_t>(total_bad), 255u);
+			h_gaus_all.assign(static_cast<size_t>(n_frames) * static_cast<size_t>(total_bad), 0.0f);
+
+			for (unsigned int k = 0; k < total_bad; k++)
 			{
-				for (int f = 0; f < n_frames; f++)
+				const int nok = h_nok[k];
+				if (nok > NUM_MIN_OK)
 				{
-					h_pick_all[static_cast<size_t>(f) * static_cast<size_t>(total_bad) + k] =
-						static_cast<uint8_t>(std::rand() % nok);
+					for (int f = 0; f < n_frames; f++)
+					{
+						h_pick_all[static_cast<size_t>(f) * static_cast<size_t>(total_bad) + k] =
+							static_cast<uint8_t>(std::rand() % nok);
+					}
+				}
+				else
+				{
+					for (int f = 0; f < n_frames; f++)
+					{
+						h_gaus_all[static_cast<size_t>(f) * static_cast<size_t>(total_bad) + k] =
+							rnd_gaus(static_cast<float>(frame_mean), static_cast<float>(frame_std));
+					}
 				}
 			}
-			else
+
+			if (cfg.gpu_pipe_mode > 0)
 			{
-				for (int f = 0; f < n_frames; f++)
-				{
-					h_gaus_all[static_cast<size_t>(f) * static_cast<size_t>(total_bad) + k] =
-						rnd_gaus(static_cast<float>(frame_mean), static_cast<float>(frame_std));
-				}
+				saved_pass1_n_bad = static_cast<int>(total_bad);
+				saved_pass1_pick = h_pick_all;
+				saved_pass1_gaus = h_gaus_all;
 			}
 		}
 
@@ -2547,12 +2933,16 @@ struct CudaMotionCorrEngine::Impl
 		return cudaGetLastError() == cudaSuccess;
 	}
 
-	// Helper: load frames [f0..f0+cnt-1] into d_Ibuf, apply optional GPU hot-pixel repair,
+	// Helper: load frames [f0..f0+cnt-1] into d_Ibuf[ibuf_idx], apply optional GPU hot-pixel repair,
 	// run R2C + scaling + optional early_binning crop into d_Fdst (size cnt * ny * nfx).
+	// When use_pipe == true, overlaps host staging + copy_stream H2D + compute_stream R2C via events!
 	bool ingestBatchToFourier(
 		const CudaMotionCorrConfig &cfg,
 		int f0,
 		int cnt,
+		int batch_idx,
+		bool use_pipe,
+		bool record_r2c_done_here,
 		const float * const *host_repaired_frames,
 		const CudaMotionCorrFrameReader &frame_reader,
 		int n_all_bad,
@@ -2563,62 +2953,103 @@ struct CudaMotionCorrEngine::Impl
 		const size_t raw_elems = static_cast<size_t>(nx_raw) * static_cast<size_t>(ny_raw);
 		const int nfx_raw = nx_raw / 2 + 1;
 		const int nfx = nx / 2 + 1;
+		const int slot = use_pipe ? (batch_idx & 1) : 0;
+		const int ibuf_idx = ibufIdxFor(batch_idx, use_pipe);
+		float *dst_stage = h_stage[slot];
+		float *d_ibuf_cur = d_Ibuf[ibuf_idx];
+
+		// Wait ONLY for the previous H2D copy reading h_stage[slot] (NOT full compute_stream sync!)
+		if (use_pipe && h2d_inflight[slot])
+		{
+			if (cudaEventSynchronize(h2d_done[slot]) != cudaSuccess)
+				return false;
+			h2d_inflight[slot] = false;
+		}
 
 		if (host_repaired_frames != NULL)
 		{
-			for (int b = 0; b < cnt; b++)
-				std::memcpy(h_stage + static_cast<size_t>(b) * raw_elems,
-				            host_repaired_frames[f0 + b], raw_elems * sizeof(float));
+			copyHostFramesToStage(host_repaired_frames, f0, cnt, raw_elems,
+			                      dst_stage, cfg.n_host_threads, use_pipe);
 		}
 		else
 		{
 			std::vector<float*> ptrs(cnt);
 			for (int b = 0; b < cnt; b++)
-				ptrs[b] = h_stage + static_cast<size_t>(b) * raw_elems;
+				ptrs[b] = dst_stage + static_cast<size_t>(b) * raw_elems;
 			frame_reader(f0, cnt, ptrs.data());
 		}
 
-		if (cudaMemcpyAsync(d_Ibuf, h_stage, static_cast<size_t>(cnt) * raw_elems * sizeof(float),
-		                    cudaMemcpyHostToDevice, stream) != cudaSuccess)
-			return false;
+		if (use_pipe)
+		{
+			if (ibuf_inflight[ibuf_idx])
+			{
+				if (cudaStreamWaitEvent(copy_stream, r2c_done[ibuf_idx], 0) != cudaSuccess)
+					return false;
+				ibuf_inflight[ibuf_idx] = false;
+			}
+			if (cudaMemcpyAsync(d_ibuf_cur, dst_stage, static_cast<size_t>(cnt) * raw_elems * sizeof(float),
+			                    cudaMemcpyHostToDevice, copy_stream) != cudaSuccess ||
+			    cudaEventRecord(h2d_done[slot], copy_stream) != cudaSuccess)
+				return false;
+			h2d_inflight[slot] = true;
+
+			if (cudaStreamWaitEvent(compute_stream, h2d_done[slot], 0) != cudaSuccess)
+				return false;
+		}
+		else
+		{
+			if (cudaMemcpyAsync(d_ibuf_cur, dst_stage, static_cast<size_t>(cnt) * raw_elems * sizeof(float),
+			                    cudaMemcpyHostToDevice, compute_stream) != cudaSuccess)
+				return false;
+		}
 
 		if (host_repaired_frames == NULL && n_all_bad > 0)
 		{
 			const size_t off = static_cast<size_t>(f0) * static_cast<size_t>(n_all_bad);
 			const size_t nbytes_p = static_cast<size_t>(cnt) * static_cast<size_t>(n_all_bad);
 			if (cudaMemcpyAsync(d_pick, h_pick_all.data() + off, nbytes_p * sizeof(uint8_t),
-			                    cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+			                    cudaMemcpyHostToDevice, compute_stream) != cudaSuccess ||
 			    cudaMemcpyAsync(d_gaus, h_gaus_all.data() + off, nbytes_p * sizeof(float),
-			                    cudaMemcpyHostToDevice, stream) != cudaSuccess)
+			                    cudaMemcpyHostToDevice, compute_stream) != cudaSuccess)
 				return false;
 			const int d_max = cfg.is_eer ? 4 : 2;
 			dim3 gr(static_cast<unsigned int>((n_all_bad + 255) / 256), cnt);
-			k_repairHotPixelsBatch<<<gr, 256, 0, stream>>>(
-				d_Ibuf, d_bBad, d_bad_idx, d_pick, d_gaus,
+			k_repairHotPixelsBatch<<<gr, 256, 0, compute_stream>>>(
+				d_ibuf_cur, d_bBad, d_bad_idx, d_pick, d_gaus,
 				n_all_bad, cnt, nx_raw, ny_raw, d_max);
 		}
 
 		const float scale = static_cast<float>(raw_elems);
 		if (early_binning)
 		{
-			if (!execRawR2C(cnt, d_Fbuf))
+			if (!execRawR2C(cnt, d_ibuf_cur, d_Fbuf))
 				return false;
 			const size_t work_plane = static_cast<size_t>(ny) * static_cast<size_t>(nfx);
 			dim3 gc(static_cast<unsigned int>((work_plane + 255) / 256), cnt);
-			k_scaleAndCropR2C<<<gc, 256, 0, stream>>>(
+			k_scaleAndCropR2C<<<gc, 256, 0, compute_stream>>>(
 				d_Fbuf, d_Fdst, ny_raw, nfx_raw, ny, nfx, scale, cnt);
 		}
 		else
 		{
-			if (!execRawR2C(cnt, d_Fdst))
+			if (!execRawR2C(cnt, d_ibuf_cur, d_Fdst))
 				return false;
 			const size_t total_comp = static_cast<size_t>(cnt) * static_cast<size_t>(ny) * static_cast<size_t>(nfx);
-			k_scaleR2CInPlace<<<static_cast<unsigned int>((total_comp + 255) / 256), 256, 0, stream>>>(
+			k_scaleR2CInPlace<<<static_cast<unsigned int>((total_comp + 255) / 256), 256, 0, compute_stream>>>(
 				d_Fdst, total_comp, scale);
 		}
 
-		// Sync before next host overwrite of h_stage
-		return cudaStreamSynchronize(stream) == cudaSuccess;
+		if (use_pipe)
+		{
+			if (record_r2c_done_here)
+			{
+				if (!markIbufComputeDone(ibuf_idx, true))
+					return false;
+			}
+			return cudaGetLastError() == cudaSuccess;
+		}
+
+		// Sync mode (RELION_MC_GPU_PIPE=0): sync before next host overwrite of h_stage[0]
+		return cudaStreamSynchronize(compute_stream) == cudaSuccess;
 	}
 
 	// Build & upload per-frame FP64 polynomial warp coefficients
@@ -2645,7 +3076,7 @@ struct CudaMotionCorrEngine::Impl
 			c.yC5 = coeffY[15] * z + coeffY[16] * z2 + coeffY[17] * z3;
 		}
 		return cudaMemcpyAsync(d_poly, h_poly.data(), static_cast<size_t>(n_frames) * sizeof(PolyFrameCoeffs),
-		                       cudaMemcpyHostToDevice, stream) == cudaSuccess;
+		                       cudaMemcpyHostToDevice, compute_stream) == cudaSuccess;
 	}
 
 	bool checkUniformDose(const std::vector<double> &doses, double &d0, double &dd) const
@@ -2663,24 +3094,75 @@ struct CudaMotionCorrEngine::Impl
 		return true;
 	}
 
-	// Extract all patches from current group real-space sum d_aux_real into d_Fccf_pool
-	bool extractPatchesForGroup(int igroup)
+	// Extract all patches from current group real-space sum d_aux_real into d_Fccf_pool.
+	// When use_batched == true, groups patches sharing identical (pny, pnx) and executes
+	// math-preserving batched cufftExecR2C (exact stock dimensions, zero FFT padding!).
+	bool extractPatchesForGroup(int igroup, bool use_batched)
 	{
-		for (const auto &ps : patches)
+		if (!use_batched)
 		{
-			const size_t p_real = static_cast<size_t>(ps.pnx) * static_cast<size_t>(ps.pny);
-			k_clipPatch2D<<<static_cast<unsigned int>((p_real + 255) / 256), 256, 0, stream>>>(
-				d_aux_real, d_patch_real, nx, ps.x_start, ps.y_start, ps.pnx, ps.pny);
+			for (const auto &ps : patches)
+			{
+				const size_t p_real = static_cast<size_t>(ps.pnx) * static_cast<size_t>(ps.pny);
+				k_clipPatch2D<<<static_cast<unsigned int>((p_real + 255) / 256), 256, 0, compute_stream>>>(
+					d_aux_real, d_patch_real, nx, ps.x_start, ps.y_start, ps.pnx, ps.pny);
 
-			const PatchPlanSet &pset = patch_plans.at({ps.pny, ps.pnx});
-			if (cufftExecR2C(pset.r2c, d_patch_real, d_patch_fft) != CUFFT_SUCCESS)
-				return false;
+				const PatchPlanSet &pset = patch_plans.at({ps.pny, ps.pnx});
+				if (cufftExecR2C(pset.r2c_1, d_patch_real, d_patch_fft) != CUFFT_SUCCESS)
+					return false;
 
-			const size_t p_ccf_plane = static_cast<size_t>(ps.ccf_nfx) * static_cast<size_t>(ps.ccf_nfy);
-			cufftComplex *d_dst = d_Fccf_pool + ps.ccf_offset_elems + static_cast<size_t>(igroup) * p_ccf_plane;
+				const size_t p_ccf_plane = static_cast<size_t>(ps.ccf_nfx) * static_cast<size_t>(ps.ccf_nfy);
+				cufftComplex *d_dst = d_Fccf_pool + ps.ccf_offset_elems + static_cast<size_t>(igroup) * p_ccf_plane;
+				const float scale = static_cast<float>(p_real);
+				k_scaleAndExtractPatchCcf<<<static_cast<unsigned int>((p_ccf_plane + 255) / 256), 256, 0, compute_stream>>>(
+					d_patch_fft, d_dst, ps.pny, ps.pnx / 2 + 1, ps.ccf_nfy, ps.ccf_nfx, scale);
+			}
+			return cudaGetLastError() == cudaSuccess;
+		}
+
+		for (const auto &grp : patch_batch_groups)
+		{
+			const PatchPlanSet &pset = patch_plans.at({grp.pny, grp.pnx});
+			const int total_p = static_cast<int>(grp.patch_indices.size());
+			const int step = std::max(1, pset.r2c_B);
+			const size_t p_real = static_cast<size_t>(grp.pnx) * static_cast<size_t>(grp.pny);
+			const int p_nfx = grp.pnx / 2 + 1;
+			const size_t p_fft_plane = static_cast<size_t>(grp.pny) * static_cast<size_t>(p_nfx);
+			const size_t p_ccf_plane = static_cast<size_t>(grp.ccf_nfx) * static_cast<size_t>(grp.ccf_nfy);
 			const float scale = static_cast<float>(p_real);
-			k_scaleAndExtractPatchCcf<<<static_cast<unsigned int>((p_ccf_plane + 255) / 256), 256, 0, stream>>>(
-				d_patch_fft, d_dst, ps.pny, ps.pnx / 2 + 1, ps.ccf_nfy, ps.ccf_nfx, scale);
+
+			for (int p0 = 0; p0 < total_p; p0 += step)
+			{
+				const int cur = std::min(step, total_p - p0);
+				const size_t meta_off = grp.dev_offset + static_cast<size_t>(p0);
+
+				dim3 gclip(static_cast<unsigned int>((p_real + 255) / 256), cur);
+				k_clipPatchBatch2D<<<gclip, 256, 0, compute_stream>>>(
+					d_aux_real, d_patch_real, nx,
+					d_patch_xy + meta_off * 2, grp.pnx, grp.pny, cur);
+
+				if (cur == pset.r2c_B && pset.r2c_batch != 0)
+				{
+					if (cufftExecR2C(pset.r2c_batch, d_patch_real, d_patch_fft) != CUFFT_SUCCESS)
+						return false;
+				}
+				else
+				{
+					for (int b = 0; b < cur; b++)
+					{
+						if (cufftExecR2C(pset.r2c_1,
+						                 d_patch_real + static_cast<size_t>(b) * p_real,
+						                 d_patch_fft + static_cast<size_t>(b) * p_fft_plane) != CUFFT_SUCCESS)
+							return false;
+					}
+				}
+
+				dim3 gext(static_cast<unsigned int>((p_ccf_plane + 255) / 256), cur);
+				k_scaleAndExtractPatchCcfBatch<<<gext, 256, 0, compute_stream>>>(
+					d_patch_fft, d_Fccf_pool,
+					d_patch_ccf_off + meta_off,
+					igroup, grp.pny, p_nfx, grp.ccf_nfy, grp.ccf_nfx, scale, cur);
+			}
 		}
 		return cudaGetLastError() == cudaSuccess;
 	}
@@ -2745,10 +3227,15 @@ struct CudaMotionCorrEngine::Impl
 		CudaMotionCorrResult &out,
 		std::string &fail_reason)
 	{
+		const bool use_pipe = (cfg.gpu_pipe_mode > 0) && pipe_allocated;
+		const bool use_batched_patches = use_pipe && !patch_batch_groups.empty();
 		const int nfx = nx / 2 + 1;
 		const size_t work_real = static_cast<size_t>(nx) * static_cast<size_t>(ny);
 		const size_t work_comp = static_cast<size_t>(nfx) * static_cast<size_t>(ny);
 		const double scaled_B = cfg.bfactor / (cfg.prescaling * cfg.prescaling);
+
+		h2d_inflight[0] = h2d_inflight[1] = false;
+		ibuf_inflight[0] = ibuf_inflight[1] = false;
 
 		// Optional GPU Pass 1 hot-pixel detection (when host didn't already repair frames)
 		int n_all_bad = 0;
@@ -2756,19 +3243,21 @@ struct CudaMotionCorrEngine::Impl
 		std::vector<float> h_gaus_all;
 		if (host_repaired_frames == NULL && !cfg.skip_defect)
 		{
-			if (!runGpuPass1HotPixels(cfg, frame_reader, static_bad_mask, out, n_all_bad, h_pick_all, h_gaus_all))
+			if (!runGpuPass1HotPixels(cfg, use_pipe, frame_reader, static_bad_mask, out, n_all_bad, h_pick_all, h_gaus_all))
 			{
 				fail_reason = "Tier 1 Pass 1 hot-pixel detection failed";
 				return false;
 			}
 		}
 
-		// Step 1: Ingest frames in chunks B -> d_Fframes
-		for (int f0 = 0; f0 < n_frames; f0 += B)
+		// Step 1: Ingest frames in chunks B -> d_Fframes (double-buffered H2D/R2C overlap when use_pipe!)
+		int batch_idx = 0;
+		for (int f0 = 0; f0 < n_frames; f0 += B, batch_idx++)
 		{
 			const int cnt = std::min(B, n_frames - f0);
 			cufftComplex *d_dst = d_Fframes + static_cast<size_t>(f0) * work_comp;
-			if (!ingestBatchToFourier(cfg, f0, cnt, host_repaired_frames, frame_reader,
+			if (!ingestBatchToFourier(cfg, f0, cnt, batch_idx, use_pipe, /*record_r2c_done_here=*/true,
+			                          host_repaired_frames, frame_reader,
 			                          n_all_bad, h_pick_all, h_gaus_all, d_dst))
 			{
 				fail_reason = "Tier 1 ingestBatchToFourier failed";
@@ -2779,12 +3268,12 @@ struct CudaMotionCorrEngine::Impl
 		// Step 2: Power spectrum on UNSHIFTED d_Fframes
 		if (cfg.grouping_for_ps > 0)
 		{
-			if (cudaMemsetAsync(d_aux_real, 0, work_real * sizeof(float), stream) != cudaSuccess)
+			if (cudaMemsetAsync(d_aux_real, 0, work_real * sizeof(float), compute_stream) != cudaSuccess)
 				return false;
 			for (int f0 = 0; f0 < n_frames; f0 += cfg.grouping_for_ps)
 			{
 				const int glen = std::min(cfg.grouping_for_ps, n_frames - f0);
-				k_accumPsFromFrames<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, stream>>>(
+				k_accumPsFromFrames<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, compute_stream>>>(
 					d_Fframes + static_cast<size_t>(f0) * work_comp,
 					d_aux_real, nx, ny, nfx, glen);
 			}
@@ -2801,7 +3290,7 @@ struct CudaMotionCorrEngine::Impl
 		{
 			const int cnt = std::min(B, n_frames - f0);
 			dim3 ge(static_cast<unsigned int>((g_ccf_plane + 255) / 256), cnt);
-			k_extractCcfSubcube<<<ge, 256, 0, stream>>>(
+			k_extractCcfSubcube<<<ge, 256, 0, compute_stream>>>(
 				d_Fframes + static_cast<size_t>(f0) * work_comp,
 				d_Fccf_pool + static_cast<size_t>(f0) * g_ccf_plane,
 				ny, nfx, global_ccf.ccf_nfy, global_ccf.ccf_nfx, cnt);
@@ -2833,14 +3322,14 @@ struct CudaMotionCorrEngine::Impl
 			}
 		}
 
-		// Step 4: Local patch alignment (chunked C2R into d_Ibuf -> group sum d_aux_real -> patches)
+		// Step 4: Local patch alignment (chunked C2R into d_Ibuf[0] -> group sum d_aux_real -> patches)
 		bool has_poly = false;
 		double coeffX[18] = {0}, coeffY[18] = {0};
 		if (cfg.do_local)
 		{
 			for (int igroup = 0; igroup < cfg.n_groups; igroup++)
 			{
-				if (cudaMemsetAsync(d_aux_real, 0, work_real * sizeof(float), stream) != cudaSuccess)
+				if (cudaMemsetAsync(d_aux_real, 0, work_real * sizeof(float), compute_stream) != cudaSuccess)
 					return false;
 				const int g0 = cfg.group_start[igroup];
 				const int g_end = g0 + cfg.group_size[igroup];
@@ -2849,17 +3338,17 @@ struct CudaMotionCorrEngine::Impl
 					const int cnt = std::min(B, g_end - f);
 					if (cudaMemcpyAsync(d_Fbuf, d_Fframes + static_cast<size_t>(f) * work_comp,
 					                    static_cast<size_t>(cnt) * work_comp * sizeof(cufftComplex),
-					                    cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+					                    cudaMemcpyDeviceToDevice, compute_stream) != cudaSuccess)
 						return false;
-					if (!execWorkC2R(cnt, d_Fbuf))
+					if (!execWorkC2R(cnt, d_Fbuf, d_Ibuf[0]))
 					{
 						fail_reason = "Tier 1 patch C2R failed";
 						return false;
 					}
-					k_accumFrames<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, stream>>>(
-						d_Ibuf, d_aux_real, work_real, cnt);
+					k_accumFrames<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, compute_stream>>>(
+						d_Ibuf[0], d_aux_real, work_real, cnt);
 				}
-				if (!extractPatchesForGroup(igroup))
+				if (!extractPatchesForGroup(igroup, use_batched_patches))
 				{
 					fail_reason = "Tier 1 extractPatchesForGroup failed";
 					return false;
@@ -2875,12 +3364,12 @@ struct CudaMotionCorrEngine::Impl
 		// Step 5: noDW output (if !do_dose_weighting || save_noDW)
 		if (!cfg.do_dose_weighting || cfg.save_noDW)
 		{
-			if (cudaMemsetAsync(d_Iref, 0, work_real * sizeof(float), stream) != cudaSuccess)
+			if (cudaMemsetAsync(d_Iref, 0, work_real * sizeof(float), compute_stream) != cudaSuccess)
 				return false;
 			if (cfg.even_odd_split)
 			{
-				if (cudaMemsetAsync(d_Iref_even, 0, work_real * sizeof(float), stream) != cudaSuccess ||
-				    cudaMemsetAsync(d_Iref_odd, 0, work_real * sizeof(float), stream) != cudaSuccess)
+				if (cudaMemsetAsync(d_Iref_even, 0, work_real * sizeof(float), compute_stream) != cudaSuccess ||
+				    cudaMemsetAsync(d_Iref_odd, 0, work_real * sizeof(float), compute_stream) != cudaSuccess)
 					return false;
 			}
 
@@ -2893,17 +3382,17 @@ struct CudaMotionCorrEngine::Impl
 					// Must preserve d_Fframes for Step 6 dose weighting
 					if (cudaMemcpyAsync(d_Fbuf, d_src_f,
 					                    static_cast<size_t>(cnt) * work_comp * sizeof(cufftComplex),
-					                    cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+					                    cudaMemcpyDeviceToDevice, compute_stream) != cudaSuccess)
 						return false;
 					d_src_f = d_Fbuf;
 				}
-				if (!execWorkC2R(cnt, d_src_f))
+				if (!execWorkC2R(cnt, d_src_f, d_Ibuf[0]))
 				{
 					fail_reason = "Tier 1 noDW C2R failed";
 					return false;
 				}
-				k_realSpaceInterpBatch<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, stream>>>(
-					d_Ibuf, d_Iref,
+				k_realSpaceInterpBatch<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, compute_stream>>>(
+					d_Ibuf[0], d_Iref,
 					cfg.even_odd_split ? d_Iref_even : NULL,
 					cfg.even_odd_split ? d_Iref_odd : NULL,
 					has_poly ? d_poly : NULL,
@@ -2933,26 +3422,26 @@ struct CudaMotionCorrEngine::Impl
 		{
 			if (cudaMemcpyAsync(d_doses, cfg.doses.data(),
 			                    static_cast<size_t>(n_frames) * sizeof(double),
-			                    cudaMemcpyHostToDevice, stream) != cudaSuccess)
+			                    cudaMemcpyHostToDevice, compute_stream) != cudaSuccess)
 				return false;
 			double d0 = 0.0, dd = 0.0;
 			const int is_unif = checkUniformDose(cfg.doses, d0, dd) ? 1 : 0;
-			k_doseWeightInPlace<<<static_cast<unsigned int>((work_comp + 255) / 256), 256, 0, stream>>>(
+			k_doseWeightInPlace<<<static_cast<unsigned int>((work_comp + 255) / 256), 256, 0, compute_stream>>>(
 				d_Fframes, d_doses, n_frames, ny, nfx, cfg.dw_angpix, is_unif, d0, dd);
 
-			if (cudaMemsetAsync(d_Iref, 0, work_real * sizeof(float), stream) != cudaSuccess)
+			if (cudaMemsetAsync(d_Iref, 0, work_real * sizeof(float), compute_stream) != cudaSuccess)
 				return false;
 			for (int f0 = 0; f0 < n_frames; f0 += B)
 			{
 				const int cnt = std::min(B, n_frames - f0);
 				// Last use of d_Fframes: destructive C2R directly!
-				if (!execWorkC2R(cnt, d_Fframes + static_cast<size_t>(f0) * work_comp))
+				if (!execWorkC2R(cnt, d_Fframes + static_cast<size_t>(f0) * work_comp, d_Ibuf[0]))
 				{
 					fail_reason = "Tier 1 DW C2R failed";
 					return false;
 				}
-				k_realSpaceInterpBatch<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, stream>>>(
-					d_Ibuf, d_Iref, NULL, NULL,
+				k_realSpaceInterpBatch<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, compute_stream>>>(
+					d_Ibuf[0], d_Iref, NULL, NULL,
 					has_poly ? d_poly : NULL,
 					f0, cnt, nx, ny, 0);
 			}
@@ -2963,6 +3452,9 @@ struct CudaMotionCorrEngine::Impl
 			}
 			out.has_DW = true;
 		}
+
+		if (!syncPipeHostAndDevice(use_pipe))
+			return false;
 
 		out.tier_used = 1;
 		return cudaGetLastError() == cudaSuccess;
@@ -2980,10 +3472,15 @@ struct CudaMotionCorrEngine::Impl
 		CudaMotionCorrResult &out,
 		std::string &fail_reason)
 	{
+		const bool use_pipe = (cfg.gpu_pipe_mode > 0) && pipe_allocated;
+		const bool use_batched_patches = use_pipe && !patch_batch_groups.empty();
 		const int nfx = nx / 2 + 1;
 		const size_t work_real = static_cast<size_t>(nx) * static_cast<size_t>(ny);
 		const size_t work_comp = static_cast<size_t>(nfx) * static_cast<size_t>(ny);
 		const double scaled_B = cfg.bfactor / (cfg.prescaling * cfg.prescaling);
+
+		h2d_inflight[0] = h2d_inflight[1] = false;
+		ibuf_inflight[0] = ibuf_inflight[1] = false;
 
 		// Pass 1: GPU Isum + hot-pixel detection (ONLY when !skip_defect and not already host-repaired)
 		int n_all_bad = 0;
@@ -2991,7 +3488,7 @@ struct CudaMotionCorrEngine::Impl
 		std::vector<float> h_gaus_all;
 		if (host_repaired_frames == NULL && !cfg.skip_defect)
 		{
-			if (!runGpuPass1HotPixels(cfg, frame_reader, static_bad_mask, out, n_all_bad, h_pick_all, h_gaus_all))
+			if (!runGpuPass1HotPixels(cfg, use_pipe, frame_reader, static_bad_mask, out, n_all_bad, h_pick_all, h_gaus_all))
 			{
 				fail_reason = "Tier 2 Pass 1 hot-pixel detection failed";
 				return false;
@@ -3001,47 +3498,38 @@ struct CudaMotionCorrEngine::Impl
 		// Pass 2: Chunked H2D -> R2C -> extract low-pass (ccf_nfy, ccf_nfx) sub-cube + accumulate PS
 		if (cfg.grouping_for_ps > 0)
 		{
-			if (cudaMemsetAsync(d_aux_real, 0, work_real * sizeof(float), stream) != cudaSuccess)
+			if (cudaMemsetAsync(d_aux_real, 0, work_real * sizeof(float), compute_stream) != cudaSuccess)
 				return false;
 			if (cfg.grouping_for_ps > 1 && d_Fbuf2 != NULL)
 			{
-				if (cudaMemsetAsync(d_Fbuf2, 0, work_comp * sizeof(cufftComplex), stream) != cudaSuccess)
+				if (cudaMemsetAsync(d_Fbuf2, 0, work_comp * sizeof(cufftComplex), compute_stream) != cudaSuccess)
 					return false;
 			}
 		}
 
 		const size_t g_ccf_plane = static_cast<size_t>(global_ccf.ccf_nfx) * static_cast<size_t>(global_ccf.ccf_nfy);
 		int ps_in_group = 0;
+		int batch_idx = 0;
 
-		for (int f0 = 0; f0 < n_frames; f0 += B)
+		for (int f0 = 0; f0 < n_frames; f0 += B, batch_idx++)
 		{
 			const int cnt = std::min(B, n_frames - f0);
-			// Note: when early_binning, ingestBatchToFourier uses d_Fbuf as raw R2C scratch, so write
-			// cropped result directly to d_Fbuf? Wait: if early_binning, d_Fbuf is BOTH raw src and dst -> race!
-			// Fix: when early_binning in Tier 2, pass d_Fbuf as src -> d_Fccf or d_Ibuf?
-			// Let's handle early_binning cleanly: d_Fbuf holds raw R2C; crop directly into d_Fccf_pool (for global CCF)
-			// and if PS is enabled, use d_Iref (Wait: d_Iref is unused in Pass 2; bytes(d_Iref) >= ny*nx*4 >= ny*nfx*8 when B=1?
-			// Check: ny*(nx/2+1)*8 = 4*ny*nx + 8*ny > 4*ny*nx by 8*ny bytes!
-			// Wait: what if early_binning && B == 1? ny = ny_raw / bin_factor <= ny_raw / 1.01, so
-			// ny * nfx * 8 <= (ny_raw * nx_raw * 4) / (bin_factor^2) * 1.01 <= raw_real * 4 = bytes(d_Iref)!!
-			// Check for bin_factor = 1.5: 1 / 2.25 = 0.44x of raw_real * 4! Even for bin_factor = 1.1: 1/1.21 = 0.83x < 1.0!
-			// And if !early_binning: ingestBatchToFourier scales d_Fbuf in-place (zero alias)!
-			// What if early_binning && B > 1? d_Ibuf has B * raw_real * 4 bytes, and d_Fbuf has B * raw_comp * 8 bytes.
-			// After R2C(d_Ibuf -> d_Fbuf), d_Ibuf is COMPLETELY FREE!! And for early_binning (bin_factor >= 1.01):
-			// ny * (nx/2+1) * 8 <= raw_real * 4 (wait: check bin_factor = 1.02: 1/(1.02^2) = 0.961 < 1.0!).
-			// Let's verify: if early_binning, bin_factor >= 1.01 (motioncorr_runner.cpp:137 checks fabs(bin_factor - 1) >= 0.01!).
-			// Even safer: if bin_factor < 1.05, ny*nfx*8 could exceed raw_real*4 slightly, so check exact byte capacity:
-			// d_Fbuf has B * raw_comp * 8; raw_comp > work_comp, so for cnt frames, can we just use d_Ibuf if
-			// cnt * work_comp * 8 <= B * max_real * 4, else crop one frame at a time or allocate d_Fbuf2!
+			const int ibuf_idx = ibufIdxFor(batch_idx, use_pipe);
 			cufftComplex *d_Fwork = d_Fbuf;
+			bool fwork_uses_ibuf = false;
 			if (early_binning)
 			{
 				const size_t need_b = static_cast<size_t>(cnt) * work_comp * sizeof(cufftComplex);
 				const size_t ibuf_b = static_cast<size_t>(B) * std::max(static_cast<size_t>(nx_raw) * ny_raw, work_real) * sizeof(float);
 				if (need_b <= ibuf_b)
-					d_Fwork = reinterpret_cast<cufftComplex*>(d_Ibuf);
+				{
+					d_Fwork = reinterpret_cast<cufftComplex*>(d_Ibuf[ibuf_idx]);
+					fwork_uses_ibuf = true;
+				}
 				else if (d_Fbuf2 != NULL)
+				{
 					d_Fwork = d_Fbuf2;
+				}
 				else
 				{
 					fail_reason = "Tier 2 early_binning scratch too small for tiny bin_factor";
@@ -3049,7 +3537,8 @@ struct CudaMotionCorrEngine::Impl
 				}
 			}
 
-			if (!ingestBatchToFourier(cfg, f0, cnt, host_repaired_frames, frame_reader,
+			if (!ingestBatchToFourier(cfg, f0, cnt, batch_idx, use_pipe, /*record_r2c_done_here=*/!fwork_uses_ibuf,
+			                          host_repaired_frames, frame_reader,
 			                          n_all_bad, h_pick_all, h_gaus_all, d_Fwork))
 			{
 				fail_reason = "Tier 2 Pass 2 ingestBatchToFourier failed";
@@ -3057,7 +3546,7 @@ struct CudaMotionCorrEngine::Impl
 			}
 
 			dim3 ge(static_cast<unsigned int>((g_ccf_plane + 255) / 256), cnt);
-			k_extractCcfSubcube<<<ge, 256, 0, stream>>>(
+			k_extractCcfSubcube<<<ge, 256, 0, compute_stream>>>(
 				d_Fwork, d_Fccf_pool + static_cast<size_t>(f0) * g_ccf_plane,
 				ny, nfx, global_ccf.ccf_nfy, global_ccf.ccf_nfx, cnt);
 
@@ -3067,7 +3556,7 @@ struct CudaMotionCorrEngine::Impl
 				{
 					for (int b = 0; b < cnt; b++)
 					{
-						k_accumPsFromFrames<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, stream>>>(
+						k_accumPsFromFrames<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, compute_stream>>>(
 							d_Fwork + static_cast<size_t>(b) * work_comp,
 							d_aux_real, nx, ny, nfx, 1);
 					}
@@ -3076,23 +3565,32 @@ struct CudaMotionCorrEngine::Impl
 				{
 					for (int b = 0; b < cnt; b++)
 					{
-						k_addComplexInPlace<<<static_cast<unsigned int>((work_comp + 255) / 256), 256, 0, stream>>>(
+						k_addComplexInPlace<<<static_cast<unsigned int>((work_comp + 255) / 256), 256, 0, compute_stream>>>(
 							d_Fwork + static_cast<size_t>(b) * work_comp, d_Fbuf2, work_comp);
 						ps_in_group++;
 						const bool is_last = (f0 + b == n_frames - 1);
 						if (ps_in_group == cfg.grouping_for_ps || is_last)
 						{
-							k_accumPsFromFrames<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, stream>>>(
+							k_accumPsFromFrames<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, compute_stream>>>(
 								d_Fbuf2, d_aux_real, nx, ny, nfx, 1);
 							if (!is_last)
-								cudaMemsetAsync(d_Fbuf2, 0, work_comp * sizeof(cufftComplex), stream);
+								cudaMemsetAsync(d_Fbuf2, 0, work_comp * sizeof(cufftComplex), compute_stream);
 							ps_in_group = 0;
 						}
 					}
 				}
 			}
-			if (cudaStreamSynchronize(stream) != cudaSuccess)
-				return false;
+
+			if (use_pipe)
+			{
+				if (fwork_uses_ibuf && !markIbufComputeDone(ibuf_idx, true))
+					return false;
+			}
+			else
+			{
+				if (cudaStreamSynchronize(compute_stream) != cudaSuccess)
+					return false;
+			}
 		}
 
 		if (cfg.grouping_for_ps > 0)
@@ -3124,59 +3622,77 @@ struct CudaMotionCorrEngine::Impl
 			all_rel_xy[2 * f + 1] = -out.global_yshifts[f] / static_cast<double>(ny);
 		}
 
-		// Helper for Tier 2: ingest [f0..f0+cnt-1] into d_Fbuf (with early_binning safely handled) and apply global shift
-		auto ingestAndShiftToFbuf = [&](int f0, int cnt) -> bool {
+		// Helper for Tier 2: ingest [f0..f0+cnt-1] into d_Fbuf (with early_binning safely handled) and apply global shift.
+		// Caller records r2c_done[ibuf_idx] AFTER its subsequent C2R + accum/interp on d_Ibuf[ibuf_idx]!
+		auto ingestAndShiftToFbuf = [&](int f0, int cnt, int b_idx) -> bool {
+			const int ibuf_idx = ibufIdxFor(b_idx, use_pipe);
 			if (early_binning)
 			{
 				const size_t need_b = static_cast<size_t>(cnt) * work_comp * sizeof(cufftComplex);
 				const size_t ibuf_b = static_cast<size_t>(B) * std::max(static_cast<size_t>(nx_raw) * ny_raw, work_real) * sizeof(float);
 				if (need_b > ibuf_b) return false;
-				cufftComplex *d_tmp = reinterpret_cast<cufftComplex*>(d_Ibuf);
-				if (!ingestBatchToFourier(cfg, f0, cnt, host_repaired_frames, frame_reader,
+				cufftComplex *d_tmp = reinterpret_cast<cufftComplex*>(d_Ibuf[ibuf_idx]);
+				if (!ingestBatchToFourier(cfg, f0, cnt, b_idx, use_pipe, /*record_r2c_done_here=*/false,
+				                          host_repaired_frames, frame_reader,
 				                          n_all_bad, h_pick_all, h_gaus_all, d_tmp))
 					return false;
-				if (cudaMemcpyAsync(d_Fbuf, d_tmp, need_b, cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+				if (cudaMemcpyAsync(d_Fbuf, d_tmp, need_b, cudaMemcpyDeviceToDevice, compute_stream) != cudaSuccess)
 					return false;
 			}
 			else
 			{
-				if (!ingestBatchToFourier(cfg, f0, cnt, host_repaired_frames, frame_reader,
+				if (!ingestBatchToFourier(cfg, f0, cnt, b_idx, use_pipe, /*record_r2c_done_here=*/false,
+				                          host_repaired_frames, frame_reader,
 				                          n_all_bad, h_pick_all, h_gaus_all, d_Fbuf))
 					return false;
 			}
 			return applyFourierShiftRange(d_Fbuf, ny, nfx, all_rel_xy.data() + static_cast<size_t>(f0) * 2, cnt);
 		};
 
+		// Guard d_Ibuf[0] against any preceding compute_stream work (e.g. PS) before Pass 3/4 copy_stream writes
+		if (use_pipe && !markIbufComputeDone(0, true))
+			return false;
+
 		// Pass 3: Local patch alignment (only if do_local)
 		bool has_poly = false;
 		double coeffX[18] = {0}, coeffY[18] = {0};
 		if (cfg.do_local)
 		{
+			int pass3_batch = 0;
 			for (int igroup = 0; igroup < cfg.n_groups; igroup++)
 			{
-				if (cudaMemsetAsync(d_aux_real, 0, work_real * sizeof(float), stream) != cudaSuccess)
+				if (cudaMemsetAsync(d_aux_real, 0, work_real * sizeof(float), compute_stream) != cudaSuccess)
 					return false;
 				const int g0 = cfg.group_start[igroup];
 				const int g_end = g0 + cfg.group_size[igroup];
-				for (int f = g0; f < g_end; f += B)
+				for (int f = g0; f < g_end; f += B, pass3_batch++)
 				{
 					const int cnt = std::min(B, g_end - f);
-					if (!ingestAndShiftToFbuf(f, cnt))
+					const int ibuf_idx = ibufIdxFor(pass3_batch, use_pipe);
+					if (!ingestAndShiftToFbuf(f, cnt, pass3_batch))
 					{
 						fail_reason = "Tier 2 Pass 3 ingest/shift failed";
 						return false;
 					}
-					if (!execWorkC2R(cnt, d_Fbuf))
+					if (!execWorkC2R(cnt, d_Fbuf, d_Ibuf[ibuf_idx]))
 					{
 						fail_reason = "Tier 2 Pass 3 C2R failed";
 						return false;
 					}
-					k_accumFrames<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, stream>>>(
-						d_Ibuf, d_aux_real, work_real, cnt);
-					if (cudaStreamSynchronize(stream) != cudaSuccess)
-						return false;
+					k_accumFrames<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, compute_stream>>>(
+						d_Ibuf[ibuf_idx], d_aux_real, work_real, cnt);
+					if (use_pipe)
+					{
+						if (!markIbufComputeDone(ibuf_idx, true))
+							return false;
+					}
+					else
+					{
+						if (cudaStreamSynchronize(compute_stream) != cudaSuccess)
+							return false;
+					}
 				}
-				if (!extractPatchesForGroup(igroup))
+				if (!extractPatchesForGroup(igroup, use_batched_patches))
 				{
 					fail_reason = "Tier 2 Pass 3 extractPatchesForGroup failed";
 					return false;
@@ -3196,21 +3712,21 @@ struct CudaMotionCorrEngine::Impl
 
 		if (want_DW)
 		{
-			if (cudaMemsetAsync(d_Iref, 0, work_real * sizeof(float), stream) != cudaSuccess)
+			if (cudaMemsetAsync(d_Iref, 0, work_real * sizeof(float), compute_stream) != cudaSuccess)
 				return false;
 			if (cudaMemcpyAsync(d_doses, cfg.doses.data(),
 			                    static_cast<size_t>(n_frames) * sizeof(double),
-			                    cudaMemcpyHostToDevice, stream) != cudaSuccess)
+			                    cudaMemcpyHostToDevice, compute_stream) != cudaSuccess)
 				return false;
 		}
 		if (want_noDW)
 		{
-			if (cudaMemsetAsync(d_noDW_target, 0, work_real * sizeof(float), stream) != cudaSuccess)
+			if (cudaMemsetAsync(d_noDW_target, 0, work_real * sizeof(float), compute_stream) != cudaSuccess)
 				return false;
 			if (cfg.even_odd_split)
 			{
-				if (cudaMemsetAsync(d_Iref_even, 0, work_real * sizeof(float), stream) != cudaSuccess ||
-				    cudaMemsetAsync(d_Iref_odd, 0, work_real * sizeof(float), stream) != cudaSuccess)
+				if (cudaMemsetAsync(d_Iref_even, 0, work_real * sizeof(float), compute_stream) != cudaSuccess ||
+				    cudaMemsetAsync(d_Iref_odd, 0, work_real * sizeof(float), compute_stream) != cudaSuccess)
 					return false;
 			}
 		}
@@ -3218,10 +3734,12 @@ struct CudaMotionCorrEngine::Impl
 		double d0 = 0.0, dd = 0.0;
 		const int is_unif = want_DW ? (checkUniformDose(cfg.doses, d0, dd) ? 1 : 0) : 0;
 
-		for (int f0 = 0; f0 < n_frames; f0 += B)
+		int pass4_batch = 0;
+		for (int f0 = 0; f0 < n_frames; f0 += B, pass4_batch++)
 		{
 			const int cnt = std::min(B, n_frames - f0);
-			if (!ingestAndShiftToFbuf(f0, cnt))
+			const int ibuf_idx = ibufIdxFor(pass4_batch, use_pipe);
+			if (!ingestAndShiftToFbuf(f0, cnt, pass4_batch))
 			{
 				fail_reason = "Tier 2 Pass 4 ingest/shift failed";
 				return false;
@@ -3234,17 +3752,17 @@ struct CudaMotionCorrEngine::Impl
 				{
 					if (cudaMemcpyAsync(d_Fbuf2, d_Fbuf,
 					                    static_cast<size_t>(cnt) * work_comp * sizeof(cufftComplex),
-					                    cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+					                    cudaMemcpyDeviceToDevice, compute_stream) != cudaSuccess)
 						return false;
 					d_src_noDW = d_Fbuf2;
 				}
-				if (!execWorkC2R(cnt, d_src_noDW))
+				if (!execWorkC2R(cnt, d_src_noDW, d_Ibuf[ibuf_idx]))
 				{
 					fail_reason = "Tier 2 Pass 4 noDW C2R failed";
 					return false;
 				}
-				k_realSpaceInterpBatch<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, stream>>>(
-					d_Ibuf, d_noDW_target,
+				k_realSpaceInterpBatch<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, compute_stream>>>(
+					d_Ibuf[ibuf_idx], d_noDW_target,
 					cfg.even_odd_split ? d_Iref_even : NULL,
 					cfg.even_odd_split ? d_Iref_odd : NULL,
 					has_poly ? d_poly : NULL,
@@ -3253,21 +3771,29 @@ struct CudaMotionCorrEngine::Impl
 
 			if (want_DW)
 			{
-				k_doseWeightBatchAnalytical<<<static_cast<unsigned int>((work_comp + 255) / 256), 256, 0, stream>>>(
+				k_doseWeightBatchAnalytical<<<static_cast<unsigned int>((work_comp + 255) / 256), 256, 0, compute_stream>>>(
 					d_Fbuf, d_doses, f0, cnt, n_frames, ny, nfx, cfg.dw_angpix, is_unif, d0, dd);
-				if (!execWorkC2R(cnt, d_Fbuf))
+				if (!execWorkC2R(cnt, d_Fbuf, d_Ibuf[ibuf_idx]))
 				{
 					fail_reason = "Tier 2 Pass 4 DW C2R failed";
 					return false;
 				}
-				k_realSpaceInterpBatch<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, stream>>>(
-					d_Ibuf, d_Iref, NULL, NULL,
+				k_realSpaceInterpBatch<<<static_cast<unsigned int>((work_real + 255) / 256), 256, 0, compute_stream>>>(
+					d_Ibuf[ibuf_idx], d_Iref, NULL, NULL,
 					has_poly ? d_poly : NULL,
 					f0, cnt, nx, ny, 0);
 			}
 
-			if (cudaStreamSynchronize(stream) != cudaSuccess)
-				return false;
+			if (use_pipe)
+			{
+				if (!markIbufComputeDone(ibuf_idx, true))
+					return false;
+			}
+			else
+			{
+				if (cudaStreamSynchronize(compute_stream) != cudaSuccess)
+					return false;
+			}
 		}
 
 		if (want_noDW)
@@ -3299,6 +3825,9 @@ struct CudaMotionCorrEngine::Impl
 			}
 			out.has_DW = true;
 		}
+
+		if (!syncPipeHostAndDevice(use_pipe))
+			return false;
 
 		out.tier_used = 2;
 		return cudaGetLastError() == cudaSuccess;

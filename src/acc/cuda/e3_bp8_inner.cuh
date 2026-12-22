@@ -27,6 +27,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include "src/acc/cuda/bp_compact.h"
 
 namespace e3inner {
 
@@ -303,7 +304,8 @@ __device__ __forceinline__ void scatterCellRouted(
 		float4 *g_inner,
 		int inR,
 		size_t inXYZ,
-		int rep_idx)
+		int rep_idx,
+		const bpcompact::BpCompactPlane * __restrict__ d_planes = nullptr)
 {
 	if (g_inner != nullptr && (base & kInnerBit))
 	{
@@ -311,10 +313,23 @@ __device__ __forceinline__ void scatterCellRouted(
 	}
 	else
 	{
-		const size_t i010 = base + mdl_x;
-		const size_t i100 = base + mdl_xy;
-		const size_t i110 = i100 + mdl_x;
-		const size_t idx[8] = { base, base + 1, i010, i010 + 1, i100, i100 + 1, i110, i110 + 1 };
+		size_t idx[8];
+		if (d_planes != nullptr)
+		{
+			int x0, y0, z0;
+			bpcompact::unpackCellKey(base, x0, y0, z0);
+			bpcompact::bpCompactCellIndices(x0, y0, z0, d_planes, idx);
+		}
+		else
+		{
+			const size_t i010 = base + mdl_x;
+			const size_t i100 = base + mdl_xy;
+			const size_t i110 = i100 + mdl_x;
+			idx[0] = base;     idx[1] = base + 1;
+			idx[2] = i010;     idx[3] = i010 + 1;
+			idx[4] = i100;     idx[5] = i100 + 1;
+			idx[6] = i110;     idx[7] = i110 + 1;
+		}
 #pragma unroll
 		for (int k = 0; k < 8; k++)
 		{
@@ -339,7 +354,8 @@ static __global__ void e3_flush_inner_to_mdl_kernel(
 		size_t mdlX,
 		size_t mdlXY,
 		int mdlInitY,
-		int mdlInitZ)
+		int mdlInitZ,
+		const bpcompact::BpCompactPlane * __restrict__ d_planes = nullptr)
 {
 	const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
 	if (idx >= inXYZ)
@@ -369,7 +385,9 @@ static __global__ void e3_flush_inner_to_mdl_kernel(
 
 	const int y_mdl = (int)iy - inR - mdlInitY;
 	const int z_mdl = (int)iz - inR - mdlInitZ;
-	const size_t dst = (size_t)z_mdl * mdlXY + (size_t)y_mdl * mdlX + ix;
+	const size_t dst = (d_planes != nullptr)
+			? bpcompact::bpCompactIndex((int)ix, y_mdl, z_mdl, d_planes)
+			: ((size_t)z_mdl * mdlXY + (size_t)y_mdl * mdlX + ix);
 
 	d_mdlReal[dst]   += sx;
 	d_mdlImag[dst]   += sy;
@@ -388,7 +406,8 @@ inline cudaError_t launchFlushInnerToMdl(
 		size_t mdlXY,
 		int mdlInitY,
 		int mdlInitZ,
-		cudaStream_t stream = 0)
+		cudaStream_t stream = 0,
+		const bpcompact::BpCompactPlane *d_planes = nullptr)
 {
 	if (d_inner == nullptr || inR <= 0 || inRep <= 0 || inXYZ == 0 ||
 	    d_mdlReal == nullptr || d_mdlImag == nullptr || d_mdlWeight == nullptr)
@@ -399,7 +418,7 @@ inline cudaError_t launchFlushInnerToMdl(
 	e3_flush_inner_to_mdl_kernel<<<grid, kBlock, 0, stream>>>(
 			d_inner, inR, inRep, inXYZ,
 			d_mdlReal, d_mdlImag, d_mdlWeight,
-			mdlX, mdlXY, mdlInitY, mdlInitZ);
+			mdlX, mdlXY, mdlInitY, mdlInitZ, d_planes);
 	return cudaGetLastError();
 }
 

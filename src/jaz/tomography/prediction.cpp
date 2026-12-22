@@ -6,6 +6,7 @@
 #include "tomolist.h"
 #include "tomogram.h"
 #include "reference_map.h"
+#include "tomo_neon_opt.h"
 
 #include <src/jaz/image/centering.h>
 #include <src/jaz/image/power_spectrum.h>
@@ -186,7 +187,8 @@ std::vector<BufferedImage<double> > Prediction::computeCroppedCCs(
 
 			if (!tomogram.isVisible(traj[f], f, s/2.0))
 			{
-				CCs[p].getSliceRef(f).fill(0.0);
+				const int sliceIdx = relion_tomo::stockBugCompat() ? f : ft;
+				CCs[p].getSliceRef(sliceIdx).fill(0.0);
 
 				continue;
 			}
@@ -232,7 +234,8 @@ std::vector<BufferedImage<double> > Prediction::computeCroppedCCs(
 			
 			/* Note: we don't use "FFT::Both" here, because the values of the CC 
 			   are already normalised in Fourier space due to whitening:		*/
-			FFT::inverseFourierTransform(ccFS_padded, ccRS_full);
+			const bool preserveInput = (relion_tomo::cpuOptMode() == 0);
+			FFT::inverseFourierTransform(ccFS_padded, ccRS_full, FFT::FwdOnly, preserveInput);
 			
 			CCs[p].copySliceFrom(ft, 
 				Centering::fftwFullToHumanFull(
@@ -346,7 +349,9 @@ std::vector<BufferedImage<double> > Prediction::computeCroppedCCs(
 	{
 		Log::endProgress();
 	}
-	
+
+	relion_tomo::checkPendingSelfCheckError();
+
 	return CCs;
 }
 

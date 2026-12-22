@@ -1,8 +1,13 @@
 #ifndef RADIAL_AVG_H
 #define RADIAL_AVG_H
 
+#include <algorithm>
+#include <cmath>
+#include <omp.h>
+#include <type_traits>
 #include <vector>
 #include <src/image.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
 #include "buffered_image.h"
 
 class RadialAvg
@@ -13,7 +18,7 @@ class RadialAvg
 		static std::vector<T> fftwHalf_2D_lin(const RawImage<T>& img, int boundary = 0);
 
 		template<typename T>
-		static std::vector<T> fftwHalf_3D_lin(const RawImage<T>& img);
+		static std::vector<T> fftwHalf_3D_lin(const RawImage<T>& img, int num_threads = 1);
 
 		template<typename T>
 		static T interpolate_FftwHalf_3D_lin(
@@ -104,7 +109,7 @@ std::vector<T> RadialAvg::fftwHalf_2D_lin(const RawImage<T>& img, int boundary)
 }
 
 template<typename T>
-std::vector<T> RadialAvg::fftwHalf_3D_lin(const RawImage<T>& img)
+std::vector<T> RadialAvg::fftwHalf_3D_lin(const RawImage<T>& img, int num_threads)
 {
 	const int wh = img.xdim;
 	const int h = img.ydim;
@@ -112,6 +117,79 @@ std::vector<T> RadialAvg::fftwHalf_3D_lin(const RawImage<T>& img)
 
 	std::vector<T> avg(wh, 0.0);
 	std::vector<double> wgh(wh, 0.0);
+
+	if (num_threads > 1 && d > 1 && !omp_in_parallel() && relion_tomo::cpuOptMode() > 0)
+	{
+		using AccT = typename std::conditional<std::is_floating_point<T>::value, double, T>::type;
+		const int nt = std::min(num_threads, d);
+		std::vector<std::vector<AccT>> local_avg(nt, std::vector<AccT>(wh, AccT(0)));
+		std::vector<std::vector<double>> local_wgh(nt, std::vector<double>(wh, 0.0));
+
+		#pragma omp parallel num_threads(nt)
+		{
+			const int tid = omp_get_thread_num();
+			std::vector<AccT>& l_avg = local_avg[tid];
+			std::vector<double>& l_wgh = local_wgh[tid];
+
+			#pragma omp for schedule(static)
+			for (int z = 0; z < d; z++)
+			{
+				const double zz = (z >= d/2)? z - d : z;
+				const double zz2 = zz * zz;
+				for (int y = 0; y < h; y++)
+				{
+					const double yy = (y >= h/2)? y - h : y;
+					const double yz2 = yy * yy + zz2;
+					for (int x = 0; x < wh; x++)
+					{
+						const double xx = x;
+						const double r = sqrt(xx * xx + yz2);
+
+						const int r0 = (int) r;
+						const int r1 = r0 + 1;
+
+						const T val = img(x,y,z);
+
+						const double w1 = r - r0;
+						const double w0 = 1.0 - w1;
+
+						if (r0 < wh)
+						{
+							l_avg[r0] += w0 * val;
+							l_wgh[r0] += w0;
+						}
+
+						if (r1 < wh)
+						{
+							l_avg[r1] += w1 * val;
+							l_wgh[r1] += w1;
+						}
+					}
+				}
+			}
+		}
+
+		std::vector<AccT> total_avg(wh, AccT(0));
+		for (int t = 0; t < nt; t++)
+		{
+			for (int i = 0; i < wh; i++)
+			{
+				total_avg[i] += local_avg[t][i];
+				wgh[i] += local_wgh[t][i];
+			}
+		}
+
+		for (int i = 0; i < wh; i++)
+		{
+			if (wgh[i] > 0.0)
+			{
+				total_avg[i] /= wgh[i];
+				avg[i] = static_cast<T>(total_avg[i]);
+			}
+		}
+
+		return avg;
+	}
 
 	for (int z = 0; z < d;  z++)
 	for (int y = 0; y < h;  y++)

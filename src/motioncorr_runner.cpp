@@ -21,10 +21,15 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <exception>
 #include <fcntl.h>
+#include <mutex>
 #include <sstream>
+#include <thread>
 #include <unistd.h>
 
 #include "src/motioncorr_runner.h"
@@ -56,7 +61,127 @@ static bool isMotionCorrEnvFlagTrue(const char *name)
 	return !(env[0] == '0' && env[1] == '\0');
 }
 
+// SPA-U3 runtime toggle: RELION_MC_GPU_PIPE=0|1|2 (default 1; forced 0 under RELION_STOCK_PARITY=1)
+static int getMcGpuPipeEnvMode()
+{
+#ifndef _CUDA_ENABLED
+	return 0;
+#else
+	if (isMotionCorrEnvFlagTrue("RELION_STOCK_PARITY"))
+		return 0;
+	const char *env = std::getenv("RELION_MC_GPU_PIPE");
+	if (env == NULL || env[0] == '\0')
+		return 1;
+	const int v = std::atoi(env);
+	if (v <= 0) return 0;
+	if (v >= 2) return 2;
+	return 1;
+#endif
+}
+
+static bool isStackUnwinding()
+{
+#if __cplusplus >= 201703L
+	return std::uncaught_exceptions() > 0;
+#else
+	return std::uncaught_exception();
+#endif
+}
+
+// Deterministic serial hot-pixel RNG repair: MUST run strictly on the main thread
+// in exact stock order ((i, j) row-major outer, iframe inner) for 100% bit-exact RNG parity!
+static void applySerialHotPixelRepair(
+	float * const *dst_ptrs,
+	const bool *bptr,
+	const std::vector<int> &all_bad_x,
+	const std::vector<int> &all_bad_y,
+	RFLOAT mean,
+	RFLOAT stdev,
+	int nx_raw,
+	int ny_raw,
+	int n_frames,
+	bool isEER)
+{
+	const size_t n_all_total = all_bad_x.size();
+	if (n_all_total == 0) return;
+
+	const RFLOAT frame_mean = mean / static_cast<RFLOAT>(n_frames);
+	const RFLOAT frame_std = stdev / static_cast<RFLOAT>(n_frames);
+	const int NUM_MIN_OK = 6;
+	const int D_MAX = isEER ? 4 : 2;
+	int nb_off[100];
+
+	for (size_t k = 0; k < n_all_total; k++)
+	{
+		const int i = all_bad_y[k];
+		const int j = all_bad_x[k];
+		int n_ok = 0;
+		for (int dy = -D_MAX; dy <= D_MAX; dy++)
+		{
+			const int y = i + dy;
+			if (y < 0 || y >= ny_raw) continue;
+			const bool *brow = bptr + static_cast<size_t>(y) * static_cast<size_t>(nx_raw);
+			for (int dx = -D_MAX; dx <= D_MAX; dx++)
+			{
+				const int x = j + dx;
+				if (x < 0 || x >= nx_raw || brow[x]) continue;
+				nb_off[n_ok++] = y * nx_raw + x;
+			}
+		}
+		const size_t pix_off = static_cast<size_t>(i) * static_cast<size_t>(nx_raw) + static_cast<size_t>(j);
+		if (n_ok > NUM_MIN_OK)
+		{
+			for (int iframe = 0; iframe < n_frames; iframe++)
+			{
+				float *fdat = dst_ptrs[iframe];
+				fdat[pix_off] = fdat[nb_off[std::rand() % n_ok]];
+			}
+		}
+		else
+		{
+			for (int iframe = 0; iframe < n_frames; iframe++)
+			{
+				dst_ptrs[iframe][pix_off] = rnd_gaus(static_cast<float>(frame_mean), static_cast<float>(frame_std));
+			}
+		}
+	}
+}
+
 #ifdef _CUDA_ENABLED
+static float halfBitsToFloat(uint16_t h)
+{
+	const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+	const uint32_t exp  = (h >> 10) & 0x1Fu;
+	const uint32_t mant = h & 0x03FFu;
+	uint32_t bits = 0;
+	if (exp == 0)
+	{
+		if (mant == 0)
+		{
+			bits = sign;
+		}
+		else
+		{
+			uint32_t m = mant;
+			int e = -14;
+			while ((m & 0x0400u) == 0) { m <<= 1; e--; }
+			m &= 0x03FFu;
+			bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
+		}
+	}
+	else if (exp == 31)
+	{
+		bits = sign | 0x7F800000u | (mant << 13);
+	}
+	else
+	{
+		bits = sign | ((exp + 112u) << 23) | (mant << 13);
+	}
+	float out = 0.0f;
+	std::memcpy(&out, &bits, sizeof(float));
+	return out;
+}
+
 static void writeMrc2DAtomically(
 	const FileName &fn_out,
 	const CudaMotionCorrOutputImage &img,
@@ -106,9 +231,870 @@ static void writeMrc2DAtomically(
 		REPORT_ERROR("writeMrc2DAtomically: rename failed on " + fn_out + ": " + std::strerror(err));
 	}
 }
+
+static void verifyGpuOutputImageParity(
+	const char *label,
+	const CudaMotionCorrOutputImage &a,
+	const CudaMotionCorrOutputImage &b,
+	double tol,
+	double &out_max_abs)
+{
+	out_max_abs = 0.0;
+	if (a.nx != b.nx || a.ny != b.ny || a.is_float16 != b.is_float16)
+		REPORT_ERROR(std::string("RELION_MC_GPU_PIPE=2 self-check failed: ") + label + " shape/format mismatch.");
+
+	auto checkStat = [&](const char *sname, double sa, double sb) {
+		if (!std::isfinite(sa) || !std::isfinite(sb) || std::fabs(sa - sb) > tol)
+		{
+			std::ostringstream oss;
+			oss << "RELION_MC_GPU_PIPE=2 self-check failed on " << label << "." << sname
+			    << ": pipe=" << sa << " sync=" << sb << " diff=" << std::fabs(sa - sb) << " > " << tol;
+			REPORT_ERROR(oss.str());
+		}
+	};
+	checkStat("min", a.stats.min_val, b.stats.min_val);
+	checkStat("max", a.stats.max_val, b.stats.max_val);
+	checkStat("avg", a.stats.avg_val, b.stats.avg_val);
+	checkStat("std", a.stats.std_val, b.stats.std_val);
+
+	if (!a.is_float16)
+	{
+		if (a.data_f32.size() != b.data_f32.size())
+			REPORT_ERROR(std::string("RELION_MC_GPU_PIPE=2 self-check failed: ") + label + " f32 size mismatch.");
+		double mx = 0.0;
+		for (size_t i = 0; i < a.data_f32.size(); i++)
+		{
+			const float va = a.data_f32[i];
+			const float vb = b.data_f32[i];
+			if (!std::isfinite(va) || !std::isfinite(vb))
+				REPORT_ERROR(std::string("RELION_MC_GPU_PIPE=2 self-check failed: non-finite pixel in ") + label);
+			const double d = std::fabs(static_cast<double>(va) - static_cast<double>(vb));
+			if (d > mx) mx = d;
+		}
+		out_max_abs = mx;
+		if (mx > tol)
+		{
+			std::ostringstream oss;
+			oss << "RELION_MC_GPU_PIPE=2 self-check failed on " << label
+			    << ": max_abs=" << mx << " > " << tol;
+			REPORT_ERROR(oss.str());
+		}
+	}
+	else
+	{
+		if (a.data_f16.size() != b.data_f16.size())
+			REPORT_ERROR(std::string("RELION_MC_GPU_PIPE=2 self-check failed: ") + label + " f16 size mismatch.");
+		double mx = 0.0;
+		for (size_t i = 0; i < a.data_f16.size(); i++)
+		{
+			const float va = halfBitsToFloat(a.data_f16[i]);
+			const float vb = halfBitsToFloat(b.data_f16[i]);
+			if (!std::isfinite(va) || !std::isfinite(vb))
+				REPORT_ERROR(std::string("RELION_MC_GPU_PIPE=2 self-check failed: non-finite f16 pixel in ") + label);
+			const double d = std::fabs(static_cast<double>(va) - static_cast<double>(vb));
+			if (d > mx) mx = d;
+			const double f16_tol = std::max(tol, 1.5e-3 * std::max(1.0, std::fabs(static_cast<double>(va))));
+			if (d > f16_tol)
+			{
+				std::ostringstream oss;
+				oss << "RELION_MC_GPU_PIPE=2 self-check failed on " << label
+				    << " (f16): diff=" << d << " > " << f16_tol;
+				REPORT_ERROR(oss.str());
+			}
+		}
+		out_max_abs = mx;
+	}
+}
+
+static void verifyGpuPipeSelfCheck(
+	const FileName &fn_mic,
+	const CudaMotionCorrResult &pipe_res,
+	const CudaMotionCorrResult &sync_res,
+	const std::vector<CudaMotionCorrPatchResult> &pipe_patches,
+	const std::vector<CudaMotionCorrPatchResult> &sync_patches,
+	bool pipe_has_poly,
+	bool sync_has_poly,
+	const double pipe_cx[18],
+	const double pipe_cy[18],
+	const double sync_cx[18],
+	const double sync_cy[18],
+	std::ostream &logfile,
+	int verb)
+{
+	const double img_tol = 1e-5;
+	const double shift_tol = 1e-6;
+
+	if (pipe_res.has_DW != sync_res.has_DW ||
+	    pipe_res.has_noDW != sync_res.has_noDW ||
+	    pipe_res.has_even_odd != sync_res.has_even_odd ||
+	    pipe_res.has_ps != sync_res.has_ps)
+		REPORT_ERROR("RELION_MC_GPU_PIPE=2 self-check failed: output presence flags differ from sync path.");
+
+	double max_img_diff = 0.0, cur_diff = 0.0;
+	if (pipe_res.has_DW)
+	{
+		verifyGpuOutputImageParity("img_DW", pipe_res.img_DW, sync_res.img_DW, img_tol, cur_diff);
+		max_img_diff = std::max(max_img_diff, cur_diff);
+	}
+	if (pipe_res.has_noDW)
+	{
+		verifyGpuOutputImageParity("img_noDW", pipe_res.img_noDW, sync_res.img_noDW, img_tol, cur_diff);
+		max_img_diff = std::max(max_img_diff, cur_diff);
+	}
+	if (pipe_res.has_even_odd)
+	{
+		verifyGpuOutputImageParity("img_even", pipe_res.img_even, sync_res.img_even, img_tol, cur_diff);
+		max_img_diff = std::max(max_img_diff, cur_diff);
+		verifyGpuOutputImageParity("img_odd", pipe_res.img_odd, sync_res.img_odd, img_tol, cur_diff);
+		max_img_diff = std::max(max_img_diff, cur_diff);
+	}
+	if (pipe_res.has_ps)
+	{
+		if (pipe_res.ps_data.size() != sync_res.ps_data.size())
+			REPORT_ERROR("RELION_MC_GPU_PIPE=2 self-check failed: ps_data size mismatch.");
+		double ps_mx = 0.0;
+		for (size_t i = 0; i < pipe_res.ps_data.size(); i++)
+		{
+			const float va = pipe_res.ps_data[i];
+			const float vb = sync_res.ps_data[i];
+			if (!std::isfinite(va) || !std::isfinite(vb))
+				REPORT_ERROR("RELION_MC_GPU_PIPE=2 self-check failed: non-finite ps_data pixel.");
+			const double d = std::fabs(static_cast<double>(va) - static_cast<double>(vb));
+			if (d > ps_mx) ps_mx = d;
+		}
+		if (ps_mx > img_tol)
+		{
+			std::ostringstream oss;
+			oss << "RELION_MC_GPU_PIPE=2 self-check failed on ps_data: max_abs=" << ps_mx << " > " << img_tol;
+			REPORT_ERROR(oss.str());
+		}
+		max_img_diff = std::max(max_img_diff, ps_mx);
+	}
+
+	auto checkVec = [&](const char *vname, const std::vector<double> &va, const std::vector<double> &vb, double &max_out) {
+		if (va.size() != vb.size())
+			REPORT_ERROR(std::string("RELION_MC_GPU_PIPE=2 self-check failed: ") + vname + " length mismatch.");
+		for (size_t i = 0; i < va.size(); i++)
+		{
+			if (!std::isfinite(va[i]) || !std::isfinite(vb[i]))
+				REPORT_ERROR(std::string("RELION_MC_GPU_PIPE=2 self-check failed: non-finite value in ") + vname);
+			const double d = std::fabs(va[i] - vb[i]);
+			if (d > max_out) max_out = d;
+			if (d > shift_tol)
+			{
+				std::ostringstream oss;
+				oss << "RELION_MC_GPU_PIPE=2 self-check failed on " << vname << "[" << i << "]: pipe="
+				    << va[i] << " sync=" << vb[i] << " diff=" << d << " > " << shift_tol;
+				REPORT_ERROR(oss.str());
+			}
+		}
+	};
+
+	double max_shift_diff = 0.0;
+	checkVec("global_xshifts", pipe_res.global_xshifts, sync_res.global_xshifts, max_shift_diff);
+	checkVec("global_yshifts", pipe_res.global_yshifts, sync_res.global_yshifts, max_shift_diff);
+
+	if (pipe_patches.size() != sync_patches.size())
+		REPORT_ERROR("RELION_MC_GPU_PIPE=2 self-check failed: patch result count mismatch.");
+	for (size_t p = 0; p < pipe_patches.size(); p++)
+	{
+		if (pipe_patches[p].converged != sync_patches[p].converged)
+			REPORT_ERROR("RELION_MC_GPU_PIPE=2 self-check failed: patch convergence flag mismatch.");
+		checkVec("local_xshifts", pipe_patches[p].local_xshifts, sync_patches[p].local_xshifts, max_shift_diff);
+		checkVec("local_yshifts", pipe_patches[p].local_yshifts, sync_patches[p].local_yshifts, max_shift_diff);
+	}
+	if (pipe_has_poly != sync_has_poly)
+		REPORT_ERROR("RELION_MC_GPU_PIPE=2 self-check failed: local polynomial acceptance mismatch.");
+	if (pipe_has_poly)
+	{
+		for (int k = 0; k < 18; k++)
+		{
+			if (!std::isfinite(pipe_cx[k]) || !std::isfinite(sync_cx[k]) ||
+			    !std::isfinite(pipe_cy[k]) || !std::isfinite(sync_cy[k]))
+				REPORT_ERROR("RELION_MC_GPU_PIPE=2 self-check failed: non-finite polynomial coefficient.");
+			const double dx = std::fabs(pipe_cx[k] - sync_cx[k]);
+			const double dy = std::fabs(pipe_cy[k] - sync_cy[k]);
+			max_shift_diff = std::max(max_shift_diff, std::max(dx, dy));
+			if (dx > shift_tol || dy > shift_tol)
+			{
+				std::ostringstream oss;
+				oss << "RELION_MC_GPU_PIPE=2 self-check failed on poly coeff[" << k << "]: dx="
+				    << dx << " dy=" << dy << " > " << shift_tol;
+				REPORT_ERROR(oss.str());
+			}
+		}
+	}
+
+	logfile << "RELION_MC_GPU_PIPE=2 self-check PASSED for " << fn_mic
+	        << " (max_img_abs=" << max_img_diff << ", max_shift_abs=" << max_shift_diff << ")" << std::endl;
+	if (verb > 0)
+	{
+		std::cout << " + RELION_MC_GPU_PIPE=2 self-check PASSED (" << fn_mic
+		          << ", max_img_abs=" << max_img_diff
+		          << ", max_shift_abs=" << max_shift_diff << ")" << std::endl;
+	}
+}
 #endif
 
 } // anonymous namespace
+
+// ============================================================================
+// SPA-U3 Reusable 2-Slot Host Frame Pool, Depth-1 Host Prep Producer,
+// and Depth-1 Async Output Writer (MRC + PS + STAR)
+// ============================================================================
+
+struct MotioncorrRunner::HostFrameSlot
+{
+	int cap_nx = 0;
+	int cap_ny = 0;
+	int cap_frames = 0;
+	std::vector<float> frame_buf; // contiguous [n_frames * ny_raw * nx_raw]
+
+	MultidimArray<float> Isum;
+	MultidimArray<bool> bBad;
+
+	bool valid = false;
+	bool too_few_groups = false;
+	FileName fn_mic;
+	bool is_eer = false;
+	int nx_raw = 0;
+	int ny_raw = 0;
+	int nn = 0;
+	int n_frames = 0;
+	int n_groups = 0;
+	std::vector<int> frames;
+
+	bool hotpixels_computed = false;
+	RFLOAT mean = 0.0;
+	RFLOAT stdev = 0.0;
+	RFLOAT threshold = 0.0;
+	std::vector<int> hotpixel_x;
+	std::vector<int> hotpixel_y;
+	std::vector<int> all_bad_x;
+	std::vector<int> all_bad_y;
+	std::exception_ptr exc;
+
+	uint64_t allocatedBytes() const
+	{
+		return static_cast<uint64_t>(frame_buf.capacity()) * sizeof(float)
+		     + static_cast<uint64_t>(Isum.nzyxdim) * sizeof(float)
+		     + static_cast<uint64_t>(bBad.nzyxdim) * sizeof(bool);
+	}
+
+	void ensureFrameBuffer(int nx, int ny, int nf)
+	{
+		const size_t need = static_cast<size_t>(nx) * static_cast<size_t>(ny) * static_cast<size_t>(nf);
+		if (frame_buf.size() < need)
+			frame_buf.resize(need);
+		cap_nx = nx;
+		cap_ny = ny;
+		cap_frames = nf;
+	}
+
+	void resetMovieMetadata()
+	{
+		valid = false;
+		too_few_groups = false;
+		hotpixels_computed = false;
+		nx_raw = ny_raw = nn = n_frames = n_groups = 0;
+		frames.clear();
+		mean = stdev = threshold = 0.0;
+		hotpixel_x.clear();
+		hotpixel_y.clear();
+		all_bad_x.clear();
+		all_bad_y.clear();
+		exc = nullptr;
+	}
+
+	void clearBuffers()
+	{
+		std::vector<float>().swap(frame_buf);
+		Isum.clear();
+		bBad.clear();
+		cap_nx = cap_ny = cap_frames = 0;
+		resetMovieMetadata();
+	}
+};
+
+struct MotioncorrRunner::HostFramePool
+{
+	HostFrameSlot slots[2];
+
+	uint64_t currentPoolBytes() const
+	{
+		return slots[0].allocatedBytes() + slots[1].allocatedBytes();
+	}
+
+	void clearAll()
+	{
+		slots[0].clearBuffers();
+		slots[1].clearBuffers();
+	}
+};
+
+class MotioncorrRunner::HostPrepPipeline
+{
+public:
+	struct Request
+	{
+		FileName fn_mic;
+		int target_slot = 0;
+		int first_frame_sum = 1;
+		int last_frame_sum = -1;
+		int group = 1;
+		int eer_upsampling = 1;
+		int eer_grouping = 40;
+		int n_threads = 1;
+		int max_io_threads = -1;
+		int local_mpi_ranks = 1;
+		bool skip_defect = false;
+		int hotpixel_sigma = 6;
+		// Read-only snapshot of GainDefectCache (guaranteed immutable while prep thread runs)
+		int cached_nx = 0;
+		int cached_ny = 0;
+		bool cached_is_eer = false;
+		int cached_eer_upsampling = -1;
+		const float *gain_f32 = NULL;
+		bool has_static_bad = false;
+		const bool *bBad_static_ptr = NULL;
+		uint64_t pool_bytes_snapshot = 0;
+	};
+
+	explicit HostPrepPipeline(HostFramePool &pool)
+		: pool_(pool), stop_(false), cancel_(false),
+		  has_req_(false), busy_(false), has_ready_(false), ready_slot_idx_(-1)
+	{}
+
+	~HostPrepPipeline()
+	{
+		stop();
+	}
+
+	HostPrepPipeline(const HostPrepPipeline &) = delete;
+	HostPrepPipeline &operator=(const HostPrepPipeline &) = delete;
+
+	void enqueue(const Request &req)
+	{
+		startIfNeeded();
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			pending_req_ = req;
+			has_req_ = true;
+			has_ready_ = false;
+			ready_fn_ = "";
+			ready_slot_idx_ = -1;
+		}
+		cv_work_.notify_one();
+	}
+
+	HostFrameSlot *take(const FileName &fn_mic, int &out_slot_idx)
+	{
+		std::unique_lock<std::mutex> lk(mu_);
+		cv_done_.wait(lk, [&]() {
+			if (stop_ || cancel_) return true;
+			if (has_ready_ && ready_fn_ == fn_mic && !busy_ && !has_req_) return true;
+			if (busy_ || has_req_) return false;
+			return true;
+		});
+
+		if (has_ready_ && ready_fn_ == fn_mic && ready_slot_idx_ >= 0 && ready_slot_idx_ < 2)
+		{
+			const int s = ready_slot_idx_;
+			has_ready_ = false;
+			ready_fn_ = "";
+			ready_slot_idx_ = -1;
+			if (pool_.slots[s].valid)
+			{
+				out_slot_idx = s;
+				return &pool_.slots[s];
+			}
+		}
+		return NULL;
+	}
+
+	void stop()
+	{
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			cancel_ = true;
+			stop_ = true;
+			has_req_ = false;
+		}
+		cv_work_.notify_all();
+		cv_done_.notify_all();
+		if (worker_.joinable())
+			worker_.join();
+		std::lock_guard<std::mutex> lk(mu_);
+		busy_ = false;
+		has_ready_ = false;
+		ready_fn_ = "";
+		ready_slot_idx_ = -1;
+	}
+
+private:
+	void startIfNeeded()
+	{
+		if (!worker_.joinable())
+		{
+			stop_ = false;
+			cancel_ = false;
+			worker_ = std::thread(&HostPrepPipeline::workerLoop, this);
+		}
+	}
+
+	void workerLoop()
+	{
+		while (true)
+		{
+			Request req;
+			{
+				std::unique_lock<std::mutex> lk(mu_);
+				cv_work_.wait(lk, [&]() { return stop_ || has_req_; });
+				if (stop_)
+					return;
+				req = pending_req_;
+				has_req_ = false;
+				busy_ = true;
+				active_fn_ = req.fn_mic;
+				has_ready_ = false;
+				ready_fn_ = "";
+				ready_slot_idx_ = -1;
+			}
+
+			HostFrameSlot &slot = pool_.slots[req.target_slot & 1];
+			slot.resetMovieMetadata();
+			slot.fn_mic = req.fn_mic;
+
+			try
+			{
+				const bool isEER = EERRenderer::isEER(req.fn_mic);
+				const bool isCompressedMRC = CompressedMRCReader::isCompressedMRC(req.fn_mic);
+				slot.is_eer = isEER;
+
+				// Only prep if compatible with immutable GainDefectCache snapshot (no race on cache!)
+				if (isEER == req.cached_is_eer &&
+				    (!isEER || req.eer_upsampling == req.cached_eer_upsampling))
+				{
+					const int prep_thr = (req.n_threads >= 4) ? (req.n_threads - 1) : std::max(1, req.n_threads);
+					int io_thr = prep_thr;
+					if (req.max_io_threads > 0 && io_thr > req.max_io_threads)
+						io_thr = req.max_io_threads;
+
+					const int frame0 = req.first_frame_sum - 1;
+					const int req_fc = (req.last_frame_sum > 0)
+						? std::max(0, req.last_frame_sum - req.first_frame_sum + 1) : -1;
+
+					MovieLoader::MovieStreamSession session;
+					session.openHeader(req.fn_mic, frame0, req_fc, isEER, req.eer_upsampling, req.eer_grouping,
+					                   /*saveMem=*/false, isCompressedMRC ? 1 : io_thr,
+					                   NULL, /*clamp_frames=*/true, req.local_mpi_ranks);
+
+					const int nx_raw = static_cast<int>(session.getWidth());
+					const int ny_raw = static_cast<int>(session.getHeight());
+					const int nn = session.getTotalFrames();
+
+					if (nx_raw == req.cached_nx && ny_raw == req.cached_ny)
+					{
+						slot.nx_raw = nx_raw;
+						slot.ny_raw = ny_raw;
+						slot.nn = nn;
+						slot.frames.clear();
+						for (int i = 0; i < nn; i++)
+						{
+							const int frame = i + 1;
+							if (frame < req.first_frame_sum) continue;
+							if (req.last_frame_sum > 0 && frame > req.last_frame_sum) continue;
+							slot.frames.push_back(i);
+						}
+						slot.n_frames = static_cast<int>(slot.frames.size());
+						slot.n_groups = slot.n_frames / req.group;
+
+						if (slot.n_groups < 3)
+						{
+							session.close();
+							slot.too_few_groups = true;
+							slot.valid = true;
+						}
+						else
+						{
+							const size_t raw_elems = static_cast<size_t>(nx_raw) * static_cast<size_t>(ny_raw);
+							const size_t need_elems = static_cast<size_t>(slot.n_frames) * raw_elems;
+							const uint64_t movie_bytes = static_cast<uint64_t>(need_elems) * sizeof(float);
+
+							bool ram_ok = true;
+							if (slot.frame_buf.size() < need_elems)
+							{
+								const uint64_t avail_eff =
+									MovieLoader::getPerRankAvailableRamBytes(req.local_mpi_ranks) + req.pool_bytes_snapshot;
+								if (2ULL * movie_bytes > static_cast<uint64_t>(avail_eff * 0.60))
+									ram_ok = false;
+							}
+
+							if (ram_ok && !cancel_.load(std::memory_order_relaxed))
+							{
+								session.attachCorrections(NULL, NULL, NULL, -1.0, /*negate=*/false, req.gain_f32);
+								slot.ensureFrameBuffer(nx_raw, ny_raw, slot.n_frames);
+								std::vector<float*> dst_ptrs(slot.n_frames);
+								for (int f = 0; f < slot.n_frames; f++)
+									dst_ptrs[f] = slot.frame_buf.data() + static_cast<size_t>(f) * raw_elems;
+
+								session.readBatchInto(0, slot.n_frames, dst_ptrs.data());
+								session.close();
+
+								if (!req.skip_defect && !cancel_.load(std::memory_order_relaxed))
+								{
+									slot.Isum.resizeNoCp(1, 1, ny_raw, nx_raw);
+									float *isum_ptr = MULTIDIM_ARRAY(slot.Isum);
+									#pragma omp parallel for schedule(static) num_threads(prep_thr)
+									for (int iy = 0; iy < ny_raw; iy++)
+									{
+										const size_t row_off = static_cast<size_t>(iy) * static_cast<size_t>(nx_raw);
+										float *sum_row = isum_ptr + row_off;
+										std::memcpy(sum_row, dst_ptrs[0] + row_off, static_cast<size_t>(nx_raw) * sizeof(float));
+										for (int iframe = 1; iframe < slot.n_frames; iframe++)
+										{
+											const float *fr = dst_ptrs[iframe] + row_off;
+											for (int ix = 0; ix < nx_raw; ix++)
+												sum_row[ix] += fr[ix];
+										}
+									}
+
+									const size_t npix = raw_elems;
+									RFLOAT mean = 0.0, stdev = 0.0;
+									#pragma omp parallel for schedule(static) reduction(+:mean) num_threads(prep_thr)
+									for (size_t n = 0; n < npix; n++)
+										mean += static_cast<RFLOAT>(isum_ptr[n]);
+									mean /= static_cast<RFLOAT>(npix);
+
+									#pragma omp parallel for schedule(static) reduction(+:stdev) num_threads(prep_thr)
+									for (size_t n = 0; n < npix; n++)
+									{
+										const RFLOAT d = static_cast<RFLOAT>(isum_ptr[n]) - mean;
+										stdev += d * d;
+									}
+									stdev = std::sqrt(stdev / static_cast<RFLOAT>(npix));
+									const RFLOAT threshold = mean + req.hotpixel_sigma * stdev;
+
+									slot.mean = mean;
+									slot.stdev = stdev;
+									slot.threshold = threshold;
+
+									slot.bBad.resizeNoCp(1, 1, ny_raw, nx_raw);
+									bool *bptr = MULTIDIM_ARRAY(slot.bBad);
+									if (req.has_static_bad && req.bBad_static_ptr != NULL)
+										std::memcpy(bptr, req.bBad_static_ptr, npix * sizeof(bool));
+									else
+										std::memset(bptr, 0, npix * sizeof(bool));
+
+									std::vector<std::vector<int>> row_hot_x(ny_raw);
+									std::vector<std::vector<int>> row_all_x(ny_raw);
+									#pragma omp parallel for schedule(static) num_threads(prep_thr)
+									for (int iy = 0; iy < ny_raw; iy++)
+									{
+										const size_t row_off = static_cast<size_t>(iy) * static_cast<size_t>(nx_raw);
+										const float *srow = isum_ptr + row_off;
+										bool *brow = bptr + row_off;
+										auto &hx = row_hot_x[iy];
+										auto &ax = row_all_x[iy];
+										for (int ix = 0; ix < nx_raw; ix++)
+										{
+											if (brow[ix])
+											{
+												ax.push_back(ix);
+											}
+											else if (static_cast<RFLOAT>(srow[ix]) > threshold)
+											{
+												brow[ix] = true;
+												hx.push_back(ix);
+												ax.push_back(ix);
+											}
+										}
+									}
+
+									size_t n_hot_total = 0, n_all_total = 0;
+									for (int iy = 0; iy < ny_raw; iy++)
+									{
+										n_hot_total += row_hot_x[iy].size();
+										n_all_total += row_all_x[iy].size();
+									}
+									slot.hotpixel_x.clear();
+									slot.hotpixel_y.clear();
+									slot.hotpixel_x.reserve(n_hot_total);
+									slot.hotpixel_y.reserve(n_hot_total);
+									slot.all_bad_x.clear();
+									slot.all_bad_y.clear();
+									slot.all_bad_x.reserve(n_all_total);
+									slot.all_bad_y.reserve(n_all_total);
+									for (int iy = 0; iy < ny_raw; iy++)
+									{
+										for (int ix : row_hot_x[iy])
+										{
+											slot.hotpixel_x.push_back(ix);
+											slot.hotpixel_y.push_back(iy);
+										}
+										for (int ix : row_all_x[iy])
+										{
+											slot.all_bad_x.push_back(ix);
+											slot.all_bad_y.push_back(iy);
+										}
+									}
+									slot.hotpixels_computed = true;
+								}
+								if (!cancel_.load(std::memory_order_relaxed))
+									slot.valid = true;
+							}
+							else
+							{
+								session.close();
+							}
+						}
+					}
+					else
+					{
+						session.close();
+					}
+				}
+			}
+			catch (...)
+			{
+				slot.exc = std::current_exception();
+				slot.valid = true;
+			}
+
+			{
+				std::lock_guard<std::mutex> lk(mu_);
+				busy_ = false;
+				active_fn_ = "";
+				if (!cancel_.load(std::memory_order_relaxed) && slot.valid)
+				{
+					has_ready_ = true;
+					ready_fn_ = req.fn_mic;
+					ready_slot_idx_ = req.target_slot & 1;
+				}
+			}
+			cv_done_.notify_all();
+		}
+	}
+
+	HostFramePool &pool_;
+	std::thread worker_;
+	std::mutex mu_;
+	std::condition_variable cv_work_;
+	std::condition_variable cv_done_;
+	bool stop_;
+	std::atomic<bool> cancel_;
+	bool has_req_;
+	bool busy_;
+	bool has_ready_;
+	Request pending_req_;
+	FileName active_fn_;
+	FileName ready_fn_;
+	int ready_slot_idx_;
+};
+
+class MotioncorrRunner::AsyncOutputWriter
+{
+public:
+	struct MrcJob
+	{
+		bool has_ps = false;
+		FileName fn_ps;
+		int ps_size = 0;
+		double ps_angpix_out = 0.0;
+		std::vector<float> ps_data;
+
+#ifdef _CUDA_ENABLED
+		bool has_noDW = false;
+		FileName fn_noDW;
+		CudaMotionCorrOutputImage img_noDW;
+
+		bool has_even_odd = false;
+		FileName fn_odd;
+		FileName fn_even;
+		CudaMotionCorrOutputImage img_odd;
+		CudaMotionCorrOutputImage img_even;
+
+		bool has_DW = false;
+		FileName fn_DW;
+		CudaMotionCorrOutputImage img_DW;
+#endif
+		double output_angpix = 1.0;
+	};
+
+	AsyncOutputWriter() : busy_(false), stop_(false) {}
+
+	~AsyncOutputWriter()
+	{
+		abort();
+	}
+
+	AsyncOutputWriter(const AsyncOutputWriter &) = delete;
+	AsyncOutputWriter &operator=(const AsyncOutputWriter &) = delete;
+
+	void waitDone(bool allow_throw = true)
+	{
+		std::exception_ptr e;
+		{
+			std::unique_lock<std::mutex> lk(mu_);
+			cv_idle_.wait(lk, [&]() { return queue_.empty() && !busy_; });
+			e = err_;
+			err_ = nullptr;
+		}
+		if (allow_throw && e)
+			std::rethrow_exception(e);
+	}
+
+	void enqueueMrc(MrcJob &&job)
+	{
+		startIfNeeded();
+		Task t;
+		t.is_star = false;
+		t.mrc = std::move(job);
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			queue_.push_back(std::move(t));
+		}
+		cv_work_.notify_one();
+	}
+
+	void enqueueStar(const Micrograph &mic, const FileName &fn_star)
+	{
+		startIfNeeded();
+		Task t;
+		t.is_star = true;
+		t.mic = mic; // deep copy (clones model)
+		t.fn_star = fn_star;
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			queue_.push_back(std::move(t));
+		}
+		cv_work_.notify_one();
+	}
+
+	std::exception_ptr stopAndTakeError()
+	{
+		std::exception_ptr e;
+		{
+			std::unique_lock<std::mutex> lk(mu_);
+			cv_idle_.wait(lk, [&]() { return queue_.empty() && !busy_; });
+			stop_ = true;
+			e = err_;
+			err_ = nullptr;
+		}
+		cv_work_.notify_all();
+		if (worker_.joinable())
+			worker_.join();
+		return e;
+	}
+
+	void abort()
+	{
+		{
+			std::lock_guard<std::mutex> lk(mu_);
+			queue_.clear();
+			stop_ = true;
+		}
+		cv_work_.notify_all();
+		if (worker_.joinable())
+			worker_.join();
+		std::lock_guard<std::mutex> lk(mu_);
+		busy_ = false;
+		err_ = nullptr;
+	}
+
+private:
+	struct Task
+	{
+		bool is_star = false;
+		MrcJob mrc;
+		Micrograph mic;
+		FileName fn_star;
+	};
+
+	void startIfNeeded()
+	{
+		if (!worker_.joinable())
+		{
+			stop_ = false;
+			worker_ = std::thread(&AsyncOutputWriter::workerLoop, this);
+		}
+	}
+
+	static void executeMrcJob(const MrcJob &job)
+	{
+		if (job.has_ps)
+		{
+			Image<float> PS_sum(job.ps_size, job.ps_size);
+			std::memcpy(MULTIDIM_ARRAY(PS_sum()), job.ps_data.data(),
+			            job.ps_data.size() * sizeof(float));
+			PS_sum.setSamplingRateInHeader(job.ps_angpix_out, job.ps_angpix_out);
+			PS_sum.write(job.fn_ps);
+		}
+#ifdef _CUDA_ENABLED
+		if (job.has_noDW)
+		{
+			writeMrc2DAtomically(job.fn_noDW, job.img_noDW, job.output_angpix);
+			if (job.has_even_odd)
+			{
+				writeMrc2DAtomically(job.fn_odd, job.img_odd, job.output_angpix);
+				writeMrc2DAtomically(job.fn_even, job.img_even, job.output_angpix);
+			}
+		}
+		if (job.has_DW)
+		{
+			writeMrc2DAtomically(job.fn_DW, job.img_DW, job.output_angpix);
+		}
+#endif
+	}
+
+	void workerLoop()
+	{
+#ifdef _OPENMP
+		omp_set_num_threads(1);
+#endif
+		while (true)
+		{
+			Task task;
+			{
+				std::unique_lock<std::mutex> lk(mu_);
+				cv_work_.wait(lk, [&]() { return stop_ || !queue_.empty(); });
+				if (stop_ && queue_.empty())
+					return;
+				task = std::move(queue_.front());
+				queue_.pop_front();
+				busy_ = true;
+			}
+
+			try
+			{
+				if (task.is_star)
+					task.mic.write(task.fn_star);
+				else
+					executeMrcJob(task.mrc);
+			}
+			catch (...)
+			{
+				std::lock_guard<std::mutex> lk(mu_);
+				if (!err_) err_ = std::current_exception();
+			}
+
+			{
+				std::lock_guard<std::mutex> lk(mu_);
+				busy_ = false;
+			}
+			cv_idle_.notify_all();
+		}
+	}
+
+	std::thread worker_;
+	std::mutex mu_;
+	std::condition_variable cv_work_;
+	std::condition_variable cv_idle_;
+	std::deque<Task> queue_;
+	bool busy_;
+	bool stop_;
+	std::exception_ptr err_;
+};
 
 MotioncorrRunner::MotioncorrRunner()
 	: verb(1),
@@ -159,17 +1145,58 @@ MotioncorrRunner::MotioncorrRunner()
 	  ranks_on_this_gpu(1),
 	  shared_gpu_alloc_counter(NULL),
 	  last_movie_frame_bytes(0),
-	  gpu_fallback_warned_(false)
+	  gpu_fallback_warned_(false),
+	  last_movie_used_async_writer_(false),
+	  gpu_pipe_self_checked_(false)
 {
 }
 
 MotioncorrRunner::~MotioncorrRunner()
 {
-	releaseGpuEngine();
+	releaseGpuEngineInternal(false);
 }
 
-void MotioncorrRunner::releaseGpuEngine()
+int MotioncorrRunner::getEffectiveGpuPipeMode() const
 {
+	if (!do_own || !do_gpu_own || gpu_dev_id < 0)
+		return 0;
+	return getMcGpuPipeEnvMode();
+}
+
+void MotioncorrRunner::stopHostPrep()
+{
+	if (host_prep_)
+		host_prep_->stop();
+}
+
+void MotioncorrRunner::flushAsyncWriter(bool allow_throw)
+{
+	if (async_writer_)
+		async_writer_->waitDone(allow_throw);
+}
+
+void MotioncorrRunner::releaseGpuEngineInternal(bool allow_throw)
+{
+	stopHostPrep();
+	host_prep_.reset();
+
+	std::exception_ptr write_err;
+	if (async_writer_)
+	{
+		if (allow_throw)
+			write_err = async_writer_->stopAndTakeError();
+		else
+			async_writer_->abort();
+		async_writer_.reset();
+	}
+	last_movie_used_async_writer_ = false;
+
+	if (host_frame_pool_)
+	{
+		host_frame_pool_->clearAll();
+		host_frame_pool_.reset();
+	}
+
 #ifdef _CUDA_ENABLED
 	if (gpu_engine_)
 	{
@@ -178,6 +1205,14 @@ void MotioncorrRunner::releaseGpuEngine()
 	}
 #endif
 	shared_gpu_alloc_counter = NULL;
+
+	if (allow_throw && write_err)
+		std::rethrow_exception(write_err);
+}
+
+void MotioncorrRunner::releaseGpuEngine()
+{
+	releaseGpuEngineInternal(!isStackUnwinding());
 }
 
 void MotioncorrRunner::computeMicMotionStats(const Micrograph &mic, RFLOAT dose_cutoff,
@@ -398,6 +1433,14 @@ void MotioncorrRunner::initialiseCommonPreScan(
 			// If patch_x == patch_y == 1, the user actually wants global alignment alone, so do not warn.
 			if (verb > 0)
 				std::cerr << "The number of patches is too small (<= 2). Patch based alignment will be skipped." << std::endl;
+		}
+		if (even_odd_split && do_dose_weighting && !save_noDW)
+		{
+			if (verb > 0)
+			{
+				std::cerr << "WARNING: --even_odd_split with --dose_weighting and --use_own requires --save_noDW to write _EVN.mrc and _ODD.mrc files." << std::endl;
+				std::cerr << "WARNING: Because --save_noDW was not specified, _EVN.mrc/_ODD.mrc files and their STAR columns will not be written." << std::endl;
+			}
 		}
 	}
 	else
@@ -627,20 +1670,16 @@ void MotioncorrRunner::initialise()
 
 		if (continue_old)
 		{
-			if (even_odd_split)
+			FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic]);
+			const bool expect_even_odd = even_odd_split && (!do_own || !do_dose_weighting || save_noDW);
+			const bool expect_nodw = do_dose_weighting && save_noDW;
+			if (exists(fn_avg) && exists(fn_avg.withoutExtension() + ".star") &&
+			    (!expect_nodw || exists(fn_avg.withoutExtension() + "_noDW.mrc")) &&
+			    (grouping_for_ps <= 0 || exists(fn_avg.withoutExtension() + "_PS.mrc")) &&
+			    (!expect_even_odd || (exists(fn_avg.withoutExtension() + "_EVN.mrc") &&
+			                          exists(fn_avg.withoutExtension() + "_ODD.mrc"))))
 			{
-				FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic], true);
-				if (exists(fn_avg))
-					process_this = false;
-			}
-			else
-			{
-				FileName fn_avg = getOutputFileNames(fn_mic_given_all[imic]);
-				if (exists(fn_avg) && exists(fn_avg.withoutExtension() + ".star") &&
-				    (grouping_for_ps <= 0 || exists(fn_avg.withoutExtension() + "_PS.mrc")))
-				{
-					process_this = false;
-				}
+				process_this = false;
 			}
 		}
 
@@ -769,8 +1808,26 @@ void MotioncorrRunner::run()
 		barstep = XMIPP_MAX(1, fn_micrographs.size() / 60);
 	}
 
+	const int mc_gpu_pipe = getEffectiveGpuPipeMode();
+	const bool use_host_prep = do_own && (mc_gpu_pipe > 0) && (fn_micrographs.size() > 1);
+
 	MovieLoader::AsyncMoviePrefetcher prefetcher;
-	const bool use_prefetch = do_own && fn_micrographs.size() > 1 && !isMotionCorrEnvFlagTrue("RELION_NO_MOVIE_PREFETCH");
+	const bool use_prefetch = do_own && !use_host_prep && !fn_micrographs.empty()
+	                        && (MovieLoader::AsyncMoviePrefetcher::getMoviePrefetchMode() > 0)
+	                        && !isMotionCorrEnvFlagTrue("RELION_NO_MOVIE_PREFETCH");
+
+	struct RunCleanupGuard
+	{
+		MovieLoader::AsyncMoviePrefetcher &pf;
+		MotioncorrRunner *self;
+		bool active;
+		~RunCleanupGuard()
+		{
+			if (!active) return;
+			pf.stop();
+			self->releaseGpuEngineInternal(false);
+		}
+	} run_guard{prefetcher, this, true};
 
 	auto enqueueOne = [&](long int next_idx)
 	{
@@ -788,6 +1845,10 @@ void MotioncorrRunner::run()
 		prefetcher.enqueue(req);
 	};
 
+	// Kick off cold-start prefetch for movie 0 immediately
+	if (use_prefetch)
+		enqueueOne(0);
+
 	for (long int imic = 0; imic < static_cast<long int>(fn_micrographs.size()); imic++)
 	{
 		if (verb > 0 && imic % barstep == 0)
@@ -797,7 +1858,8 @@ void MotioncorrRunner::run()
 		if (pipeline_control_check_abort_job())
 		{
 			prefetcher.stop();
-			releaseGpuEngine();
+			run_guard.active = false;
+			releaseGpuEngineInternal(false);
 			exit(RELION_EXIT_ABORTED);
 		}
 
@@ -810,17 +1872,78 @@ void MotioncorrRunner::run()
 		bool result = false;
 		if (do_own)
 		{
-			MovieLoader::ReusableMoviePayload payload;
-			bool have_payload = false;
-			if (use_prefetch)
-			{
-				have_payload = prefetcher.take(fn_micrographs[imic], payload);
-				if (imic + 1 < static_cast<long int>(fn_micrographs.size()))
-					enqueueOne(imic + 1);
-			}
 			Micrograph mic;
 			mic.pre_exposure = my_pre_exp;
-			result = executeOwnMotionCorrectionWithPrefetch(fn_micrographs[imic], mic, have_payload ? &payload : NULL);
+			if (use_host_prep)
+			{
+				HostFrameSlot *prep_slot = NULL;
+				int slot_idx = static_cast<int>(imic & 1);
+				if (host_prep_)
+				{
+					prep_slot = host_prep_->take(fn_micrographs[imic], slot_idx);
+					if (prep_slot == NULL)
+						slot_idx = static_cast<int>(imic & 1);
+				}
+
+				const long int next_imic = imic + 1;
+				const int next_slot_idx = slot_idx ^ 1;
+				auto kickNextMoviePrep = [&]()
+				{
+					if (next_imic >= static_cast<long int>(fn_micrographs.size()))
+						return;
+					if (!gain_defect_cache_.valid || !host_frame_pool_)
+						return;
+					const uint64_t pool_bytes = host_frame_pool_->currentPoolBytes();
+					const uint64_t avail_eff =
+						MovieLoader::getPerRankAvailableRamBytes(local_mpi_ranks) + pool_bytes;
+					if (last_movie_frame_bytes == 0 ||
+					    2ULL * last_movie_frame_bytes > static_cast<uint64_t>(avail_eff * 0.60))
+						return;
+
+					if (!host_prep_)
+						host_prep_.reset(new HostPrepPipeline(*host_frame_pool_));
+
+					HostPrepPipeline::Request preq;
+					preq.fn_mic = fn_micrographs[next_imic];
+					preq.target_slot = next_slot_idx;
+					preq.first_frame_sum = first_frame_sum;
+					preq.last_frame_sum = last_frame_sum;
+					preq.group = group;
+					preq.eer_upsampling = eer_upsampling;
+					preq.eer_grouping = eer_grouping;
+					preq.n_threads = n_threads;
+					preq.max_io_threads = max_io_threads;
+					preq.local_mpi_ranks = local_mpi_ranks;
+					preq.skip_defect = skip_defect;
+					preq.hotpixel_sigma = 6;
+					preq.cached_nx = gain_defect_cache_.nx;
+					preq.cached_ny = gain_defect_cache_.ny;
+					preq.cached_is_eer = gain_defect_cache_.is_eer;
+					preq.cached_eer_upsampling = gain_defect_cache_.eer_upsampling;
+					preq.gain_f32 = (fn_gain_reference != "") ? MULTIDIM_ARRAY(gain_defect_cache_.Igain()) : NULL;
+					preq.has_static_bad = gain_defect_cache_.has_static_bad;
+					preq.bBad_static_ptr = gain_defect_cache_.has_static_bad
+						? MULTIDIM_ARRAY(gain_defect_cache_.bBad_static) : NULL;
+					preq.pool_bytes_snapshot = pool_bytes;
+					host_prep_->enqueue(preq);
+				};
+
+				result = executeOwnMotionCorrectionInternal(
+					fn_micrographs[imic], mic, NULL, prep_slot, slot_idx, kickNextMoviePrep);
+			}
+			else
+			{
+				MovieLoader::ReusableMoviePayload payload;
+				bool have_payload = false;
+				if (use_prefetch)
+				{
+					have_payload = prefetcher.take(fn_micrographs[imic], payload);
+					if (imic + 1 < static_cast<long int>(fn_micrographs.size()))
+						enqueueOne(imic + 1);
+				}
+				result = executeOwnMotionCorrectionWithPrefetch(fn_micrographs[imic], mic, have_payload ? &payload : NULL);
+			}
+
 			if (result)
 			{
 				saveModel(mic);
@@ -857,7 +1980,8 @@ void MotioncorrRunner::run()
 	}
 
 	prefetcher.stop();
-	releaseGpuEngine();
+	run_guard.active = false;
+	releaseGpuEngineInternal(true);
 
 	if (verb > 0)
 		progress_bar(fn_micrographs.size());
@@ -1224,12 +2348,21 @@ void MotioncorrRunner::saveModel(Micrograph &mic) {
 	mic.fnDefect = fn_defect;
 
 	FileName fn_avg = getOutputFileNames(mic.getMovieFilename());
+	FileName fn_star = fn_avg.withoutExtension() + ".star";
 
-	mic.write(fn_avg.withoutExtension() + ".star");
+	if (last_movie_used_async_writer_ && async_writer_)
+	{
+		last_movie_used_async_writer_ = false;
+		async_writer_->enqueueStar(mic, fn_star);
+		return;
+	}
+	last_movie_used_async_writer_ = false;
+	mic.write(fn_star);
 }
 
 void MotioncorrRunner::generateLogFilePDFAndWriteStarFiles()
 {
+	flushAsyncWriter(true);
 
 	long int barstep = XMIPP_MAX(1, fn_ori_micrographs.size() / 60);
 	if (verb > 0)
@@ -1262,7 +2395,7 @@ void MotioncorrRunner::generateLogFilePDFAndWriteStarFiles()
 			}
 			if (is_tomo)
 			{
-				if (even_odd_split)
+				if (even_odd_split && (!do_own || !do_dose_weighting || save_noDW))
 				{
 					FileName even_micrograph = fn_avg.withoutExtension() + "_EVN.mrc";
 					FileName odd_micrograph = fn_avg.withoutExtension() + "_ODD.mrc";
@@ -1512,6 +2645,22 @@ bool MotioncorrRunner::executeOwnMotionCorrection(Micrograph &mic)
 bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 	const FileName &fn_mic, Micrograph &mic, void *prefetched_payload_ptr)
 {
+	return executeOwnMotionCorrectionInternal(
+		fn_mic, mic, prefetched_payload_ptr, NULL, 0, std::function<void()>());
+}
+
+bool MotioncorrRunner::executeOwnMotionCorrectionInternal(
+	const FileName &fn_mic,
+	Micrograph &mic,
+	void *prefetched_payload_ptr,
+	HostFrameSlot *prepared_slot,
+	int fallback_pool_slot,
+	const std::function<void()> &on_before_gpu_execute)
+{
+	last_movie_used_async_writer_ = false;
+	const int mc_gpu_pipe = getEffectiveGpuPipeMode();
+	(void)on_before_gpu_execute;
+
 	FileName fn_avg = getOutputFileNames(fn_mic);
 	FileName fn_avg_noDW = fn_avg.withoutExtension() + "_noDW.mrc";
 	FileName fn_log = fn_avg.withoutExtension() + ".log";
@@ -1519,8 +2668,12 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 	std::ofstream logfile;
 	logfile.open(fn_log);
 
-	const bool isEER = EERRenderer::isEER(fn_mic);
-	const bool isCompressedMRC = CompressedMRCReader::isCompressedMRC(fn_mic);
+	const bool use_prepared = (prepared_slot != NULL && prepared_slot->valid);
+	if (use_prepared && prepared_slot->exc)
+		std::rethrow_exception(prepared_slot->exc);
+
+	const bool isEER = use_prepared ? prepared_slot->is_eer : EERRenderer::isEER(fn_mic);
+	const bool isCompressedMRC = use_prepared ? false : CompressedMRCReader::isCompressedMRC(fn_mic);
 
 	int n_io_threads = n_threads;
 	logfile << "Working on " << fn_mic << " with " << n_threads << " thread(s)." << std::endl << std::endl;
@@ -1535,23 +2688,36 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 	const RFLOAT output_angpix = angpix * bin_factor;
 	RFLOAT prescaling = 1.0;
 
-	// Single-open movie loading via Wave 8/9 MovieStreamSession
-	MovieLoader::ReusableMoviePayload *prefetched =
-		static_cast<MovieLoader::ReusableMoviePayload*>(prefetched_payload_ptr);
 	const int frame0 = first_frame_sum - 1;
 	const int req_fc = (last_frame_sum > 0) ? std::max(0, last_frame_sum - first_frame_sum + 1) : -1;
 
 	MovieLoader::MovieStreamSession session;
-	session.openHeader(fn_mic, frame0, req_fc, isEER, eer_upsampling, eer_grouping,
-	                   /*saveMem=*/false, isCompressedMRC ? 1 : n_io_threads,
-	                   prefetched, /*clamp_frames=*/true, local_mpi_ranks);
-	// Release caller's extra shared_ptr copy immediately so session.releaseRawBytes() truly frees RAM
-	if (prefetched != NULL)
-		prefetched->clear();
+	int nx_raw = 0, ny_raw = 0, nn = 0;
+	std::vector<int> frames; // 0-indexed
 
-	const int nx_raw = static_cast<int>(session.getWidth());
-	const int ny_raw = static_cast<int>(session.getHeight());
-	const int nn = session.getTotalFrames();
+	if (use_prepared)
+	{
+		nx_raw = prepared_slot->nx_raw;
+		ny_raw = prepared_slot->ny_raw;
+		nn = prepared_slot->nn;
+		frames = prepared_slot->frames;
+	}
+	else
+	{
+		// Single-open movie loading via Wave 8/9 MovieStreamSession
+		MovieLoader::ReusableMoviePayload *prefetched =
+			static_cast<MovieLoader::ReusableMoviePayload*>(prefetched_payload_ptr);
+		session.openHeader(fn_mic, frame0, req_fc, isEER, eer_upsampling, eer_grouping,
+		                   /*saveMem=*/false, isCompressedMRC ? 1 : n_io_threads,
+		                   prefetched, /*clamp_frames=*/true, local_mpi_ranks);
+		// Release caller's extra shared_ptr copy immediately so session.releaseRawBytes() truly frees RAM
+		if (prefetched != NULL)
+			prefetched->clear();
+
+		nx_raw = static_cast<int>(session.getWidth());
+		ny_raw = static_cast<int>(session.getHeight());
+		nn = session.getTotalFrames();
+	}
 
 	if (!mic.ready)
 	{
@@ -1562,29 +2728,38 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 	}
 
 	// Which frames to use?
-	std::vector<int> frames; // 0-indexed
 	logfile << "Movie size: X = " << nx_raw << " Y = " << ny_raw << " N = " << nn << std::endl;
 	logfile << "Frames to be used:";
-	for (int i = 0; i < nn; i++)
+	if (use_prepared)
 	{
-		const int frame = i + 1;
-		if (frame < first_frame_sum) continue;
-		if (last_frame_sum > 0 && frame > last_frame_sum) continue;
-		frames.push_back(i);
-		logfile << " " << frame;
+		for (int f : frames)
+			logfile << " " << (f + 1);
+	}
+	else
+	{
+		for (int i = 0; i < nn; i++)
+		{
+			const int frame = i + 1;
+			if (frame < first_frame_sum) continue;
+			if (last_frame_sum > 0 && frame > last_frame_sum) continue;
+			frames.push_back(i);
+			logfile << " " << frame;
+		}
 	}
 	logfile << std::endl;
 
 	const int n_frames = static_cast<int>(frames.size());
 	const uint64_t raw_frame_bytes = static_cast<uint64_t>(nx_raw) * static_cast<uint64_t>(ny_raw) * sizeof(float);
-	last_movie_frame_bytes = static_cast<uint64_t>(std::max(1, n_frames)) * raw_frame_bytes;
+	const uint64_t movie_bytes = static_cast<uint64_t>(std::max(1, n_frames)) * raw_frame_bytes;
+	last_movie_frame_bytes = movie_bytes;
 
 	// Setup grouping
 	logfile << "Frame grouping: n_frames = " << n_frames << ", requested group size = " << group << std::endl;
 	const int n_groups = n_frames / group;
 	if (n_groups < 3)
 	{
-		session.close();
+		if (!use_prepared)
+			session.close();
 		std::cerr << "Skipped " << fn_mic << ": too few frames (" << n_groups << " < 3) after grouping . Probably the movie is truncated or you made a mistake in frame grouping." << std::endl;
 		return false;
 	}
@@ -1622,9 +2797,17 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 	logfile << std::endl;
 
 	// Load & cache gain reference + static defect mask (fn_defect | Igain == 0)
-	ensureGainDefectCache(nx_raw, ny_raw, isEER, session.getEerRenderer(), fn_mic);
-	const float *gain_f32 = (fn_gain_reference != "") ? MULTIDIM_ARRAY(gain_defect_cache_.Igain()) : NULL;
-	session.attachCorrections(NULL, NULL, NULL, -1.0, /*negate=*/false, gain_f32);
+	const float *gain_f32 = NULL;
+	if (use_prepared)
+	{
+		gain_f32 = (fn_gain_reference != "") ? MULTIDIM_ARRAY(gain_defect_cache_.Igain()) : NULL;
+	}
+	else
+	{
+		ensureGainDefectCache(nx_raw, ny_raw, isEER, session.getEerRenderer(), fn_mic);
+		gain_f32 = (fn_gain_reference != "") ? MULTIDIM_ARRAY(gain_defect_cache_.Igain()) : NULL;
+		session.attachCorrections(NULL, NULL, NULL, -1.0, /*negate=*/false, gain_f32);
+	}
 
 	// Working dimensions after optional early_binning, and final dimensions after optional late binning
 	int nx = nx_raw;
@@ -1662,6 +2845,7 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 	};
 
 	auto fitLocalModelFromPatches = [&](const std::vector<PatchFitInput> &pinputs,
+	                                    Micrograph &target_mic,
 	                                    std::ostream &local_log,
 	                                    double out_coeffX[18],
 	                                    double out_coeffY[18]) -> bool
@@ -1719,7 +2903,7 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 		if (n_obs <= n_params)
 		{
 			std::cerr << fn_mic << ": too few valid local trajectories to fit local motion model." << std::endl;
-			mic.model = NULL;
+			target_mic.model = NULL;
 			RCTOC(TIMING_FIT_POLYNOMIAL);
 			return false;
 		}
@@ -1788,11 +2972,11 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 		{
 			std::cerr << fn_mic << ": could not fit a reasonable local motion model (delta > " << largest_delta << "). Global trajectory alone is used." << std::endl;
 			delete model;
-			mic.model = NULL;
+			target_mic.model = NULL;
 			RCTOC(TIMING_FIT_POLYNOMIAL);
 			return false;
 		}
-		mic.model = model;
+		target_mic.model = model;
 
 		RFLOAT rms_x = 0, rms_y = 0;
 		for (int i = 0; i < n_obs; i++)
@@ -1805,13 +2989,13 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 			rms_x += (patch_xshifts[i] - x_fitted) * (patch_xshifts[i] - x_fitted);
 			rms_y += (patch_yshifts[i] - y_fitted) * (patch_yshifts[i] - y_fitted);
 
-			mic.patchX.push_back(patch_xs[i] * prescaling);
-			mic.patchY.push_back(patch_ys[i] * prescaling);
-			mic.patchZ.push_back(z + first_frame_sum); // 1-indexed
-			mic.localShiftX.push_back(patch_xshifts[i] * prescaling);
-			mic.localShiftY.push_back(patch_yshifts[i] * prescaling);
-			mic.localFitX.push_back(x_fitted * prescaling);
-			mic.localFitY.push_back(y_fitted * prescaling);
+			target_mic.patchX.push_back(patch_xs[i] * prescaling);
+			target_mic.patchY.push_back(patch_ys[i] * prescaling);
+			target_mic.patchZ.push_back(z + first_frame_sum); // 1-indexed
+			target_mic.localShiftX.push_back(patch_xshifts[i] * prescaling);
+			target_mic.localShiftY.push_back(patch_yshifts[i] * prescaling);
+			target_mic.localFitX.push_back(x_fitted * prescaling);
+			target_mic.localFitY.push_back(y_fitted * prescaling);
 		}
 		rms_x = std::sqrt(rms_x / n_obs) * prescaling;
 		rms_y = std::sqrt(rms_y / n_obs) * prescaling;
@@ -1820,39 +3004,97 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 		{
 			local_log << "The polynomial motion model did not explain the observation very well." << std::endl;
 			local_log << "Local correction is disabled for this micrograph." << std::endl;
-			delete mic.model;
-			mic.model = NULL;
-			for (size_t i = 0; i < mic.localFitX.size(); i++)
+			delete target_mic.model;
+			target_mic.model = NULL;
+			for (size_t i = 0; i < target_mic.localFitX.size(); i++)
 			{
-				mic.localFitX[i] = 0;
-				mic.localFitY[i] = 0;
+				target_mic.localFitX[i] = 0;
+				target_mic.localFitY[i] = 0;
 			}
 			RCTOC(TIMING_FIT_POLYNOMIAL);
 			return false;
 		}
 		for (int k = 0; k < 18; k++)
 		{
-			out_coeffX[k] = coeffX(k);
-			out_coeffY[k] = coeffY(k);
+			out_coeffX[k] = static_cast<double>(coeffX(k));
+			out_coeffY[k] = static_cast<double>(coeffY(k));
 		}
 		RCTOC(TIMING_FIT_POLYNOMIAL);
 		return true;
 	};
 
-	// Helper: decode all frames on host + single-Isum iy-strip hot-pixel detect + deterministic serial repair
+	// Helper: decode all frames on host (optionally into reusable HostFramePool slot!) +
+	// single-Isum iy-strip hot-pixel detect + deterministic serial RNG repair strictly on main thread!
 	std::vector<Image<float>> Iframes;
+	HostFrameSlot *active_pool_slot = NULL;
+	bool used_pool_slot = false;
 	bool frames_ready_on_host = false;
 
-	auto decodeAndRepairOnHost = [&]()
+	if (use_prepared)
+	{
+		active_pool_slot = prepared_slot;
+		used_pool_slot = true;
+		if (!skip_defect && prepared_slot->hotpixels_computed)
+		{
+			logfile << "In unaligned sum, Mean = " << prepared_slot->mean
+			        << " Std = " << prepared_slot->stdev
+			        << " Hotpixel threshold = " << prepared_slot->threshold << std::endl;
+			mic.hotpixelX.insert(mic.hotpixelX.end(),
+			                     prepared_slot->hotpixel_x.begin(), prepared_slot->hotpixel_x.end());
+			mic.hotpixelY.insert(mic.hotpixelY.end(),
+			                     prepared_slot->hotpixel_y.begin(), prepared_slot->hotpixel_y.end());
+			logfile << "Detected " << prepared_slot->hotpixel_x.size() << " hot pixels to be corrected." << std::endl;
+
+			// CRITICAL RNG INVARIANT: serial hot-pixel RNG repair runs STRICTLY on main thread!
+			RCTIC(TIMING_FIX_DEFECT);
+			const size_t raw_elems = static_cast<size_t>(nx_raw) * static_cast<size_t>(ny_raw);
+			std::vector<float*> dst_ptrs(n_frames);
+			for (int f = 0; f < n_frames; f++)
+				dst_ptrs[f] = prepared_slot->frame_buf.data() + static_cast<size_t>(f) * raw_elems;
+			applySerialHotPixelRepair(
+				dst_ptrs.data(), MULTIDIM_ARRAY(prepared_slot->bBad),
+				prepared_slot->all_bad_x, prepared_slot->all_bad_y,
+				prepared_slot->mean, prepared_slot->stdev,
+				nx_raw, ny_raw, n_frames, isEER);
+			RCTOC(TIMING_FIX_DEFECT);
+			logfile << "Fixed hot pixels." << std::endl;
+		}
+		frames_ready_on_host = true;
+	}
+
+	auto decodeAndRepairOnHost = [&](bool prefer_pool_slot)
 	{
 		RCTIC(TIMING_READ_MOVIE);
-		Iframes.resize(n_frames);
+		const size_t raw_elems = static_cast<size_t>(nx_raw) * static_cast<size_t>(ny_raw);
 		std::vector<float*> dst_ptrs(n_frames);
-		for (int iframe = 0; iframe < n_frames; iframe++)
+
+		HostFrameSlot *pool_slot = NULL;
+		if (prefer_pool_slot && mc_gpu_pipe > 0)
 		{
-			Iframes[iframe]().resizeNoCp(1, 1, ny_raw, nx_raw);
-			dst_ptrs[iframe] = MULTIDIM_ARRAY(Iframes[iframe]());
+			if (!host_frame_pool_)
+				host_frame_pool_.reset(new HostFramePool());
+			const uint64_t avail_eff =
+				MovieLoader::getPerRankAvailableRamBytes(local_mpi_ranks) + host_frame_pool_->currentPoolBytes();
+			if (movie_bytes <= static_cast<uint64_t>(avail_eff * 0.45))
+			{
+				pool_slot = &host_frame_pool_->slots[fallback_pool_slot & 1];
+				pool_slot->resetMovieMetadata();
+				pool_slot->ensureFrameBuffer(nx_raw, ny_raw, n_frames);
+				for (int f = 0; f < n_frames; f++)
+					dst_ptrs[f] = pool_slot->frame_buf.data() + static_cast<size_t>(f) * raw_elems;
+			}
 		}
+
+		if (pool_slot == NULL)
+		{
+			Iframes.resize(n_frames);
+			for (int iframe = 0; iframe < n_frames; iframe++)
+			{
+				Iframes[iframe]().resizeNoCp(1, 1, ny_raw, nx_raw);
+				dst_ptrs[iframe] = MULTIDIM_ARRAY(Iframes[iframe]());
+			}
+		}
+
 		session.readBatchInto(0, n_frames, dst_ptrs.data());
 		// Immediately release raw_bytes / EER buffers after decode!
 		session.close();
@@ -1862,8 +3104,10 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 		{
 			// Single Isum buffer accumulated by iy-strips in exact iframe = 0..n_frames-1 order!
 			RCTIC(TIMING_INITIAL_SUM);
-			MultidimArray<float> Isum(ny_raw, nx_raw);
-			float *isum_ptr = MULTIDIM_ARRAY(Isum);
+			MultidimArray<float> local_Isum;
+			MultidimArray<float> &Isum_ref = (pool_slot != NULL) ? pool_slot->Isum : local_Isum;
+			Isum_ref.resizeNoCp(1, 1, ny_raw, nx_raw);
+			float *isum_ptr = MULTIDIM_ARRAY(Isum_ref);
 			#pragma omp parallel for schedule(static) num_threads(n_threads)
 			for (int iy = 0; iy < ny_raw; iy++)
 			{
@@ -1880,7 +3124,7 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 			RCTOC(TIMING_INITIAL_SUM);
 
 			RCTIC(TIMING_DETECT_HOT);
-			const size_t npix = static_cast<size_t>(nx_raw) * static_cast<size_t>(ny_raw);
+			const size_t npix = raw_elems;
 			RFLOAT mean = 0.0, stdev = 0.0;
 			#pragma omp parallel for schedule(static) reduction(+:mean) num_threads(n_threads)
 			for (size_t n = 0; n < npix; n++)
@@ -1897,13 +3141,14 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 			const RFLOAT threshold = mean + hotpixel_sigma * stdev;
 			logfile << "In unaligned sum, Mean = " << mean << " Std = " << stdev << " Hotpixel threshold = " << threshold << std::endl;
 
-			MultidimArray<bool> bBad;
+			MultidimArray<bool> local_bBad;
+			MultidimArray<bool> &bBad_ref = (pool_slot != NULL) ? pool_slot->bBad : local_bBad;
+			bBad_ref.resizeNoCp(1, 1, ny_raw, nx_raw);
+			bool *bptr = MULTIDIM_ARRAY(bBad_ref);
 			if (gain_defect_cache_.has_static_bad)
-				bBad = gain_defect_cache_.bBad_static;
+				std::memcpy(bptr, MULTIDIM_ARRAY(gain_defect_cache_.bBad_static), npix * sizeof(bool));
 			else
-				bBad.initZeros(ny_raw, nx_raw);
-
-			bool *bptr = MULTIDIM_ARRAY(bBad);
+				std::memset(bptr, 0, npix * sizeof(bool));
 
 			// Parallel row scan -> exact row-major compact bad-pixel list & hotpixel list
 			// (excludes fn_defect and Igain == 0 from mic.hotpixelX/Y!)
@@ -1958,59 +3203,29 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 			}
 
 			logfile << "Detected " << n_hot_total << " hot pixels to be corrected." << std::endl;
-			Isum.clear();
+			if (pool_slot == NULL)
+				local_Isum.clear();
 			RCTOC(TIMING_DETECT_HOT);
 
 			// Deterministic serial repair: exact stock RNG order ((i, j) row-major outer, iframe inner)
 			RCTIC(TIMING_FIX_DEFECT);
-			const RFLOAT frame_mean = mean / n_frames;
-			const RFLOAT frame_std = stdev / n_frames;
-			const int NUM_MIN_OK = 6;
-			const int D_MAX = isEER ? 4 : 2;
-			int nb_off[100];
-
-			for (size_t k = 0; k < n_all_total; k++)
-			{
-				const int i = all_bad_y[k];
-				const int j = all_bad_x[k];
-				int n_ok = 0;
-				for (int dy = -D_MAX; dy <= D_MAX; dy++)
-				{
-					const int y = i + dy;
-					if (y < 0 || y >= ny_raw) continue;
-					const bool *brow = bptr + static_cast<size_t>(y) * static_cast<size_t>(nx_raw);
-					for (int dx = -D_MAX; dx <= D_MAX; dx++)
-					{
-						const int x = j + dx;
-						if (x < 0 || x >= nx_raw || brow[x]) continue;
-						nb_off[n_ok++] = y * nx_raw + x;
-					}
-				}
-				const size_t pix_off = static_cast<size_t>(i) * static_cast<size_t>(nx_raw) + static_cast<size_t>(j);
-				if (n_ok > NUM_MIN_OK)
-				{
-					for (int iframe = 0; iframe < n_frames; iframe++)
-					{
-						float *fdat = dst_ptrs[iframe];
-						fdat[pix_off] = fdat[nb_off[rand() % n_ok]];
-					}
-				}
-				else
-				{
-					for (int iframe = 0; iframe < n_frames; iframe++)
-					{
-						dst_ptrs[iframe][pix_off] = rnd_gaus(frame_mean, frame_std);
-					}
-				}
-			}
+			applySerialHotPixelRepair(
+				dst_ptrs.data(), bptr, all_bad_x, all_bad_y,
+				mean, stdev, nx_raw, ny_raw, n_frames, isEER);
 			RCTOC(TIMING_FIX_DEFECT);
 			logfile << "Fixed hot pixels." << std::endl;
+		}
+
+		if (pool_slot != NULL)
+		{
+			active_pool_slot = pool_slot;
+			used_pool_slot = true;
 		}
 		frames_ready_on_host = true;
 	};
 
 	// =========================================================================
-	// Opt-in Phase 1B GPU Execution Path (--use_own --gpu)
+	// Opt-in Phase 1B + SPA-U3 GPU Execution Path (--use_own --gpu)
 	// =========================================================================
 #ifdef _CUDA_ENABLED
 	if (do_gpu_own && gpu_dev_id >= 0)
@@ -2021,20 +3236,35 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 				REPORT_ERROR("Sorry, dose weighting is supported only for 300, 200 or 100 kV");
 		}
 
-		// When !skip_defect and host RAM comfortably fits 1x movie (<= 45% of MemAvailable/R_local),
-		// decode & repair ONCE on host so TIFF LZW is never decompressed twice.
-		// Otherwise (skip_defect OR huge super-res 11520x8184 on 64 GiB RAM hosts), stream directly from session!
-		const uint64_t per_rank_avail = MovieLoader::getPerRankAvailableRamBytes(local_mpi_ranks);
-		const bool host_predecode_for_gpu = (!skip_defect) &&
-			(static_cast<uint64_t>(n_frames) * raw_frame_bytes <= static_cast<uint64_t>(per_rank_avail * 0.45));
+		// Determine whether frames are pre-decoded on host (or already pre-decoded in HostPrepPipeline)
+		const uint64_t existing_pool_bytes = host_frame_pool_ ? host_frame_pool_->currentPoolBytes() : 0ULL;
+		const uint64_t per_rank_avail_eff =
+			MovieLoader::getPerRankAvailableRamBytes(local_mpi_ranks) + existing_pool_bytes;
+		const bool want_overlap_predecode =
+			(mc_gpu_pipe > 0) && static_cast<bool>(on_before_gpu_execute) &&
+			(2ULL * movie_bytes <= static_cast<uint64_t>(per_rank_avail_eff * 0.60));
+		const bool host_predecode_for_gpu =
+			frames_ready_on_host ||
+			((!skip_defect) && (movie_bytes <= static_cast<uint64_t>(per_rank_avail_eff * 0.45))) ||
+			want_overlap_predecode;
 
 		std::vector<const float*> host_ptrs;
 		if (host_predecode_for_gpu)
 		{
-			decodeAndRepairOnHost();
+			if (!frames_ready_on_host)
+				decodeAndRepairOnHost(/*prefer_pool_slot=*/(mc_gpu_pipe > 0));
 			host_ptrs.resize(n_frames);
-			for (int f = 0; f < n_frames; f++)
-				host_ptrs[f] = MULTIDIM_ARRAY(Iframes[f]());
+			const size_t raw_elems = static_cast<size_t>(nx_raw) * static_cast<size_t>(ny_raw);
+			if (used_pool_slot && active_pool_slot != NULL)
+			{
+				for (int f = 0; f < n_frames; f++)
+					host_ptrs[f] = active_pool_slot->frame_buf.data() + static_cast<size_t>(f) * raw_elems;
+			}
+			else
+			{
+				for (int f = 0; f < n_frames; f++)
+					host_ptrs[f] = MULTIDIM_ARRAY(Iframes[f]());
+			}
 		}
 
 		CudaMotionCorrConfig gcfg;
@@ -2049,7 +3279,7 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 		gcfg.ny = ny;
 		gcfg.early_binning = early_binning;
 		gcfg.bin_factor = bin_factor;
-		gcfg.prescaling = prescaling;
+		gcfg.prescaling = static_cast<double>(prescaling);
 		gcfg.out_nx = out_nx;
 		gcfg.out_ny = out_ny;
 		gcfg.late_binning = late_binning;
@@ -2072,7 +3302,10 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 		gcfg.save_noDW = save_noDW;
 		gcfg.even_odd_split = even_odd_split;
 		gcfg.write_float16 = write_float16;
-		gcfg.dw_angpix = angpix * prescaling;
+		gcfg.dw_angpix = angpix * static_cast<double>(prescaling);
+		gcfg.gpu_pipe_mode = (mc_gpu_pipe > 0) ? 1 : 0;
+		gcfg.n_host_threads = n_threads;
+		gcfg.replay_last_pass1_rng = false;
 		if (do_dose_weighting)
 		{
 			gcfg.doses.resize(n_frames);
@@ -2088,10 +3321,17 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 		if (!gpu_engine_)
 			gpu_engine_.reset(new CudaMotionCorrEngine());
 
+		const bool do_self_check = (mc_gpu_pipe == 2) && !gpu_pipe_self_checked_;
+		std::vector<CudaMotionCorrPatchResult> pipe_patches_saved;
+		bool pipe_has_poly_saved = false;
+		double pipe_cx_saved[18] = {0}, pipe_cy_saved[18] = {0};
+
 		std::ostringstream local_log_buf;
 		auto model_fitter = [&](const std::vector<CudaMotionCorrPatchResult> &gpu_patches,
 		                        double out_cx[18], double out_cy[18]) -> bool
 		{
+			if (do_self_check)
+				pipe_patches_saved = gpu_patches;
 			std::vector<PatchFitInput> pinputs;
 			pinputs.reserve(gpu_patches.size());
 			for (const auto &gp : gpu_patches)
@@ -2107,7 +3347,17 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 				pi.local_yshifts.assign(gp.local_yshifts.begin(), gp.local_yshifts.end());
 				pinputs.push_back(std::move(pi));
 			}
-			return fitLocalModelFromPatches(pinputs, local_log_buf, out_cx, out_cy);
+			const bool ok_fit = fitLocalModelFromPatches(pinputs, mic, local_log_buf, out_cx, out_cy);
+			if (do_self_check)
+			{
+				pipe_has_poly_saved = ok_fit;
+				if (ok_fit)
+				{
+					std::memcpy(pipe_cx_saved, out_cx, sizeof(pipe_cx_saved));
+					std::memcpy(pipe_cy_saved, out_cy, sizeof(pipe_cy_saved));
+				}
+			}
+			return ok_fit;
 		};
 
 		int last_f_end = -1;
@@ -2126,6 +3376,11 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 		const unsigned char *static_mask_ptr = gain_defect_cache_.has_static_bad
 			? gain_defect_cache_.static_bad_u8.data() : NULL;
 
+		// Overlap Movie N+1 background decode + Isum + hot-pixel scan with Movie N GPU execution!
+		// Safe ONLY when Movie N is already decoded in active_pool_slot (session closed, disjoint slot).
+		if (on_before_gpu_execute && host_predecode_for_gpu && used_pool_slot)
+			on_before_gpu_execute();
+
 		CudaMotionCorrResult gres;
 		std::string gpu_fail;
 		const bool gpu_ok = gpu_engine_->execute(
@@ -2137,10 +3392,78 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 			gres,
 			gpu_fail);
 
+		if (gpu_ok && do_self_check)
+		{
+			// RELION_MC_GPU_PIPE=2 live self-check on first movie: compare pipelined GPU output
+			// against synchronous RELION_MC_GPU_PIPE=0 path on identical inputs!
+			CudaMotionCorrConfig gcfg_sync = gcfg;
+			gcfg_sync.gpu_pipe_mode = 0;
+			gcfg_sync.replay_last_pass1_rng = (!host_predecode_for_gpu && !skip_defect);
+
+			std::vector<CudaMotionCorrPatchResult> sync_patches_saved;
+			bool sync_has_poly_saved = false;
+			double sync_cx_saved[18] = {0}, sync_cy_saved[18] = {0};
+			Micrograph mic_sync_scratch;
+			std::ostringstream sync_log_dummy;
+
+			auto model_fitter_sync = [&](const std::vector<CudaMotionCorrPatchResult> &gpu_patches,
+			                             double out_cx[18], double out_cy[18]) -> bool
+			{
+				sync_patches_saved = gpu_patches;
+				std::vector<PatchFitInput> pinputs;
+				pinputs.reserve(gpu_patches.size());
+				for (const auto &gp : gpu_patches)
+				{
+					PatchFitInput pi;
+					pi.iy = gp.iy; pi.ix = gp.ix;
+					pi.x_start = gp.x_start; pi.x_end = gp.x_end;
+					pi.y_start = gp.y_start; pi.y_end = gp.y_end;
+					pi.x_center = gp.x_center; pi.y_center = gp.y_center;
+					pi.converged = gp.converged;
+					pi.iter_rmsds = gp.iter_rmsds;
+					pi.local_xshifts.assign(gp.local_xshifts.begin(), gp.local_xshifts.end());
+					pi.local_yshifts.assign(gp.local_yshifts.begin(), gp.local_yshifts.end());
+					pinputs.push_back(std::move(pi));
+				}
+				const bool ok_fit = fitLocalModelFromPatches(pinputs, mic_sync_scratch, sync_log_dummy, out_cx, out_cy);
+				sync_has_poly_saved = ok_fit;
+				if (ok_fit)
+				{
+					std::memcpy(sync_cx_saved, out_cx, sizeof(sync_cx_saved));
+					std::memcpy(sync_cy_saved, out_cy, sizeof(sync_cy_saved));
+				}
+				return ok_fit;
+			};
+
+			CudaMotionCorrResult gres_sync;
+			std::string sync_fail;
+			const bool sync_ok = gpu_engine_->execute(
+				gcfg_sync,
+				host_predecode_for_gpu ? host_ptrs.data() : NULL,
+				frame_reader,
+				static_mask_ptr,
+				model_fitter_sync,
+				gres_sync,
+				sync_fail);
+
+			if (!sync_ok)
+				REPORT_ERROR("RELION_MC_GPU_PIPE=2 self-check failed: synchronous reference GPU execution failed: " + sync_fail);
+
+			verifyGpuPipeSelfCheck(
+				fn_mic, gres, gres_sync,
+				pipe_patches_saved, sync_patches_saved,
+				pipe_has_poly_saved, sync_has_poly_saved,
+				pipe_cx_saved, pipe_cy_saved,
+				sync_cx_saved, sync_cy_saved,
+				logfile, verb);
+			gpu_pipe_self_checked_ = true;
+		}
+
 		if (gpu_ok)
 		{
 			Iframes.clear();
-			session.close();
+			if (!use_prepared)
+				session.close();
 
 			if (gres.has_hotpixel_stats)
 			{
@@ -2156,11 +3479,6 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 
 			if (gres.has_ps)
 			{
-				Image<float> PS_sum(ps_size, ps_size);
-				std::memcpy(MULTIDIM_ARRAY(PS_sum()), gres.ps_data.data(),
-				            gres.ps_data.size() * sizeof(float));
-				PS_sum.setSamplingRateInHeader(gres.ps_angpix_out, gres.ps_angpix_out);
-				PS_sum.write(fn_ps);
 				logfile << "Written the power spectrum for CTF estimation: " << fn_ps << std::endl;
 				logfile << "The pixel size for CTF estimation: " << gres.ps_angpix_out << std::endl;
 			}
@@ -2170,7 +3488,9 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 				logfile << " Iteration " << (it + 1) << ": RMSD = " << gres.global_iter_rmsds[it] << " px" << std::endl;
 
 			for (int i = 0; i < n_frames; i++)
-				mic.setGlobalShift(frames[i] + 1, gres.global_xshifts[i] * prescaling, gres.global_yshifts[i] * prescaling);
+				mic.setGlobalShift(frames[i] + 1,
+				                   static_cast<RFLOAT>(gres.global_xshifts[i] * prescaling),
+				                   static_cast<RFLOAT>(gres.global_yshifts[i] * prescaling));
 
 			logfile << std::endl << "Local alignments:" << std::endl;
 			logfile << "Patches: X = " << patch_x << " Y = " << patch_y << std::endl;
@@ -2184,20 +3504,20 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 				logfile << local_log_buf.str();
 			}
 
+			const FileName fn_nodw_out = (!do_dose_weighting) ? fn_avg : fn_avg_noDW;
+			const FileName fn_odd_out = fn_avg.withoutExtension() + "_ODD.mrc";
+			const FileName fn_even_out = fn_avg.withoutExtension() + "_EVN.mrc";
+
 			if (gres.has_noDW)
 			{
 				logfile << "Summing frames before dose weighting: ";
 				for (int f = 0; f < n_frames; f++) logfile << ".";
 				logfile << " done" << std::endl;
-				const FileName fn_nodw_out = (!do_dose_weighting) ? fn_avg : fn_avg_noDW;
-				writeMrc2DAtomically(fn_nodw_out, gres.img_noDW, output_angpix);
 				logfile << "Written aligned but non-dose weighted sum to " << fn_nodw_out << std::endl;
 				if (gres.has_even_odd)
 				{
-					writeMrc2DAtomically(fn_avg.withoutExtension() + "_ODD.mrc", gres.img_odd, output_angpix);
-					writeMrc2DAtomically(fn_avg.withoutExtension() + "_EVN.mrc", gres.img_even, output_angpix);
-					logfile << "Written aligned but non-dose weighted sum of odd frames to " << (fn_avg.withoutExtension() + "_ODD.mrc") << std::endl;
-					logfile << "Written aligned but non-dose weighted sum of even frames to " << (fn_avg.withoutExtension() + "_EVN.mrc") << std::endl;
+					logfile << "Written aligned but non-dose weighted sum of odd frames to " << fn_odd_out << std::endl;
+					logfile << "Written aligned but non-dose weighted sum of even frames to " << fn_even_out << std::endl;
 				}
 			}
 
@@ -2207,8 +3527,72 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 				logfile << "Summing frames after dose weighting: ";
 				for (int f = 0; f < n_frames; f++) logfile << ".";
 				logfile << " done" << std::endl;
-				writeMrc2DAtomically(fn_avg, gres.img_DW, output_angpix);
 				logfile << "Written aligned and dose-weighted sum to " << fn_avg << std::endl;
+			}
+
+			if (mc_gpu_pipe > 0)
+			{
+				// Depth-1 async writer: join previous movie's writer BEFORE starting current movie's write!
+				if (!async_writer_)
+					async_writer_.reset(new AsyncOutputWriter());
+				async_writer_->waitDone(true);
+
+				AsyncOutputWriter::MrcJob job;
+				job.output_angpix = static_cast<double>(output_angpix);
+				if (gres.has_ps)
+				{
+					job.has_ps = true;
+					job.fn_ps = fn_ps;
+					job.ps_size = ps_size;
+					job.ps_angpix_out = gres.ps_angpix_out;
+					job.ps_data = std::move(gres.ps_data);
+				}
+				if (gres.has_noDW)
+				{
+					job.has_noDW = true;
+					job.fn_noDW = fn_nodw_out;
+					job.img_noDW = std::move(gres.img_noDW);
+					if (gres.has_even_odd)
+					{
+						job.has_even_odd = true;
+						job.fn_odd = fn_odd_out;
+						job.fn_even = fn_even_out;
+						job.img_odd = std::move(gres.img_odd);
+						job.img_even = std::move(gres.img_even);
+					}
+				}
+				if (gres.has_DW)
+				{
+					job.has_DW = true;
+					job.fn_DW = fn_avg;
+					job.img_DW = std::move(gres.img_DW);
+				}
+				async_writer_->enqueueMrc(std::move(job));
+				last_movie_used_async_writer_ = true;
+			}
+			else
+			{
+				if (gres.has_ps)
+				{
+					Image<float> PS_sum(ps_size, ps_size);
+					std::memcpy(MULTIDIM_ARRAY(PS_sum()), gres.ps_data.data(),
+					            gres.ps_data.size() * sizeof(float));
+					PS_sum.setSamplingRateInHeader(gres.ps_angpix_out, gres.ps_angpix_out);
+					PS_sum.write(fn_ps);
+				}
+				if (gres.has_noDW)
+				{
+					writeMrc2DAtomically(fn_nodw_out, gres.img_noDW, static_cast<double>(output_angpix));
+					if (gres.has_even_odd)
+					{
+						writeMrc2DAtomically(fn_odd_out, gres.img_odd, static_cast<double>(output_angpix));
+						writeMrc2DAtomically(fn_even_out, gres.img_even, static_cast<double>(output_angpix));
+					}
+				}
+				if (gres.has_DW)
+				{
+					writeMrc2DAtomically(fn_avg, gres.img_DW, static_cast<double>(output_angpix));
+				}
 			}
 
 			mic.first_frame = frames[0] + 1;
@@ -2229,6 +3613,18 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 			mic.patchX.clear(); mic.patchY.clear(); mic.patchZ.clear();
 			mic.localShiftX.clear(); mic.localShiftY.clear();
 			mic.localFitX.clear(); mic.localFitY.clear();
+			if (used_pool_slot && frames_ready_on_host && Iframes.empty() && active_pool_slot != NULL)
+			{
+				Iframes.resize(n_frames);
+				const size_t raw_elems = static_cast<size_t>(nx_raw) * static_cast<size_t>(ny_raw);
+				for (int f = 0; f < n_frames; f++)
+				{
+					Iframes[f]().resizeNoCp(1, 1, ny_raw, nx_raw);
+					std::memcpy(MULTIDIM_ARRAY(Iframes[f]()),
+					            active_pool_slot->frame_buf.data() + static_cast<size_t>(f) * raw_elems,
+					            raw_elems * sizeof(float));
+				}
+			}
 			if (!frames_ready_on_host && isCompressedMRC)
 			{
 				session.openHeader(fn_mic, frame0, req_fc, isEER, eer_upsampling, eer_grouping,
@@ -2244,7 +3640,19 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 	// =========================================================================
 	if (!frames_ready_on_host)
 	{
-		decodeAndRepairOnHost();
+		decodeAndRepairOnHost(/*prefer_pool_slot=*/false);
+	}
+	else if (used_pool_slot && Iframes.empty() && active_pool_slot != NULL)
+	{
+		Iframes.resize(n_frames);
+		const size_t raw_elems = static_cast<size_t>(nx_raw) * static_cast<size_t>(ny_raw);
+		for (int f = 0; f < n_frames; f++)
+		{
+			Iframes[f]().resizeNoCp(1, 1, ny_raw, nx_raw);
+			std::memcpy(MULTIDIM_ARRAY(Iframes[f]()),
+			            active_pool_slot->frame_buf.data() + static_cast<size_t>(f) * raw_elems,
+			            raw_elems * sizeof(float));
+		}
 	}
 
 	if (early_binning)
@@ -2813,7 +4221,7 @@ bool MotioncorrRunner::executeOwnMotionCorrectionWithPrefetch(
 		}
 
 		double dummy_cx[18], dummy_cy[18];
-		fitLocalModelFromPatches(pinputs, logfile, dummy_cx, dummy_cy);
+		fitLocalModelFromPatches(pinputs, mic, logfile, dummy_cx, dummy_cy);
 	}
 
 	// =========================================================================

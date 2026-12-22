@@ -37,6 +37,7 @@ fi
 
 # Always run headless for loss plots on clusters and batch nodes
 export MPLBACKEND=Agg
+export PYTHONUNBUFFERED=1
 
 # Resolve real script directory (handles symlinks cleanly)
 script_path="${BASH_SOURCE[0]}"

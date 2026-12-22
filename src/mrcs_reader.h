@@ -21,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <type_traits>
 #include <unistd.h>
@@ -30,9 +31,45 @@
 #include "src/filename.h"
 #include "src/float16.h"
 #include "src/image.h"
+#include "src/local_cache.h"
 
 namespace MrcsFastReader
 {
+
+// Runtime toggle for Wave 1 cold-cache NFS & reader optimizations:
+//   0 = legacy v5.0 reader behavior (96 FD cache, gap <= 2 slices, spawn/join threads)
+//   1 = v5.1 optimized (512 FD cache, byte-budgeted sparse coalescing, persistent pool) [default]
+//   2 = v5.1 optimized + live bitwise self-check against stock Image::readFromOpenFile
+inline int getIoNfsOptMode()
+{
+	static const int mode = []() -> int {
+		const char *env = std::getenv("RELION_IO_NFS_OPT");
+		if (env == NULL || env[0] == '\0')
+			return 1;
+		int v = std::atoi(env);
+		if (v < 0) return 0;
+		if (v > 2) return 2;
+		return v;
+	}();
+	return mode;
+}
+
+inline size_t getMaxCoalesceGapBytes()
+{
+	static const size_t cached = []() -> size_t {
+		size_t bytes = (1ULL << 20); // 1 MiB default gap tolerance for sparse subsets on NFS
+		const char *env = std::getenv("RELION_MRCS_MAX_GAP_KB");
+		if (env != NULL && env[0] != '\0')
+		{
+			long kb = std::strtol(env, NULL, 10);
+			if (kb <= 0) bytes = 0;
+			else if (kb > 4096) bytes = (4ULL << 20);
+			else bytes = static_cast<size_t>(kb) << 10;
+		}
+		return bytes;
+	}();
+	return cached;
+}
 
 struct MrcsStackMeta
 {
@@ -42,6 +79,7 @@ struct MrcsStackMeta
 	int mode = -1;
 	uint64_t data_offset = 1024;
 	size_t slice_bytes = 0;
+	uint64_t file_size = 0;
 	bool swap = false;
 };
 
@@ -134,6 +172,10 @@ inline void swap16InPlace(void *ptr, size_t nwords)
 
 inline bool parseMrcHeader(int fd, MrcsStackMeta &meta)
 {
+	struct stat st;
+	if (::fstat(fd, &st) != 0 || st.st_size < 1024)
+		return false;
+
 	uint8_t hdr[1024];
 	if (!preadFull(fd, hdr, 1024, 0))
 		return false;
@@ -178,6 +220,7 @@ inline bool parseMrcHeader(int fd, MrcsStackMeta &meta)
 	meta.mode = mode;
 	meta.data_offset = 1024ULL + static_cast<uint64_t>(nsymbt);
 	meta.slice_bytes = slice_bytes;
+	meta.file_size = static_cast<uint64_t>(st.st_size);
 	meta.swap = swap;
 	return true;
 }
@@ -310,8 +353,11 @@ public:
 	{
 		int fd = -1;
 		MrcsStackMeta meta;
+		bool from_local_cache = false;
+		std::string source_path;
 		Entry() = default;
-		Entry(int f, const MrcsStackMeta &m) : fd(f), meta(m) {}
+		Entry(int f, const MrcsStackMeta &m, bool cached = false, std::string src = "")
+			: fd(f), meta(m), from_local_cache(cached), source_path(std::move(src)) {}
 		~Entry()
 		{
 			if (fd >= 0)
@@ -326,13 +372,35 @@ public:
 
 	explicit MrcsFdCache(size_t max_entries = 0)
 	{
+		const bool nfs_opt = (getIoNfsOptMode() > 0);
+		struct rlimit rl;
+		bool have_rl = (::getrlimit(RLIMIT_NOFILE, &rl) == 0);
+		// On standard Linux desktops/servers, soft RLIMIT_NOFILE defaults to 1024 while
+		// hard limit is 1048576. Raising soft limit (unprivileged, up to 16384) prevents
+		// 0%-hit-rate LRU thrashing on multi-thousand-micrograph NFS datasets while
+		// staying strictly bounded inside locked containers (where rlim_max == 1024).
+		if (nfs_opt && max_entries == 0 && have_rl)
+		{
+			const rlim_t target = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 16384)
+			                      ? static_cast<rlim_t>(16384) : rl.rlim_max;
+			if (rl.rlim_cur < target)
+			{
+				struct rlimit next_rl = rl;
+				next_rl.rlim_cur = target;
+				if (::setrlimit(RLIMIT_NOFILE, &next_rl) == 0)
+					rl.rlim_cur = target;
+			}
+		}
+
 		size_t cap = max_entries;
+		bool explicit_env = false;
 		if (cap == 0)
 		{
-			cap = 96;
+			cap = nfs_opt ? 4096 : 96;
 			const char *env = std::getenv("RELION_MRCS_FD_CACHE");
 			if (env != NULL && env[0] != '\0')
 			{
+				explicit_env = true;
 				long v = std::strtol(env, NULL, 10);
 				if (v <= 0)
 					cap = 0;
@@ -340,15 +408,11 @@ public:
 					cap = static_cast<size_t>(v);
 			}
 		}
-		if (cap > 0)
+		if (cap > 0 && have_rl && rl.rlim_cur > 64)
 		{
-			struct rlimit rl;
-			if (::getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 64)
-			{
-				const size_t safe_cap = static_cast<size_t>(rl.rlim_cur / 4);
-				if (cap > safe_cap)
-					cap = safe_cap;
-			}
+			const size_t safe_cap = static_cast<size_t>(explicit_env ? (rl.rlim_cur / 2) : (rl.rlim_cur / 4));
+			if (cap > safe_cap)
+				cap = safe_cap;
 		}
 		max_entries_ = cap;
 	}
@@ -378,17 +442,49 @@ public:
 			}
 		}
 
-		// Open & parse header outside mutex so concurrent NFS opens overlap!
-		int fd = ::open(clean_path.c_str(), O_RDONLY);
-		if (fd < 0)
-			return nullptr;
+		// Open & parse header outside mutex so concurrent NFS opens/copies overlap!
+		int fd = -1;
+		bool from_cache = false;
+		std::string source_path;
 		MrcsStackMeta meta;
-		if (!parseMrcHeader(fd, meta))
+		if (relion_cache::isEnabled())
 		{
-			::close(fd);
-			return nullptr;
+			relion_cache::OpenResult cres = relion_cache::openForRead(clean_path);
+			if (cres.fd >= 0)
+			{
+				if (parseMrcHeader(cres.fd, meta))
+				{
+					if (cres.from_cache && relion_cache::getMode() == 2 && !cres.source_path.empty())
+					{
+						std::string hdr_err;
+						if (!relion_cache::verifyFdAgainstSource(cres.fd, cres.source_path, static_cast<size_t>(meta.data_offset), hdr_err))
+						{
+							::close(cres.fd);
+							REPORT_ERROR("RELION_LOCAL_CACHE=2 header self-check FAILED: " + hdr_err);
+						}
+					}
+					fd = cres.fd;
+					from_cache = cres.from_cache;
+					source_path = std::move(cres.source_path);
+				}
+				else
+				{
+					::close(cres.fd);
+				}
+			}
 		}
-		auto entry = std::make_shared<Entry>(fd, meta);
+		if (fd < 0)
+		{
+			fd = ::open(clean_path.c_str(), O_RDONLY | O_CLOEXEC);
+			if (fd < 0)
+				return nullptr;
+			if (!parseMrcHeader(fd, meta))
+			{
+				::close(fd);
+				return nullptr;
+			}
+		}
+		auto entry = std::make_shared<Entry>(fd, meta, from_cache, std::move(source_path));
 
 		if (max_entries_ == 0)
 			return entry;
@@ -464,6 +560,8 @@ inline bool readSortedStackRaw(
 		}
 	} owned_guard;
 
+	bool from_local_cache = false;
+	std::string cache_source_path;
 	if (fd_cache != nullptr)
 	{
 		cached_entry = fd_cache->acquire(clean_path);
@@ -471,23 +569,67 @@ inline bool readSortedStackRaw(
 			return false;
 		fd = cached_entry->fd;
 		meta = cached_entry->meta;
+		from_local_cache = cached_entry->from_local_cache;
+		cache_source_path = cached_entry->source_path;
 	}
 	else
 	{
-		fd = ::open(clean_path.c_str(), O_RDONLY);
+		if (relion_cache::isEnabled())
+		{
+			relion_cache::OpenResult cres = relion_cache::openForRead(clean_path);
+			if (cres.fd >= 0)
+			{
+				if (parseMrcHeader(cres.fd, meta))
+				{
+					if (cres.from_cache && relion_cache::getMode() == 2 && !cres.source_path.empty())
+					{
+						std::string hdr_err;
+						if (!relion_cache::verifyFdAgainstSource(cres.fd, cres.source_path, static_cast<size_t>(meta.data_offset), hdr_err))
+						{
+							::close(cres.fd);
+							REPORT_ERROR("RELION_LOCAL_CACHE=2 header self-check FAILED: " + hdr_err);
+						}
+					}
+					fd = cres.fd;
+					owned_guard.fd = fd;
+					owned_guard.dontneed = advise_dontneed;
+					from_local_cache = cres.from_cache;
+					cache_source_path = std::move(cres.source_path);
+				}
+				else
+				{
+					::close(cres.fd);
+				}
+			}
+		}
 		if (fd < 0)
-			return false;
-		owned_guard.fd = fd;
-		owned_guard.dontneed = advise_dontneed;
-		if (!parseMrcHeader(fd, meta))
-			return false;
+		{
+			fd = ::open(clean_path.c_str(), O_RDONLY | O_CLOEXEC);
+			if (fd < 0)
+				return false;
+			owned_guard.fd = fd;
+			owned_guard.dontneed = advise_dontneed;
+			if (!parseMrcHeader(fd, meta))
+				return false;
+		}
 	}
 
-	// Bounds check all slice indices upfront
+	// Bounds check all slice indices and byte extents upfront (fail fast on truncated stacks!)
+	const uint64_t avail_data_bytes = (meta.file_size >= meta.data_offset) ? (meta.file_size - meta.data_offset) : 0ULL;
+	const uint64_t max_valid_slices = (meta.slice_bytes > 0) ? (avail_data_bytes / static_cast<uint64_t>(meta.slice_bytes)) : 0ULL;
 	for (size_t i = 0; i < sorted_reqs.size(); i++)
 	{
-		if (sorted_reqs[i].slice_idx < 0 || sorted_reqs[i].slice_idx >= meta.nz)
+		const long int sidx = sorted_reqs[i].slice_idx;
+		if (sidx < 0 || sidx >= meta.nz)
 			return false;
+		if (static_cast<uint64_t>(sidx + 1) > max_valid_slices)
+		{
+			const uint64_t req_end = meta.data_offset + static_cast<uint64_t>(sidx + 1) * static_cast<uint64_t>(meta.slice_bytes);
+			REPORT_ERROR("MrcsFastReader: truncated MRC/MRCS file '" + std::string(clean_path)
+				+ "' (requested slice " + std::to_string(sidx + 1) + "/" + std::to_string(meta.nz)
+				+ " requires " + std::to_string(req_end) + " bytes, but file size is "
+				+ std::to_string(meta.file_size) + " bytes). Verify that the stack is not corrupted or truncated.");
+		}
 	}
 
 #ifdef POSIX_FADV_SEQUENTIAL
@@ -495,12 +637,14 @@ inline bool readSortedStackRaw(
 		(void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 #endif
 
+	const bool use_nfs_opt = (getIoNfsOptMode() > 0);
+	const size_t max_gap_bytes = use_nfs_opt ? getMaxCoalesceGapBytes() : 0;
 	const size_t sbytes = meta.slice_bytes;
 	const size_t nreq = sorted_reqs.size();
 	size_t i = 0;
 	while (i < nreq)
 	{
-		// Coalesce ascending runs where consecutive slices have gap <= 2 slices and total span <= max_coalesce_bytes
+		// Coalesce ascending runs: legacy mode breaks at gap > 2 slices; v5.1 uses byte-budgeted gap tolerance
 		const long int first_slice = sorted_reqs[i].slice_idx;
 		long int last_slice = first_slice;
 		size_t j = i + 1;
@@ -510,8 +654,16 @@ inline bool readSortedStackRaw(
 			if (next_slice < last_slice)
 				break;
 			const long int gap = next_slice - last_slice;
-			if (gap > 2)
+			if (use_nfs_opt)
+			{
+				const size_t gap_bytes = (gap > 1) ? static_cast<size_t>(gap - 1) * sbytes : 0;
+				if (gap > 2 && gap_bytes > max_gap_bytes)
+					break;
+			}
+			else if (gap > 2)
+			{
 				break;
+			}
 			const size_t new_span = static_cast<size_t>(next_slice - first_slice + 1) * sbytes;
 			if (new_span > max_coalesce_bytes)
 				break;
@@ -526,7 +678,20 @@ inline bool readSortedStackRaw(
 		const off_t file_off = static_cast<off_t>(meta.data_offset)
 		                     + static_cast<off_t>(first_slice) * static_cast<off_t>(sbytes);
 		if (!preadFull(fd, scratch_buf.data(), span_bytes, file_off))
-			return false;
+		{
+			REPORT_ERROR("MrcsFastReader: unexpected EOF or I/O error reading '" + std::string(clean_path)
+				+ "' at offset " + std::to_string(static_cast<long long>(file_off))
+				+ " (" + std::to_string(span_bytes) + " bytes, file_size=" + std::to_string(meta.file_size) + " bytes).");
+		}
+
+		if (from_local_cache && relion_cache::getMode() == 2 && !cache_source_path.empty())
+		{
+			std::string verify_err;
+			if (!relion_cache::verifyReadAgainstSource(cache_source_path, file_off, scratch_buf.data(), span_bytes, verify_err))
+			{
+				REPORT_ERROR("RELION_LOCAL_CACHE=2 live self-check FAILED: " + verify_err);
+			}
+		}
 
 #ifdef POSIX_FADV_DONTNEED
 		// For cached FDs (shared across pools/threads), advise ONLY the read byte range, never (0,0)!

@@ -22,8 +22,14 @@
 #define JAZ_NEW_INTERPOLATION_H
 
 #include "raw_image.h"
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <sstream>
 #include <src/jaz/gravis/t2Vector.h>
 #include <src/jaz/gravis/t4Matrix.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
 
 
 #define INTERPOL_WRAP(i,n) ((i) >= 0 ? (i) % (n) : -(i) % (n) ? (n) - (-(i) % (n)) : 0)
@@ -418,6 +424,99 @@ gravis::t3Vector<T> Interpolation::cubicXYGradAndValue_clip(const RawImage<T>& i
 	const T f32 = img(xi_p1, yi_p2, z);
 	const T f33 = img(xi_p2, yi_p2, z);
 
+	const int opt_mode = relion_tomo::cpuOptMode();
+	if (opt_mode > 0)
+	{
+		const double xf2 = xf * xf;
+		const double xf3 = xf2 * xf;
+		const double yf2 = yf * yf;
+		const double yf3 = yf2 * yf;
+
+		// Separable 4-point Catmull-Rom weights: w(t) = A^T [t^3, t^2, t, 1]^T
+		// and derivatives: dw(t) = A^T [3t^2, 2t, 1, 0]^T
+		const double wx0  = -0.5 * xf3 + 1.0 * xf2 - 0.5 * xf;
+		const double wx1  =  1.5 * xf3 - 2.5 * xf2 + 1.0;
+		const double wx2  = -1.5 * xf3 + 2.0 * xf2 + 0.5 * xf;
+		const double wx3  =  0.5 * xf3 - 0.5 * xf2;
+
+		const double dwx0 = -1.5 * xf2 + 2.0 * xf - 0.5;
+		const double dwx1 =  4.5 * xf2 - 5.0 * xf;
+		const double dwx2 = -4.5 * xf2 + 4.0 * xf + 0.5;
+		const double dwx3 =  1.5 * xf2 - 1.0 * xf;
+
+		const double wy0  = -0.5 * yf3 + 1.0 * yf2 - 0.5 * yf;
+		const double wy1  =  1.5 * yf3 - 2.5 * yf2 + 1.0;
+		const double wy2  = -1.5 * yf3 + 2.0 * yf2 + 0.5 * yf;
+		const double wy3  =  0.5 * yf3 - 0.5 * yf2;
+
+		const double dwy0 = -1.5 * yf2 + 2.0 * yf - 0.5;
+		const double dwy1 =  4.5 * yf2 - 5.0 * yf;
+		const double dwy2 = -4.5 * yf2 + 4.0 * yf + 0.5;
+		const double dwy3 =  1.5 * yf2 - 1.0 * yf;
+
+		const double r0  = wx0 * f00 + wx1 * f01 + wx2 * f02 + wx3 * f03;
+		const double r1  = wx0 * f10 + wx1 * f11 + wx2 * f12 + wx3 * f13;
+		const double r2  = wx0 * f20 + wx1 * f21 + wx2 * f22 + wx3 * f23;
+		const double r3  = wx0 * f30 + wx1 * f31 + wx2 * f32 + wx3 * f33;
+
+		const double dr0 = dwx0 * f00 + dwx1 * f01 + dwx2 * f02 + dwx3 * f03;
+		const double dr1 = dwx0 * f10 + dwx1 * f11 + dwx2 * f12 + dwx3 * f13;
+		const double dr2 = dwx0 * f20 + dwx1 * f21 + dwx2 * f22 + dwx3 * f23;
+		const double dr3 = dwx0 * f30 + dwx1 * f31 + dwx2 * f32 + dwx3 * f33;
+
+		const double val = wy0 * r0  + wy1 * r1  + wy2 * r2  + wy3 * r3;
+		const double gx  = wy0 * dr0 + wy1 * dr1 + wy2 * dr2 + wy3 * dr3;
+		const double gy  = dwy0 * r0 + dwy1 * r1 + dwy2 * r2 + dwy3 * r3;
+
+		if (opt_mode == 2)
+		{
+			static std::atomic<uint64_t> check_counter(0);
+			const uint64_t c = check_counter.fetch_add(1, std::memory_order_relaxed);
+			if (c < 64 || (c % 1024) == 0)
+			{
+				const gravis::d4Matrix A(
+						-1.0/2.0,  3.0/2.0, -3.0/2.0,  1.0/2.0,
+						 1.0,     -5.0/2.0,  2.0,     -1.0/2.0,
+						-1.0/2.0,  0.0,      1.0/2.0,  0.0,
+						 0.0,      1.0,      0.0,      0.0);
+
+				const gravis::d4Matrix V(
+						f00, f10, f20, f30,
+						f01, f11, f21, f31,
+						f02, f12, f22, f32,
+						f03, f13, f23, f33);
+
+				gravis::d4Matrix At = A;
+				At.transpose();
+				gravis::d4Matrix AVA = A * V * At;
+
+				const gravis::d4Vector xx(xf3, xf2, xf, 1.0);
+				const gravis::d4Vector yy(yf3, yf2, yf, 1.0);
+				const gravis::d4Vector xxd(3.0 * xf2, 2.0 * xf, 1.0, 0.0);
+				const gravis::d4Vector yyd(3.0 * yf2, 2.0 * yf, 1.0, 0.0);
+
+				const double ref_gx  = xxd.dot(AVA * yy);
+				const double ref_gy  = xx.dot(AVA * yyd);
+				const double ref_val = xx.dot(AVA * yy);
+
+				const double max_ref = std::max({1.0, std::abs(ref_gx), std::abs(ref_gy), std::abs(ref_val)});
+				const double max_err = std::max({
+						std::abs(gx - ref_gx),
+						std::abs(gy - ref_gy),
+						std::abs(val - ref_val)});
+				if (!(max_err <= 1e-12 * max_ref))
+				{
+					std::ostringstream oss;
+					oss << "Interpolation::cubicXYGradAndValue_clip: separable Catmull-Rom self-check failed (max_err="
+					    << max_err << ", limit=" << (1e-12 * max_ref) << ")";
+					relion_tomo::reportSelfCheckFailure(oss.str());
+				}
+			}
+		}
+
+		return gravis::t3Vector<T>(gx, gy, val);
+	}
+
 	const gravis::d4Matrix A(
 			-1.0/2.0,  3.0/2.0, -3.0/2.0,  1.0/2.0,
 			 1.0,     -5.0/2.0,  2.0,     -1.0/2.0,
@@ -477,6 +576,99 @@ gravis::t3Vector<T> Interpolation::cubicXYGradAndValue_raw(const RawImage<T>& im
 	const T f31 = img(xi,    yi_p2, z);
 	const T f32 = img(xi_p1, yi_p2, z);
 	const T f33 = img(xi_p2, yi_p2, z);
+
+	const int opt_mode = relion_tomo::cpuOptMode();
+	if (opt_mode > 0)
+	{
+		const double xf2 = xf * xf;
+		const double xf3 = xf2 * xf;
+		const double yf2 = yf * yf;
+		const double yf3 = yf2 * yf;
+
+		// Separable 4-point Catmull-Rom weights: w(t) = A^T [t^3, t^2, t, 1]^T
+		// and derivatives: dw(t) = A^T [3t^2, 2t, 1, 0]^T
+		const double wx0  = -0.5 * xf3 + 1.0 * xf2 - 0.5 * xf;
+		const double wx1  =  1.5 * xf3 - 2.5 * xf2 + 1.0;
+		const double wx2  = -1.5 * xf3 + 2.0 * xf2 + 0.5 * xf;
+		const double wx3  =  0.5 * xf3 - 0.5 * xf2;
+
+		const double dwx0 = -1.5 * xf2 + 2.0 * xf - 0.5;
+		const double dwx1 =  4.5 * xf2 - 5.0 * xf;
+		const double dwx2 = -4.5 * xf2 + 4.0 * xf + 0.5;
+		const double dwx3 =  1.5 * xf2 - 1.0 * xf;
+
+		const double wy0  = -0.5 * yf3 + 1.0 * yf2 - 0.5 * yf;
+		const double wy1  =  1.5 * yf3 - 2.5 * yf2 + 1.0;
+		const double wy2  = -1.5 * yf3 + 2.0 * yf2 + 0.5 * yf;
+		const double wy3  =  0.5 * yf3 - 0.5 * yf2;
+
+		const double dwy0 = -1.5 * yf2 + 2.0 * yf - 0.5;
+		const double dwy1 =  4.5 * yf2 - 5.0 * yf;
+		const double dwy2 = -4.5 * yf2 + 4.0 * yf + 0.5;
+		const double dwy3 =  1.5 * yf2 - 1.0 * yf;
+
+		const double r0  = wx0 * f00 + wx1 * f01 + wx2 * f02 + wx3 * f03;
+		const double r1  = wx0 * f10 + wx1 * f11 + wx2 * f12 + wx3 * f13;
+		const double r2  = wx0 * f20 + wx1 * f21 + wx2 * f22 + wx3 * f23;
+		const double r3  = wx0 * f30 + wx1 * f31 + wx2 * f32 + wx3 * f33;
+
+		const double dr0 = dwx0 * f00 + dwx1 * f01 + dwx2 * f02 + dwx3 * f03;
+		const double dr1 = dwx0 * f10 + dwx1 * f11 + dwx2 * f12 + dwx3 * f13;
+		const double dr2 = dwx0 * f20 + dwx1 * f21 + dwx2 * f22 + dwx3 * f23;
+		const double dr3 = dwx0 * f30 + dwx1 * f31 + dwx2 * f32 + dwx3 * f33;
+
+		const double val = wy0 * r0  + wy1 * r1  + wy2 * r2  + wy3 * r3;
+		const double gx  = wy0 * dr0 + wy1 * dr1 + wy2 * dr2 + wy3 * dr3;
+		const double gy  = dwy0 * r0 + dwy1 * r1 + dwy2 * r2 + dwy3 * r3;
+
+		if (opt_mode == 2)
+		{
+			static std::atomic<uint64_t> check_counter(0);
+			const uint64_t c = check_counter.fetch_add(1, std::memory_order_relaxed);
+			if (c < 64 || (c % 1024) == 0)
+			{
+				const gravis::d4Matrix A(
+						-1.0/2.0,  3.0/2.0, -3.0/2.0,  1.0/2.0,
+						 1.0,     -5.0/2.0,  2.0,     -1.0/2.0,
+						-1.0/2.0,  0.0,      1.0/2.0,  0.0,
+						 0.0,      1.0,      0.0,      0.0);
+
+				const gravis::d4Matrix V(
+						f00, f10, f20, f30,
+						f01, f11, f21, f31,
+						f02, f12, f22, f32,
+						f03, f13, f23, f33);
+
+				gravis::d4Matrix At = A;
+				At.transpose();
+				gravis::d4Matrix AVA = A * V * At;
+
+				const gravis::d4Vector xx(xf3, xf2, xf, 1.0);
+				const gravis::d4Vector yy(yf3, yf2, yf, 1.0);
+				const gravis::d4Vector xxd(3.0 * xf2, 2.0 * xf, 1.0, 0.0);
+				const gravis::d4Vector yyd(3.0 * yf2, 2.0 * yf, 1.0, 0.0);
+
+				const double ref_gx  = xxd.dot(AVA * yy);
+				const double ref_gy  = xx.dot(AVA * yyd);
+				const double ref_val = xx.dot(AVA * yy);
+
+				const double max_ref = std::max({1.0, std::abs(ref_gx), std::abs(ref_gy), std::abs(ref_val)});
+				const double max_err = std::max({
+						std::abs(gx - ref_gx),
+						std::abs(gy - ref_gy),
+						std::abs(val - ref_val)});
+				if (!(max_err <= 1e-12 * max_ref))
+				{
+					std::ostringstream oss;
+					oss << "Interpolation::cubicXYGradAndValue_raw: separable Catmull-Rom self-check failed (max_err="
+					    << max_err << ", limit=" << (1e-12 * max_ref) << ")";
+					relion_tomo::reportSelfCheckFailure(oss.str());
+				}
+			}
+		}
+
+		return gravis::t3Vector<T>(gx, gy, val);
+	}
 
 	const gravis::d4Matrix A(
 			-1.0/2.0,  3.0/2.0, -3.0/2.0,  1.0/2.0,

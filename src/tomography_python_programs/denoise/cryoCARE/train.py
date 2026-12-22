@@ -6,6 +6,8 @@ import starfile
 import typer
 import subprocess
 import os
+import shutil
+import tempfile
 
 from ._utils import (
     create_denoising_directory_structure,
@@ -24,6 +26,28 @@ from ..._utils.relion import relion_pipeline_job
 
 console = Console(record=True)
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '1'  
+
+_MIN_LOCAL_STAGE_FREE_BYTES = 20 * 1024 * 1024 * 1024
+
+
+def _resolve_local_stage_base(output_directory: Path) -> Optional[Path]:
+    """Return a local staging directory if enabled, on a different filesystem, and >= 20 GiB free."""
+    if os.environ.get("RELION_LOCAL_STAGE_OUT", "1") == "0":
+        return None
+    stage_base_str = os.environ.get("RELION_LOCAL_CACHE_DIR") or os.environ.get("TMPDIR")
+    if not stage_base_str:
+        return None
+    stage_base = Path(stage_base_str)
+    try:
+        if not stage_base.is_dir():
+            return None
+        if os.stat(output_directory).st_dev == os.stat(stage_base).st_dev:
+            return None
+        if shutil.disk_usage(stage_base).free < _MIN_LOCAL_STAGE_FREE_BYTES:
+            return None
+    except OSError:
+        return None
+    return stage_base
 
 
 @cli.command(name='cryoCARE:train')
@@ -76,16 +100,18 @@ def cryoCARE_train(
         console.log(f'ERROR: {e}')
         raise RuntimeError(e)
 
-    cryocare_path = str(cryocare_path)
-    if cryocare_path != "":
-        train_executable = os.path.join(cryocare_path, "cryoCARE_train.py")
+    cryocare_path_str = "" if cryocare_path is None else str(cryocare_path)
+    if cryocare_path_str == "." and not os.path.isfile(str(Path(cryocare_path_str) / "cryoCARE_train.py")):
+        cryocare_path_str = ""
+    if cryocare_path_str != "":
+        train_executable = str(Path(cryocare_path_str) / "cryoCARE_train.py")
         if not os.path.isfile(train_executable):
-            e = 'Could not find cryoCARE_train.py executable in the input path: ' + cryocare_path
+            e = 'Could not find cryoCARE_train.py executable in the input path: ' + cryocare_path_str
             console.log(f'ERROR: {e}')
             raise RuntimeError(e)
-        extract_train_data_executable = os.path.join(cryocare_path, "cryoCARE_extract_train_data.py")
+        extract_train_data_executable = str(Path(cryocare_path_str) / "cryoCARE_extract_train_data.py")
         if not os.path.isfile(extract_train_data_executable):
-            e = 'Could not find cryoCARE_extract_train_data.py executable in the input path: ' + cryocare_path
+            e = 'Could not find cryoCARE_extract_train_data.py executable in the input path: ' + cryocare_path_str
             console.log(f'ERROR: {e}')
             raise RuntimeError(e)
     else:
@@ -117,38 +143,78 @@ def cryoCARE_train(
 
     console.log('Beginning to train denoise model.')
 
-    train_data_config_json = generate_train_data_config_json(
-        even_tomos=even_tomos,
-        odd_tomos=odd_tomos,
-        training_dir=training_dir,
-        number_training_subvolumes=number_training_subvolumes,
-        subvolume_dimensions=subvolume_sidelength,
-    )
+    stage_base = _resolve_local_stage_base(output_directory)
+    local_stage_dir: Optional[Path] = None
+    if stage_base is not None:
+        local_stage_dir = Path(tempfile.mkdtemp(prefix="cryocare_train_", dir=str(stage_base)))
+        patch_dir = local_stage_dir / "training"
+        model_out_dir = local_stage_dir / "model_out"
+        patch_dir.mkdir(parents=True, exist_ok=True)
+        model_out_dir.mkdir(parents=True, exist_ok=True)
+        console.log(f'Staging cryoCARE training patches locally in {local_stage_dir}')
+    else:
+        patch_dir = training_dir
+        model_out_dir = output_directory
 
-    save_json(
-        training_dir=training_dir,
-        output_json=train_data_config_json,
-        json_prefix=TRAIN_DATA_CONFIG_PREFIX,
-    )
+    try:
+        train_data_config_json = generate_train_data_config_json(
+            even_tomos=even_tomos,
+            odd_tomos=odd_tomos,
+            training_dir=patch_dir,
+            number_training_subvolumes=number_training_subvolumes,
+            subvolume_dimensions=subvolume_sidelength,
+        )
 
-    cmd = f"{extract_train_data_executable} --conf {training_dir}/{TRAIN_DATA_CONFIG_PREFIX}.json"
-    subprocess.run(cmd, shell=True, stderr=subprocess.STDOUT)
+        save_json(
+            training_dir=training_dir,
+            output_json=train_data_config_json,
+            json_prefix=TRAIN_DATA_CONFIG_PREFIX,
+        )
 
-    train_config_json = generate_train_config_json(
-        training_dir=training_dir,
-        output_directory=output_directory,
-        model_name=MODEL_NAME,
-        gpu=gpu,
-    )
+        extract_conf = training_dir / f"{TRAIN_DATA_CONFIG_PREFIX}.json"
+        subprocess.run(
+            [extract_train_data_executable, "--conf", str(extract_conf)],
+            check=True,
+            stderr=subprocess.STDOUT,
+        )
 
-    save_json(
-        training_dir=training_dir,
-        output_json=train_config_json,
-        json_prefix=TRAIN_CONFIG_PREFIX,
-    )
+        train_config_json = generate_train_config_json(
+            training_dir=patch_dir,
+            output_directory=model_out_dir,
+            model_name=MODEL_NAME,
+            gpu=gpu,
+        )
 
-    cmd = f"{train_executable} --conf {training_dir}/{TRAIN_CONFIG_PREFIX}.json"
-    subprocess.run(cmd, shell=True)
+        save_json(
+            training_dir=training_dir,
+            output_json=train_config_json,
+            json_prefix=TRAIN_CONFIG_PREFIX,
+        )
+
+        train_conf = training_dir / f"{TRAIN_CONFIG_PREFIX}.json"
+        subprocess.run(
+            [train_executable, "--conf", str(train_conf)],
+            check=True,
+        )
+
+        if local_stage_dir is not None:
+            staged_model = model_out_dir / f"{MODEL_NAME}.tar.gz"
+            if not staged_model.exists():
+                raise RuntimeError(
+                    f"cryoCARE training completed without creating expected model archive: {staged_model}"
+                )
+            dest_model = output_directory / f"{MODEL_NAME}.tar.gz"
+            tmp_model = output_directory / f".{MODEL_NAME}.tar.gz.tmp.{os.getpid()}"
+            try:
+                shutil.copy2(staged_model, tmp_model)
+                os.replace(tmp_model, dest_model)
+            except Exception:
+                if tmp_model.exists():
+                    tmp_model.unlink()
+                raise
+    finally:
+        if local_stage_dir is not None:
+            shutil.rmtree(local_stage_dir, ignore_errors=True)
 
     save_tilt_series_stars(
         global_star=global_star,

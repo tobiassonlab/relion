@@ -7,6 +7,7 @@
 #include <src/jaz/util/image_file_helper.h>
 #include <src/jaz/tomography/reconstruction.h>
 #include <src/jaz/tomography/optimisation_set.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
 
 using namespace gravis;
 
@@ -268,6 +269,7 @@ void TomoReferenceMap::presharpen(
 	const int s = map_RS.xdim;
 
 	const double epsilon = 0.02;
+	const bool stockCompat = relion_tomo::stockBugCompat();
 
 	for (int z = 0; z < s; z++)
 	for (int y = 0; y < s; y++)
@@ -280,7 +282,11 @@ void TomoReferenceMap::presharpen(
 		const double r = sqrt(xx*xx + yy*yy + zz*zz);
 		const double rval = r / (s * padding);
 
-		if (rval > 0.0 && rval < 1.0)
+		if (rval == 0.0 && !stockCompat)
+		{
+			map_RS(x,y,z) /= 1.0 + epsilon;
+		}
+		else if (rval > 0.0 && rval < 1.0)
 		{
 			const double sinc = sin(PI * rval) / (PI * rval);
 

@@ -18,7 +18,10 @@
  * author citations must be preserved.
  ***************************************************************************/
 #include "src/projector.h"
+#include "src/cpu_skip_align_kernels.h"
 #include <cmath>
+#include <map>
+#include <utility>
 #include <src/jaz/gravis/t3Vector.h>
 #include <src/time.h>
 #include <src/jaz/image/buffered_image.h>
@@ -759,24 +762,77 @@ void Projector::computeFourierTransformMap(
 			REPORT_ERROR("BUG Projector::griddingCorrect: unrecognised interpolator scheme.");
 		const RFLOAT inv_grid_norm = (RFLOAT)1.0 / (RFLOAT)(ori_size * padding_factor);
 
-		d6_plan px = NULL, pc = NULL;
-		RFLOAT *plan_r = (RFLOAT *)D6_FFTW(malloc)(sizeof(RFLOAT) * N);
-		d6_cplx *plan_a = (d6_cplx *)D6_FFTW(malloc)(sizeof(d6_cplx) * N);
-		d6_cplx *plan_b = (d6_cplx *)D6_FFTW(malloc)(sizeof(d6_cplx) * N);
-		if (!plan_r || !plan_a || !plan_b)
-			REPORT_ERROR("Projector::computeFourierTransformMap(D6): out of memory for plan scratch");
-		#pragma omp critical(FourierTransformer_fftw_plan)
+		// Cache 1D FFTW plans (px, pc) by padded size N (immortal, protected by FFTW plan mutex)
+		struct D6PlanPair
 		{
+			d6_plan px;
+			d6_plan pc;
+		};
+		static std::map<long int, D6PlanPair> *d6_plan_cache = new std::map<long int, D6PlanPair>();
+		const bool cache_d6_plans = (cpu_sa::par3dMode() > 0);
+
+		d6_plan px = NULL, pc = NULL;
+		if (cache_d6_plans)
+		{
+			bool plan_oom = false;
+			#pragma omp critical(FourierTransformer_fftw_plan)
+			{
+				auto it = d6_plan_cache->find(N);
+				if (it != d6_plan_cache->end())
+				{
+					px = it->second.px;
+					pc = it->second.pc;
+				}
+				else
+				{
+					RFLOAT *plan_r = (RFLOAT *)D6_FFTW(malloc)(sizeof(RFLOAT) * N);
+					d6_cplx *plan_a = (d6_cplx *)D6_FFTW(malloc)(sizeof(d6_cplx) * N);
+					d6_cplx *plan_b = (d6_cplx *)D6_FFTW(malloc)(sizeof(d6_cplx) * N);
+					if (!plan_r || !plan_a || !plan_b)
+					{
+						if (plan_r) D6_FFTW(free)(plan_r);
+						if (plan_a) D6_FFTW(free)(plan_a);
+						if (plan_b) D6_FFTW(free)(plan_b);
+						plan_oom = true;
+					}
+					else
+					{
 #if defined(HAVE_FFTW_THREADS)
-			D6_FFTW(plan_with_nthreads)(1);
+						D6_FFTW(plan_with_nthreads)(1);
 #endif
-			px = D6_FFTW(plan_dft_r2c_1d)((int)N, plan_r, plan_b, FFTW_ESTIMATE);
-			pc = D6_FFTW(plan_dft_1d)((int)N, plan_a, plan_b, FFTW_FORWARD, FFTW_ESTIMATE);
+						px = D6_FFTW(plan_dft_r2c_1d)((int)N, plan_r, plan_b, FFTW_ESTIMATE);
+						pc = D6_FFTW(plan_dft_1d)((int)N, plan_a, plan_b, FFTW_FORWARD, FFTW_ESTIMATE);
 #if defined(HAVE_FFTW_THREADS)
-			D6_FFTW(plan_with_nthreads)(FourierTransformer::getFftwPlanThreads());
+						D6_FFTW(plan_with_nthreads)(FourierTransformer::getFftwPlanThreads());
 #endif
+						D6_FFTW(free)(plan_r); D6_FFTW(free)(plan_a); D6_FFTW(free)(plan_b);
+						(*d6_plan_cache)[N] = D6PlanPair{px, pc};
+					}
+				}
+			}
+			if (plan_oom)
+				REPORT_ERROR("Projector::computeFourierTransformMap(D6): out of memory for plan scratch");
 		}
-		D6_FFTW(free)(plan_r); D6_FFTW(free)(plan_a); D6_FFTW(free)(plan_b);
+		else
+		{
+			RFLOAT *plan_r = (RFLOAT *)D6_FFTW(malloc)(sizeof(RFLOAT) * N);
+			d6_cplx *plan_a = (d6_cplx *)D6_FFTW(malloc)(sizeof(d6_cplx) * N);
+			d6_cplx *plan_b = (d6_cplx *)D6_FFTW(malloc)(sizeof(d6_cplx) * N);
+			if (!plan_r || !plan_a || !plan_b)
+				REPORT_ERROR("Projector::computeFourierTransformMap(D6): out of memory for plan scratch");
+			#pragma omp critical(FourierTransformer_fftw_plan)
+			{
+#if defined(HAVE_FFTW_THREADS)
+				D6_FFTW(plan_with_nthreads)(1);
+#endif
+				px = D6_FFTW(plan_dft_r2c_1d)((int)N, plan_r, plan_b, FFTW_ESTIMATE);
+				pc = D6_FFTW(plan_dft_1d)((int)N, plan_a, plan_b, FFTW_FORWARD, FFTW_ESTIMATE);
+#if defined(HAVE_FFTW_THREADS)
+				D6_FFTW(plan_with_nthreads)(FourierTransformer::getFftwPlanThreads());
+#endif
+			}
+			D6_FFTW(free)(plan_r); D6_FFTW(free)(plan_a); D6_FFTW(free)(plan_b);
+		}
 
 		std::vector<Complex> T1((size_t)n * (size_t)n * (size_t)Kx);
 		std::vector<Complex> T2((size_t)n * (size_t)M * (size_t)Kx);
@@ -922,10 +978,13 @@ void Projector::computeFourierTransformMap(
 			D6_FFTW(free)(b);
 		}
 
-		#pragma omp critical(FourierTransformer_fftw_plan)
+		if (!cache_d6_plans)
 		{
-			D6_FFTW(destroy_plan)(px);
-			D6_FFTW(destroy_plan)(pc);
+			#pragma omp critical(FourierTransformer_fftw_plan)
+			{
+				D6_FFTW(destroy_plan)(px);
+				D6_FFTW(destroy_plan)(pc);
+			}
 		}
 #undef D6_FFTW
 
@@ -1930,9 +1989,12 @@ void Projector::rotate3D(MultidimArray<Complex > &f3d, Matrix2D<RFLOAT> &A)
 	// AND the points outside max_r should already be zero
 	// f3d.initZeros();
 
-	// Use the inverse matrix
-	Matrix2D<RFLOAT> Ainv = A.inv();
-	Ainv *= (RFLOAT)padding_factor;  // take scaling into account directly
+	// Analytic 3x3 inverse scaled by padding_factor (zero heap allocation)
+	RFLOAT ainv[9];
+	cpu_sa::computeScaledAinv3x3(A, (RFLOAT)padding_factor, ainv);
+	const RFLOAT a00 = ainv[0], a01 = ainv[1], a02 = ainv[2];
+	const RFLOAT a10 = ainv[3], a11 = ainv[4], a12 = ainv[5];
+	const RFLOAT a20 = ainv[6], a21 = ainv[7], a22 = ainv[8];
 
 	const int r_max_out = XSIZE(f3d) - 1;
 	const int r_max_out_2 = r_max_out * r_max_out;
@@ -1941,6 +2003,12 @@ void Projector::rotate3D(MultidimArray<Complex > &f3d, Matrix2D<RFLOAT> &A)
 	const int r_max_ref_2 = r_max_ref * r_max_ref;
 
 	const int r_min_NN_ref_2 = r_min_nn * r_min_nn * padding_factor * padding_factor;
+
+	const int start_y = STARTINGY(data);
+	const int start_z = STARTINGZ(data);
+	const long int data_xdim = data.xdim;
+	const long int data_yxdim = data.yxdim;
+	const Complex * __restrict__ data_p = MULTIDIM_ARRAY(data);
 
 #ifdef DEBUG
 	std::cerr << " XSIZE(f3d)= "<< XSIZE(f3d) << std::endl;
@@ -1951,13 +2019,15 @@ void Projector::rotate3D(MultidimArray<Complex > &f3d, Matrix2D<RFLOAT> &A)
 	std::cerr << " STARTINGY(data)= "<< STARTINGY(data) << std::endl;
 	std::cerr << " STARTINGZ(data)= "<< STARTINGZ(data) << std::endl;
 	std::cerr << " max_r= "<< r_max << std::endl;
-	std::cerr << " Ainv= " << Ainv << std::endl;
 #endif
 
 	for (int k = 0; k < ZSIZE(f3d); k++)
 	{
 		const int z = (k <= r_max_out)? k : k - ZSIZE(f3d);
 		const int z2 = z * z;
+		const RFLOAT xp_z = a02 * z;
+		const RFLOAT yp_z = a12 * z;
+		const RFLOAT zp_z = a22 * z;
 
 		for (int i = 0; i < YSIZE(f3d); i++)
 		{
@@ -1970,13 +2040,17 @@ void Projector::rotate3D(MultidimArray<Complex > &f3d, Matrix2D<RFLOAT> &A)
 			if (yz2 > r_max_out_2) continue;
 
 			const int x_max = FLOOR(sqrt(r_max_out_2 - yz2));
+			const RFLOAT xp_yz = a01 * y + xp_z;
+			const RFLOAT yp_yz = a11 * y + yp_z;
+			const RFLOAT zp_yz = a21 * y + zp_z;
+			Complex * __restrict__ out_row = &DIRECT_A3D_ELEM(f3d, k, i, 0);
 
 			for (int x = 0; x <= x_max; x++)
 			{
 				// Get logical coordinates in the 3D map
-				RFLOAT xp = Ainv(0,0) * x + Ainv(0,1) * y + Ainv(0,2) * z;
-				RFLOAT yp = Ainv(1,0) * x + Ainv(1,1) * y + Ainv(1,2) * z;
-				RFLOAT zp = Ainv(2,0) * x + Ainv(2,1) * y + Ainv(2,2) * z;
+				RFLOAT xp = a00 * x + xp_yz;
+				RFLOAT yp = a10 * x + yp_yz;
+				RFLOAT zp = a20 * x + zp_yz;
 
 				const int r_ref_2 = xp*xp + yp*yp + zp*zp;
 
@@ -1995,50 +2069,33 @@ void Projector::rotate3D(MultidimArray<Complex > &f3d, Matrix2D<RFLOAT> &A)
 						zp = -zp;
 					}
 
-					// Trilinear interpolation (with physical coords)
-					// Subtract STARTINGY to accelerate access to data (STARTINGX=0)
-					// In that way use DIRECT_A3D_ELEM, rather than A3D_ELEM
+					// Trilinear interpolation (with physical coords; STARTINGX=0)
 					const int x0 = FLOOR(xp);
 					const RFLOAT fx = xp - x0;
-					const int x1 = x0 + 1;
 
 					int y0 = FLOOR(yp);
 					const RFLOAT fy = yp - y0;
-					y0 -=  STARTINGY(data);
-					const int y1 = y0 + 1;
+					y0 -= start_y;
 
 					int z0 = FLOOR(zp);
 					const RFLOAT fz = zp - z0;
-					z0 -=  STARTINGZ(data);
-					const int z1 = z0 + 1;
+					z0 -= start_z;
 
-					// Matrix access can be accelerated through pre-calculation of z0*xydim etc.
-					const Complex d000 = DIRECT_A3D_ELEM(data, z0, y0, x0);
-					const Complex d001 = DIRECT_A3D_ELEM(data, z0, y0, x1);
-					const Complex d010 = DIRECT_A3D_ELEM(data, z0, y1, x0);
-					const Complex d011 = DIRECT_A3D_ELEM(data, z0, y1, x1);
-					const Complex d100 = DIRECT_A3D_ELEM(data, z1, y0, x0);
-					const Complex d101 = DIRECT_A3D_ELEM(data, z1, y0, x1);
-					const Complex d110 = DIRECT_A3D_ELEM(data, z1, y1, x0);
-					const Complex d111 = DIRECT_A3D_ELEM(data, z1, y1, x1);
+					const long int base = (long int)z0 * data_yxdim + (long int)y0 * data_xdim + x0;
+					const Complex *p00 = data_p + base;
+					const Complex *p01 = p00 + data_xdim;
+					const Complex *p10 = p00 + data_yxdim;
+					const Complex *p11 = p10 + data_xdim;
 
-					// Set the interpolated value in the 2D output array
-					// interpolate in x
-					const Complex dx00 = LIN_INTERP(fx, d000, d001);
-					const Complex dx01 = LIN_INTERP(fx, d100, d101);
-					const Complex dx10 = LIN_INTERP(fx, d010, d011);
-					const Complex dx11 = LIN_INTERP(fx, d110, d111);
-					// interpolate in y
+					const Complex dx00 = LIN_INTERP(fx, p00[0], p00[1]);
+					const Complex dx01 = LIN_INTERP(fx, p10[0], p10[1]);
+					const Complex dx10 = LIN_INTERP(fx, p01[0], p01[1]);
+					const Complex dx11 = LIN_INTERP(fx, p11[0], p11[1]);
 					const Complex dxy0 = LIN_INTERP(fy, dx00, dx10);
 					const Complex dxy1 = LIN_INTERP(fy, dx01, dx11);
-					//interpolate in z
-					DIRECT_A3D_ELEM(f3d, k, i, x) = LIN_INTERP(fz, dxy0, dxy1);
 
-					// Take complex conjugated for half with negative x
-					if (is_neg_x)
-					{
-						DIRECT_A3D_ELEM(f3d, k, i, x) = conj(DIRECT_A3D_ELEM(f3d, k, i, x));
-					}
+					const Complex val = LIN_INTERP(fz, dxy0, dxy1);
+					out_row[x] = is_neg_x ? conj(val) : val;
 
 				} // endif TRILINEAR
 				else if (interpolator == NEAREST_NEIGHBOUR )

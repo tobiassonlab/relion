@@ -23,16 +23,20 @@
 
 float fltkTextToFloat(const char* str)
 {
-	float result = -999.;
+	float result = -999.f;
 	if (str == NULL)
 		fl_message("ERROR: NULL entry for TextToFloat conversion. Check your inputs!");
 	else
 	{
 		std::string mystring = std::string(str);
 		if (mystring.substr(0,2) == "$$")
-			return 0;
-		else if (!sscanf(str, "%f", &result))
+			return 0.f;
+		char trailing = '\0';
+		if (sscanf(str, "%f %c", &result, &trailing) != 1 || !std::isfinite(result))
+		{
+			result = -999.f;
 			fl_message("ERROR: Invalid (non-numerical?) entry for TextToFloat conversion. Check your inputs!");
+		}
 	}
 	return result;
 }
@@ -68,7 +72,7 @@ ShowHelpText::ShowHelpText(const char *help)
 	int w = relion_neon::scaled(660);
 	int h = relion_neon::scaled(480);
 	relion_neon::clampWindowToWorkArea(w, h);
-	Fl_Double_Window *win = new Fl_Double_Window(w, h, "RELION-5 Neon — Help");
+	Fl_Double_Window *win = new Fl_Double_Window(w, h, "RELION-5 Neon - Help");
 	win->color(NEON_BG_DARK);
 	Fl_Text_Buffer *buff = new Fl_Text_Buffer();
 	Fl_Text_Display *disp = new Fl_Text_Display(14, 14, w - 28, h - 28, "");
@@ -187,16 +191,20 @@ void GuiEntry::initialise(int x, int y, Fl_Group * deactivate_this_group, bool _
 
 		if (!create_scheduler_gui)
 		{
-			choice = new Fl_Choice(XCOL2, y, WCOL2, height);
+			choice = new Fl_Choice(x, y, wcol2, height);
 			if (joboption.joboption_type == JOBOPTION_RADIO)
 			{
 				// Add all items to the menu
-				for (int i = 0; i < joboption.radio_options.size(); i++)
+				int default_idx = 0;
+				for (int i = 0; i < (int)joboption.radio_options.size(); i++)
 				{
 					// Add all items to the menu
 					choice->add(joboption.radio_options[i].c_str());
-					if (joboption.radio_options[i] == joboption.default_value) choice->picked(choice->mvalue());
+					if (joboption.radio_options[i] == joboption.default_value)
+						default_idx = i;
 				}
+				if (choice->size() > 1)
+					choice->value(default_idx);
 			}
 			else // boolean
 			{
@@ -227,7 +235,7 @@ void GuiEntry::initialise(int x, int y, Fl_Group * deactivate_this_group, bool _
 		{
 			int floatwidth = 50;
 			// Slider is shorter than wcol2, so that underlying input field becomes visible
-			slider = new Fl_Slider(XCOL2 + floatwidth, y, wcol2 - floatwidth, height);
+			slider = new Fl_Slider(x + floatwidth, y, std::max(20, wcol2 - floatwidth), height);
 			slider->type(1);
 			slider->callback(cb_slider, this);
 			slider->minimum(joboption.min_value);
@@ -315,6 +323,8 @@ void GuiEntry::place(JobOption &_joboption, int &y, int _deactivate_option, Fl_G
 void GuiEntry::setValue(std::string _value)
 {
 	joboption.value = _value;
+	if (inp == NULL)
+		return;
 	inp->value(_value.c_str());
 
 	// Also update menu or slider if necessary
@@ -324,14 +334,14 @@ void GuiEntry::setValue(std::string _value)
 		{
 			menu->add(_value.c_str());
 			const Fl_Menu_Item *p = menu->find_item(_value.c_str());
-			menu->picked(p);
+			if (p != NULL) menu->picked(p);
 		}
 		else
 		{
 			const Fl_Menu_Item *p = menu->find_item(inp->value());
-			if ( p ) menu->picked(p);
+			if (p != NULL) menu->picked(p);
 			// if we cant find the menu option, just pick first menu entry
-			else menu->picked(&menu->menu()[0]);
+			else if (menu->menu() != NULL) menu->picked(&menu->menu()[0]);
 		}
 	}
 	if (slider != NULL)
@@ -396,7 +406,8 @@ void GuiEntry::cb_browse(Fl_Widget* o, void* v)
 
 void GuiEntry::cb_browse_i()
 {
-	Fl_File_Chooser chooser("", joboption.pattern.c_str(), Fl_File_Chooser::SINGLE, "RELION-5 Neon — Browse");
+	if (inp == NULL) return;
+	Fl_File_Chooser chooser("", joboption.pattern.c_str(), Fl_File_Chooser::SINGLE, "RELION-5 Neon - Browse");
 
 	FileName mydir = joboption.directory;
 	mydir.replaceAllSubstrings("CURRENT_ODIR", current_browse_directory);
@@ -432,7 +443,8 @@ void GuiEntry::cb_browse_node(Fl_Widget* o, void* v) {
 
 
 void GuiEntry::cb_browse_node_i() {
-	Fl_File_Chooser chooser("", joboption.pattern.c_str(), Fl_File_Chooser::SINGLE, "RELION-5 Neon — Browse Node");
+	if (inp == NULL) return;
+	Fl_File_Chooser chooser("", joboption.pattern.c_str(), Fl_File_Chooser::SINGLE, "RELION-5 Neon - Browse Node");
 
 	FileName mylabel = joboption.node_type;
 	std::string fn_dir = (joboption.node_type_depth == 1) ?
@@ -457,7 +469,9 @@ void GuiEntry::cb_browse_node_i() {
 
 	// Get rid of the .Nodes/type/ directory-name again
 	std::string replace = std::string(relname);
-	std::string replace2 = (std::string::npos == replace.find(fn_dir.c_str())) ? replace : replace.substr(fn_dir.length()+1, replace.length());
+	std::string prefix = fn_dir + "/";
+	size_t fpos = replace.find(prefix);
+	std::string replace2 = (fpos == std::string::npos) ? replace : replace.substr(fpos + prefix.length());
 
 	FileName fn_pre, fn_jobnr, fn_post, fn_out;
 	decomposePipelineSymlinkName(replace2, fn_pre, fn_jobnr, fn_post);
@@ -476,7 +490,9 @@ void GuiEntry::cb_menu_i()
 {
 	if (!create_scheduler_gui)
 	{
+		if (menu == NULL || inp == NULL) return;
 		const Fl_Menu_Item* m = menu->mvalue();
+		if (m == NULL || m->label() == NULL) return;
 		// Set my own value
 		inp->value(m->label());
 		// In case this was a boolean that deactivates a group, do so:
@@ -485,8 +501,8 @@ void GuiEntry::cb_menu_i()
 			std::string myval = std::string(inp->value());
 			if (myval.substr(0,2) == "$$")
 				my_deactivate_group->activate();
-			else if ( actually_activate && (strcmp(inp->value(), "Yes") == 0) ||
-				!actually_activate && (strcmp(inp->value(), "No") == 0))
+			else if ((actually_activate && (strcmp(inp->value(), "Yes") == 0)) ||
+				(!actually_activate && (strcmp(inp->value(), "No") == 0)))
 				my_deactivate_group->deactivate();
 			else
 				my_deactivate_group->activate();

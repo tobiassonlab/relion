@@ -155,7 +155,8 @@ class ZernikeHelper
 						const BufferedImage<Tensor2x2<double>>& A,
 						const BufferedImage<double>& basis,
 						double lambda,
-						bool L1 = false);
+						bool L1 = false,
+						int num_threads = 1);
 
 				double gradAndValue(const std::vector<double>& x, std::vector<double>& gradDest) const;
 				double f(const std::vector<double>& x, void* tempStorage) const;
@@ -165,12 +166,24 @@ class ZernikeHelper
 
 			private:
 
+				struct ActiveAstigPix
+				{
+					double xy_r, xy_i;
+					double Axx, Axy, Ayy;
+					double b0, b1, b2;
+				};
+
 				const int w, h, fc, cc;
 				const double lambda;
 				const BufferedImage<dComplex>& xy;
 				const BufferedImage<Tensor2x2<double>>& A;
 				const BufferedImage<double>& basis;
 				const bool L1;
+				int num_threads;
+				int opt_mode;
+				bool use_compact;
+				std::vector<std::vector<ActiveAstigPix>> active_per_frame;
+				mutable bool self_check_done;
 		};
 };
 

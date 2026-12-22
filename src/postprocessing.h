@@ -57,8 +57,12 @@ public:
 
 	/////// Masking
 
-	// Perform automated masking (based on a density threshold)
+	// Perform automated masking (Neon: 15 A low-pass + background-sigma/v999 threshold + soft edge)
 	bool do_auto_mask;
+	RFLOAT auto_mask_lowpass;
+	RFLOAT auto_mask_extend_A;
+	RFLOAT auto_mask_edge_A;
+	RFLOAT auto_mask_thresh;
 
 	// Write half maps as well
 	bool write_halfmaps;

@@ -68,6 +68,8 @@ class FFT
 
 		class DoublePlan;
 		class FloatPlan;
+		class DoublePlanCache;
+		class FloatPlanCache;
 
 		typedef enum
 		{
@@ -117,28 +119,56 @@ class FFT
 				bool preserveInput = true);
 
 
-		// Four transforms using array-specific plans.
-		// The plan will be created ad-hoc.
-		// If the two arrays are memory-aligned,
-		// SIMD will be used (if available)
+		// Four transforms using array-specific plans (or thread-local cached
+		// FFTW_UNALIGNED plans when relion_tomo::cpuOptMode() > 0).
+		// When num_threads > 1 and transforming a 3D volume outside an OpenMP
+		// parallel region, multi-threaded FFTW planning is used if available.
 		static void FourierTransform(
 				BufferedImage<double>& src,
 				BufferedImage<dComplex>& dest,
-				Normalization normalization = FwdOnly);
+				Normalization normalization = FwdOnly,
+				int num_threads = 1);
 
 		static void inverseFourierTransform(
 				BufferedImage<dComplex>& src,
 				BufferedImage<double>& dest,
 				Normalization normalization = FwdOnly,
-				bool preserveInput = true);
+				bool preserveInput = true,
+				int num_threads = 1);
 
 
 		static void FourierTransform(
 				BufferedImage<float>& src,
 				BufferedImage<fComplex>& dest,
-				Normalization normalization = FwdOnly);
+				Normalization normalization = FwdOnly,
+				int num_threads = 1);
 
 		static void inverseFourierTransform(
+				BufferedImage<fComplex>& src,
+				BufferedImage<float>& dest,
+				Normalization normalization = FwdOnly,
+				bool preserveInput = true,
+				int num_threads = 1);
+
+		// Lightweight 2D cached-plan helpers (uses thread-local FFTW_UNALIGNED
+		// single-direction plans when relion_tomo::cpuOptMode() > 0).
+		static void FourierTransform2D_cached(
+				BufferedImage<double>& src,
+				BufferedImage<dComplex>& dest,
+				Normalization normalization = FwdOnly);
+
+		static void inverseFourierTransform2D_cached(
+				BufferedImage<dComplex>& src,
+				BufferedImage<double>& dest,
+				Normalization normalization = FwdOnly,
+				bool preserveInput = true);
+
+		static void FourierTransform2D_cached(
+				BufferedImage<float>& src,
+				BufferedImage<fComplex>& dest,
+				Normalization normalization = FwdOnly);
+
+		static void inverseFourierTransform2D_cached(
 				BufferedImage<fComplex>& src,
 				BufferedImage<float>& dest,
 				Normalization normalization = FwdOnly,
@@ -427,6 +457,30 @@ class FFT
 				int w, h, d;
 				float *realPtr, *complexPtr;
 				std::shared_ptr<Plan> plan;
+		};
+
+		// Thread-safe, thread-local L1 + process-wide L2 single-direction
+		// FFTW_UNALIGNED plan caches keyed by (dims, nx, ny, nz, is_forward, nthreads).
+		class DoublePlanCache
+		{
+			public:
+				static fftw_plan getPlan(
+						int w, int h, int d,
+						bool is_forward,
+						int nthreads = 1,
+						double* real_hint = nullptr,
+						fftw_complex* complex_hint = nullptr);
+		};
+
+		class FloatPlanCache
+		{
+			public:
+				static fftwf_plan getPlan(
+						int w, int h, int d,
+						bool is_forward,
+						int nthreads = 1,
+						float* real_hint = nullptr,
+						fftwf_complex* complex_hint = nullptr);
 		};
 
 };

@@ -25,11 +25,14 @@
  *                        = 0          : disable (use per-particle stageC)
  *                        = 2          : enable + live self-check vs single-particle stageC
  *   RELION_E1_SUBTILE    = 4 (default, clamped 1..8): micro-tile width b_sub
- *   RELION_E1_MAX_P      = 14000 (default, clamped >= 1): max coarse Fourier pixel count P
- *                          for standalone E1 (without global A2 or local E2 GEMM)
+ *   RELION_E1_MAX_P      = auto (default, clamped >= 1): max coarse Fourier pixel count P
+ *                          for standalone E1 (without global A2 or local E2 GEMM); dynamically
+ *                          scales box cap [166..512] -> P in [14000..131584] to GPU SM count,
+ *                          L2 cache, and free VRAM (forced to baseline 14000 under RELION_STOCK_PARITY=1)
  */
 
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -44,6 +47,7 @@
 #include "src/acc/cuda/custom_allocator.cuh"
 #include "src/acc/cuda/d8_hist_thresh.cuh"
 #include "src/acc/cuda/d10_sparse_cand.cuh"
+#include "src/acc/cuda/e2_local_batch.cuh"
 
 namespace e1 {
 
@@ -77,12 +81,7 @@ inline int subTile()
 
 inline long maxStandaloneP()
 {
-	static const long p = []() {
-		const char *e = std::getenv("RELION_E1_MAX_P");
-		long v = (e && *e) ? std::atol(e) : 14000L;
-		return (v < 1L) ? 1L : v;
-	}();
-	return p;
+	return e2::e1MaxStandaloneP(-1);
 }
 
 constexpr int kE1Threads = 256;

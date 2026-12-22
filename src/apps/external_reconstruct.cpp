@@ -72,25 +72,7 @@ class ext_recons_parameters
 	void initThreading()
 	{
 		nr_threads = std::max(1, nr_threads);
-#ifdef _OPENMP
-		omp_set_num_threads(nr_threads);
-#endif
-#if defined(HAVE_FFTW_THREADS) && !defined(MKLFFT)
-		static bool fftw_threads_inited = false;
-		if (!fftw_threads_inited)
-		{
-			if (fftw_init_threads() == 0)
-				REPORT_ERROR("Multithreaded FFTW (double) failed to initialize");
-			if (fftwf_init_threads() == 0)
-				REPORT_ERROR("Multithreaded FFTW (float) failed to initialize");
-			fftw_threads_inited = true;
-		}
-		fftw_plan_with_nthreads(nr_threads);
-		fftwf_plan_with_nthreads(nr_threads);
-#endif
-#if defined(MKLFFT) || defined(HAVE_FFTW_THREADS)
-		FourierTransformer::setFftwPlanThreads(nr_threads);
-#endif
+		relionInitCpuThreading(nr_threads);
 	}
 
 	void read(int argc, char **argv)

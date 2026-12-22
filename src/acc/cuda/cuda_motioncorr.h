@@ -104,6 +104,14 @@ struct CudaMotionCorrConfig
 	bool write_float16 = false;
 	double dw_angpix = 1.0;
 	std::vector<double> doses; // length n_frames (when do_dose_weighting)
+
+	// SPA-U3 pipeline toggle & host copy concurrency:
+	//   gpu_pipe_mode = 0: synchronous single-buffer / batch-1 patch R2C baseline
+	//   gpu_pipe_mode >= 1: double-buffered pinned h_stage[2] + dual-stream copy/compute + batched patch R2C
+	int gpu_pipe_mode = 0;
+	int n_host_threads = 1;
+	// Internal self-check helper: replay hot-pixel RNG decisions captured during previous Pass-1 GPU run
+	bool replay_last_pass1_rng = false;
 };
 
 // Callback to decode frames [f_start, f_start + count) directly into caller-provided

@@ -18,6 +18,7 @@
  * author citations must be preserved.
  ***************************************************************************/
 
+#include <mutex>
 #include "src/time.h"
 
 /* Time managing ----------------------------------------------------------- */
@@ -112,6 +113,9 @@ void init_progress_bar(long total)
 // routine must be in ascending order, ie, 0, 1, 2, ... No. elements
 void progress_bar(long rlen)
 {
+	static std::mutex progress_mutex;
+	std::lock_guard<std::mutex> lk(progress_mutex);
+
 	static time_t startt, prevt;
 	time_t currt;
 	static long totlen;
@@ -127,29 +131,35 @@ void progress_bar(long rlen)
 	{
 		totlen = -rlen;
 		prevt = startt = currt;
-		fprintf(stdout, "000/??? sec ");
-		fprintf(stdout, "~~(,_,\">");
-		for (i = 1; i < 10; i++)
-			fprintf(stdout, "      ");
-		fprintf(stdout, "    [oo]");
-		fflush(stdout);
+		char buf[256];
+		int pos = snprintf(buf, sizeof(buf), "000/??? sec ~~(,_,\">");
+		for (i = 1; i < 10 && pos < (int)sizeof(buf) - 16; i++)
+			pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "      ");
+		if (pos < (int)sizeof(buf) - 10)
+			pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "    [oo]");
+		if (pos > 0)
+		{
+			fwrite(buf, 1, (size_t)pos, stdout);
+			fflush(stdout);
+		}
 	}
 	else if (totlen > 0)
 	{
+		const long clamped = (rlen > totlen) ? totlen : rlen;
 		t1 = currt - startt; // Elapsed time
-		t2 = (long)(t1 * (float)totlen / rlen); // Total time
+		t2 = (long)((double)t1 * (double)totlen / (double)clamped); // Total time
 
 		hour = 0;
 		min = 0;
 		if (t2 > 60)
 		{
-			m1 = (float)t1 / 60.0;
-			m2 = (float)t2 / 60.0;
+			m1 = (float)t1 / 60.0f;
+			m2 = (float)t2 / 60.0f;
 			min = 1;
 			if (m2 > 60)
 			{
-				h1 = (float)m1 / 60.0;
-				h2 = (float)m2 / 60.0;
+				h1 = m1 / 60.0f;
+				h2 = m2 / 60.0f;
 				hour = 1;
 				min = 0;
 			}
@@ -159,38 +169,48 @@ void progress_bar(long rlen)
 		else
 			min = 0;
 
+		char buf[256];
+		int pos = 0;
 		if (hour)
-			fprintf(stdout, "\r%3.2f/%3.2f %s ", h1, h2, "hrs");
+			pos = snprintf(buf, sizeof(buf), "\r%3.2f/%3.2f %s ", h1, h2, "hrs");
 		else if (min)
-			fprintf(stdout, "\r%3.2f/%3.2f %s ", m1, m2, "min");
+			pos = snprintf(buf, sizeof(buf), "\r%3.2f/%3.2f %s ", m1, m2, "min");
 		else
-			fprintf(stdout, "\r%4u/%4u %s ", (int)t1, (int)t2, "sec");
+			pos = snprintf(buf, sizeof(buf), "\r%4u/%4u %s ", (unsigned int)t1, (unsigned int)t2, "sec");
 
-		i = (int)(60 * (1 - (float)(totlen - rlen) / totlen));
-		while (i--)
-			fprintf(stdout, ".");
-		fprintf(stdout, "~~(,_,\">");
-		if (rlen >= totlen)
+		i = (int)(60.0 * (1.0 - (double)(totlen - clamped) / (double)totlen));
+		if (i < 0) i = 0;
+		if (i > 60) i = 60;
+		while (i-- > 0 && pos < (int)sizeof(buf) - 32)
+			buf[pos++] = '.';
+		if (pos < (int)sizeof(buf) - 24)
+			pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "~~(,_,\">");
+		if (clamped >= totlen)
 		{
-			fprintf(stdout, " yum!\n");
+			if (pos < (int)sizeof(buf) - 8)
+				pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, " yum!\n");
 			totlen = 0;
 		}
-        else
-        {
-            i = (int)(60 * (float)(totlen - rlen) / totlen);
-            const char* cheese = "";
-            if (i >= 3) cheese = "[oo]";
-            else if (i==2) cheese = "oo]";
-            else if (i==1) cheese = "o]";
-            else if (i==0) cheese = "]";
-            while (i-- > 3)
-            {
-                fprintf(stdout, " ");
-            }
-
-            fprintf(stdout, cheese);
-        }
-		fflush(stdout);
+		else
+		{
+			i = (int)(60.0 * (double)(totlen - clamped) / (double)totlen);
+			if (i < 0) i = 0;
+			if (i > 60) i = 60;
+			const char* cheese = "";
+			if (i >= 3) cheese = "[oo]";
+			else if (i == 2) cheese = "oo]";
+			else if (i == 1) cheese = "o]";
+			else if (i == 0) cheese = "]";
+			while (i-- > 3 && pos < (int)sizeof(buf) - 8)
+				buf[pos++] = ' ';
+			if (pos < (int)sizeof(buf) - 6)
+				pos += snprintf(buf + pos, sizeof(buf) - (size_t)pos, "%s", cheese);
+		}
+		if (pos > 0)
+		{
+			fwrite(buf, 1, (size_t)pos, stdout);
+			fflush(stdout);
+		}
 		prevt = currt;
 	}
 }

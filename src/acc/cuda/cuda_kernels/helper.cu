@@ -530,6 +530,95 @@ __global__ void cuda_kernel_cosineFilter(	XFLOAT *vol,
 	}
 }
 
+__global__ void cuda_kernel_cosineFilterFromSums(	XFLOAT *vol,
+													long int vol_size,
+													long int xdim,
+													long int ydim,
+													long int zdim,
+													long int xinit,
+													long int yinit,
+													long int zinit,
+													bool do_noise,
+													XFLOAT *noise,
+													XFLOAT radius,
+													XFLOAT radius_p,
+													XFLOAT cosine_width,
+													const XFLOAT *g_sum,
+													const XFLOAT *g_sum_bg,
+													int n_sums)
+{
+	__shared__ XFLOAT s_bg_value;
+	const int tid = threadIdx.x;
+	if (!do_noise)
+	{
+		if (tid == 0)
+		{
+			double total_sum = 0.0;
+			double total_sum_bg = 0.0;
+			for (int i = 0; i < n_sums; i++)
+			{
+				total_sum    += (double)g_sum[i];
+				total_sum_bg += (double)g_sum_bg[i];
+			}
+			s_bg_value = (total_sum > 0.0) ? (XFLOAT)(total_sum_bg / total_sum) : (XFLOAT)0.0;
+		}
+		__syncthreads();
+	}
+	const XFLOAT bg_value = do_noise ? (XFLOAT)0.0 : s_bg_value;
+
+	const int bid = blockIdx.x;
+	const int xd = (int)xdim;
+	const int xyd = (int)(xdim * ydim);
+	const int xi = (int)xinit;
+	const int yi = (int)yinit;
+	const int zi = (int)zinit;
+
+	const XFLOAT radius2   = (radius   >  (XFLOAT)0.0) ? (radius   * radius)   : (XFLOAT)-1.0;
+	const XFLOAT radius_p2 = (radius_p >= (XFLOAT)0.0) ? (radius_p * radius_p) : (XFLOAT)-1.0;
+	const XFLOAT inv_cosine_width = (cosine_width != (XFLOAT)0.0) ? ((XFLOAT)1.0 / cosine_width) : (XFLOAT)0.0;
+
+	const long int texel_pass_num = ceilfracf(vol_size, SOFTMASK_BLOCK_SIZE * gridDim.x);
+	long int texel = (long int)bid * SOFTMASK_BLOCK_SIZE * texel_pass_num + tid;
+
+	for (long int pass = 0; pass < texel_pass_num; pass++, texel += SOFTMASK_BLOCK_SIZE)
+	{
+		if (texel < vol_size)
+		{
+			const int t32 = (int)texel;
+			int z = t32 / xyd;
+			int rem = t32 - z * xyd;
+			int y = rem / xd;
+			int x = rem - y * xd;
+
+			z -= zi;
+			y -= yi;
+			x -= xi;
+
+			const XFLOAT r2 = (XFLOAT)(x * x + y * y + z * z);
+			if (r2 < radius2)
+				continue;
+
+			const XFLOAT defVal = do_noise ? __ldg(&noise[texel]) : bg_value;
+			if (r2 > radius_p2)
+			{
+				vol[texel] = defVal;
+			}
+			else
+			{
+#if defined(ACC_DOUBLE_PRECISION)
+				const XFLOAT r = sqrt(r2);
+				const XFLOAT raisedcos = 0.5 + 0.5 * cospi((radius_p - r) * inv_cosine_width);
+#else
+				const XFLOAT r = sqrtf(r2);
+				const XFLOAT raisedcos = 0.5f + 0.5f * cospif((radius_p - r) * inv_cosine_width);
+#endif
+				const XFLOAT v = __ldg(&vol[texel]);
+				vol[texel] = v * ((XFLOAT)1.0 - raisedcos) + defVal * raisedcos;
+			}
+		}
+	}
+}
+
 __global__ void cuda_kernel_probRatio(  XFLOAT *d_Mccf,
 										XFLOAT *d_Mpsi,
 										XFLOAT *d_Maux,

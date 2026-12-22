@@ -277,7 +277,20 @@ int readMRC(long int img_select, bool isStack=false, const FileName &name="")
 
 	freeMemory(header, sizeof(MRChead));
 
-	return readData(fimg, img_select, datatype, 0);
+	int ret = readData(fimg, img_select, datatype, 0);
+	if (ret < 0)
+	{
+		struct stat st;
+		long long actual_bytes = -1;
+		if (fimg != NULL && ::fstat(::fileno(fimg), &st) == 0)
+			actual_bytes = static_cast<long long>(st.st_size);
+		REPORT_ERROR("rwMRC: truncated or unreadable MRC/MRCS file '" + std::string(name)
+			+ "' (slice " + integerToString(img_select)
+			+ ", file_size=" + std::to_string(actual_bytes)
+			+ " bytes, readData=" + integerToString(ret)
+			+ "). Verify that the stack is not corrupted or truncated.");
+	}
+	return ret;
 }
 
 /** MRC Writer
@@ -535,9 +548,13 @@ int writeMRC(long int img_select, bool isStack=false, const int mode=WRITE_OVERW
 	fl.l_type   = F_WRLCK;
 	fcntl(fileno(fimg), F_SETLKW, &fl); /* locked */
 
+	bool write_err = false;
 	// Write header
-	if(mode == WRITE_OVERWRITE || mode == WRITE_APPEND)
-		fwrite(header, MRCSIZE, 1, fimg);
+	if (mode == WRITE_OVERWRITE || mode == WRITE_APPEND)
+	{
+		if (fwrite(header, MRCSIZE, 1, fimg) != 1)
+			write_err = true;
+	}
 	freeMemory(header, sizeof(MRChead));
 
 	// Stream conversion + fwrite in <= 16 MiB stripes to avoid 2+ GiB transient allocations on padded 3D arrays
@@ -546,7 +563,7 @@ int writeMRC(long int img_select, bool isStack=false, const int mode=WRITE_OVERW
 		? std::min<size_t>(datasize_n, std::max<size_t>(1, (16ULL << 20) / elem_bytes))
 		: datasize_n;
 	const size_t stripe_bytes = stripe_elems * elem_bytes;
-	char* fdata = (stripe_bytes > 0) ? (char*)askMemory(stripe_bytes) : NULL;
+	char* fdata = (!write_err && stripe_bytes > 0) ? (char*)askMemory(stripe_bytes) : NULL;
 
 	auto writeStriped = [&](const T *src_base)
 	{
@@ -555,32 +572,44 @@ int writeMRC(long int img_select, bool isStack=false, const int mode=WRITE_OVERW
 		{
 			const size_t chunk = std::min<size_t>(stripe_elems, datasize_n - done);
 			castPage2Datatype(const_cast<T *>(src_base + done), fdata, output_type, chunk);
-			fwrite(fdata, chunk * elem_bytes, 1, fimg);
+			if (fwrite(fdata, chunk * elem_bytes, 1, fimg) != 1)
+			{
+				write_err = true;
+				return;
+			}
 			done += chunk;
 		}
 	};
 
-	if ( NSIZE(data) == 1 && mode==WRITE_OVERWRITE)
+	if (!write_err)
 	{
-		writeStriped(MULTIDIM_ARRAY(data));
-	}
-	else
-	{
-		if (mode == WRITE_APPEND)
-			fseeko(fimg, 0, SEEK_END);
-		else if (mode == WRITE_REPLACE)
+		if ( NSIZE(data) == 1 && mode==WRITE_OVERWRITE)
 		{
-			fseeko(fimg, (off_t)offset + (off_t)datasize * (off_t)img_select, SEEK_SET);
+			writeStriped(MULTIDIM_ARRAY(data));
 		}
-
-		for (size_t i = imgStart; i < imgEnd; i++)
+		else
 		{
-			writeStriped(MULTIDIM_ARRAY(data) + i * datasize_n);
+			if (mode == WRITE_APPEND)
+			{
+				if (fseeko(fimg, 0, SEEK_END) != 0)
+					write_err = true;
+			}
+			else if (mode == WRITE_REPLACE)
+			{
+				if (fseeko(fimg, (off_t)offset + (off_t)datasize * (off_t)img_select, SEEK_SET) != 0)
+					write_err = true;
+			}
+
+			for (size_t i = imgStart; i < imgEnd && !write_err; i++)
+			{
+				writeStriped(MULTIDIM_ARRAY(data) + i * datasize_n);
+			}
 		}
 	}
 
 	// Flush stdio buffer BEFORE releasing fcntl write lock
-	fflush(fimg);
+	if (!write_err && (fflush(fimg) != 0 || ferror(fimg)))
+		write_err = true;
 
 	// Unlock the file
 	fl.l_type = F_UNLCK;
@@ -588,6 +617,9 @@ int writeMRC(long int img_select, bool isStack=false, const int mode=WRITE_OVERW
 
 	if (fdata != NULL)
 		freeMemory(fdata, stripe_bytes);
+
+	if (write_err)
+		REPORT_ERROR(std::string("writeMRC: failed to write image data to ") + filename + " (disk full or I/O error)");
 
 	return(0);
 }

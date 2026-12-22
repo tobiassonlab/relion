@@ -38,6 +38,7 @@
 #include "src/acc/cuda/architecture_policy.h"
 #include "src/acc/cuda/cuda_settings.h"
 #include "src/acc/cuda/cuda_kernels/cuda_device_utils.cuh"
+#include "src/acc/cuda/bp_compact.h"
 
 namespace d9z {
 
@@ -765,7 +766,8 @@ cuda_kernel_backproject3D_z(
 	unsigned mdl_y,
 	int mdl_inity,
 	int mdl_initz,
-	DevTables tab)
+	DevTables tab,
+	const bpcompact::BpCompactPlane * __restrict__ d_planes = nullptr)
 {
 	__shared__ XFLOAT s_eul[6];
 	__shared__ int    s_ux[kBlockThreads];
@@ -820,11 +822,24 @@ cuda_kernel_backproject3D_z(
 
 	auto flushCell = [&]() {
 		if (!have) return;
-		const size_t i000 = cur_i000;
-		const size_t i010 = i000 + (size_t)mdl_x;
-		const size_t i100 = i000 + mdl_xy;
-		const size_t i110 = i100 + (size_t)mdl_x;
-		const size_t idx[8] = { i000, i000 + 1, i010, i010 + 1, i100, i100 + 1, i110, i110 + 1 };
+		size_t idx[8];
+		if (d_planes != nullptr)
+		{
+			int fx0, fy0, fz0;
+			bpcompact::unpackCellKey(cur_i000, fx0, fy0, fz0);
+			bpcompact::bpCompactCellIndices(fx0, fy0, fz0, d_planes, idx);
+		}
+		else
+		{
+			const size_t i000 = cur_i000;
+			const size_t i010 = i000 + (size_t)mdl_x;
+			const size_t i100 = i000 + mdl_xy;
+			const size_t i110 = i100 + (size_t)mdl_x;
+			idx[0] = i000; idx[1] = i000 + 1;
+			idx[2] = i010; idx[3] = i010 + 1;
+			idx[4] = i100; idx[5] = i100 + 1;
+			idx[6] = i110; idx[7] = i110 + 1;
+		}
 #pragma unroll
 		for (int k = 0; k < 8; k++)
 		{
@@ -965,7 +980,9 @@ cuda_kernel_backproject3D_z(
 				const XFLOAT fz = zp - (XFLOAT)z0;
 				z0 -= mdl_initz;
 
-				const size_t i000 = (size_t)z0 * mdl_xy + (size_t)y0 * (size_t)mdl_x + (size_t)x0;
+				const size_t i000 = (d_planes != nullptr)
+						? bpcompact::packCellKey(x0, y0, z0)
+						: ((size_t)z0 * mdl_xy + (size_t)y0 * (size_t)mdl_x + (size_t)x0);
 				if (have && cur_i000 != i000)
 					flushCell();
 				cur_i000 = i000;
@@ -1005,7 +1022,7 @@ inline unsigned computeOccNy(unsigned npxb, unsigned long orientation_num, int d
 	unsigned ny = 1u;
 	if (npxb < resident)
 	{
-		const unsigned max_ny_cap = relion_cuda::isLargeL2(prof) ? 16u : 4u;
+		const unsigned max_ny_cap = relion_cuda::isMidOrLargeL2(prof) ? 16u : 4u;
 		const unsigned long occ_cap = (4ul * (unsigned long)resident + (unsigned long)npxb - 1ul) / (unsigned long)npxb;
 		const unsigned long ori_cap = std::max<unsigned long>(1ul, orientation_num / 8ul);
 		ny = (unsigned)std::min<unsigned long>((unsigned long)max_ny_cap, std::min(occ_cap, ori_cap));

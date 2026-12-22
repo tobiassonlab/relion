@@ -1,6 +1,6 @@
 # Opt-In Algorithmic Extensions & Ecosystem Tools
 
-In addition to the default, strictly math-preserving performance engine, **RELION-5 Neon** includes an **opt-in** suite of modern single-particle cryo-EM algorithmic extensions, anisotropy restoration tools, diagnostics, and FLTK GUI integrations.
+In addition to the default, math-preserving performance engine, **RELION-5 Neon** includes an **opt-in** suite of modern single-particle cryo-EM algorithmic extensions, anisotropy restoration tools, diagnostics, and FLTK GUI integrations.
 
 > **Strict Opt-In & Compatibility Guarantee**
 > - **100% Opt-In**: When none of the flags or GUI controls below are enabled, RELION-5 Neon executes stock RELION 5.1.1 algorithms identically.
@@ -86,7 +86,8 @@ For each micrograph $m$ with $N_m \ge N_{\min}$ particles, independent ML estima
 Once 3D auto-refine passes `--dynamic_automask_min_res` (default `12.0 A`) and `--dynamic_automask_min_iter` (default `3`), Neon forms the symmetric half-map average, low-pass filters it (`--dynamic_automask_lowpass`, default `15.0 A`), thresholds positive density, dilates by `--dynamic_automask_extend` (`6.0 A`), and applies a raised-cosine soft edge (`--dynamic_automask_edge`, `12.0 A`) in physical Angstroms.
 
 - **Optional Outer Envelope (`--dynamic_automask_envelope <mask.mrc>`)**: Element-wise product with a loose outer mask prevents mask expansion into micelles, nanodiscs, or neighboring particles.
-- **Unbiased FSC**: Automatically enables phase-randomized solvent-corrected FSC (`--solvent_correct_fsc`) and writes `run_itNNN_dynamic_mask.mrc` for inspection.
+- **Unbiased FSC & Persistent Mask Output (`v5.0.8`)**: Automatically enables phase-randomized solvent-corrected FSC (`--solvent_correct_fsc`), writes per-iteration `run_itNNN_dynamic_mask.mrc` files, atomically maintains `run_dynamic_mask.mrc`, and registers `run_dynamic_mask.mrc` as a `Mask3D.mrc.relion` output node for direct use in `PostProcess`, `CtfRefine`, and `Display:`.
+- **Direct `PostProcess --auto_mask` (`v5.0.8`)**: `relion_postprocess` also exposes opt-in `--auto_mask` (`--automask_lowpass 15`, `--automask_extend 6`, `--automask_edge 12` A, optional `--automask_threshold`, available on both CPU and FP64 `--gpu` and on the `PostProcess` `Neon` tab), saving `postprocess_automask.mrc` as a `Mask3D.mrc.relion` output node and running standard Chen phase-randomized FSC.
 
 ---
 
@@ -114,7 +115,7 @@ Tracks `current_changes_optimal_classes` each iteration and cleanly triggers con
 
 ## 6. Out-of-Process Ecosystem Tools (`neon_tools/`)
 
-- **SideSplitter v1.2 GPU (`relion_sidesplitter_neon`)**: Native OpenMP + CUDA cuFFT local-SNR half-map regularization (zero neural network weights, ~6-10x faster than CPU SideSplitter, `/dev/shm` IPC).
+- **SideSplitter v1.2 GPU (`relion_sidesplitter_neon`)**: Native OpenMP + CUDA cuFFT local-SNR half-map regularization (zero neural network weights, `35.5x-61.2x` faster than Stock CPU SideSplitter, `/dev/shm` IPC). Starting in `v5.0.3`, `relion_refine` / `relion_refine_mpi` automatically forward each rank's assigned `--gpu` device ID into `SIDESPLITTER_GPU` when unset (`RELION_SIDESPLITTER_AUTO_GPU=1` default); manually exporting `SIDESPLITTER_GPU=0:1` (or `0`) is only needed to override or for standalone CLI runs.
 - **spIsoNet Fixed-AMP (`relion_spisonet_neon`)**: Self-supervised 3D CNN anisotropy restoration with persistent `/dev/shm` daemon and GPU 3DFSC hook. **Always prefer Post-Hoc over In-Loop**: post-hoc runs in 3-13 min (30-100x faster than in-loop) and produces sharper, more isotropic maps.
 - **Diagnostics & Curation CLI (`relion_neon_diag`)**: Vectorized GPU/OpenMP 3DFSC, Sphericity, cFAR, tFAR, exact $SCF^*$, quality-aware angular rebalancing (`orient --rebalance`), Class3D convergence audit (`class3d`), and per-particle scale EM-GMM audit (`scale`).
 - **RECOVAR (`relion_recovar`)**: Continuous conformational heterogeneity in an isolated Python 3.11 / JAX CUDA 12 conda environment (`recovar-neon`) with automatic `--zdim >= 4` and `--mask from_halfmaps` guardrails.
@@ -122,44 +123,52 @@ Tracks `current_changes_optimal_classes` each iteration and cleanly triggers con
 
 ---
 
-## 7. Anonymized Empirical Validation Summary
+## 7. 100% Public Empirical Validation Summary (`EMPIAR-10028` 80S Ribosome)
 
-> *Note: The validation matrix below summarizes numerical metrics from an internal 191,259-particle tilted+untilted single-particle cryo-EM test dataset (`352^3`, `1.0152 A/px`) evaluated with standardized `relion_postprocess`, `relion_neon_diag orient`, and > 6.0 A phase-randomized null controls. Public EMPIAR validation tables will be added in a future update.*
+> *Note: All validation metrics below come from 100% public **EMPIAR-10028** (`360^3`, `1.34 A/px`) and **EMPIAR-10204** (`256^3`, `0.885 A/px`) runs evaluated with standardized `relion_postprocess` and `relion_neon_diag`. Final maps and evaluation tables are archived openly on Zenodo ([`10.5281/zenodo.25421024`](https://doi.org/10.5281/zenodo.25421024)).*
 
-### A. Global `352^3` Reconstructions (191,259 Particles, All `PR_max < 0.05`)
+### A. Phase-Randomized `> 6.0 A` Null Controls (`EMPIAR-10028`, `30,000` Particles, `360^3`)
 
-| Method | PostProcess Res (A) | B-factor (A^2) | 3DFSC Res (A) | cFAR | tFAR | Sphericity | SCF* | Peak VRAM (GB) |
+To verify that opt-in extensions do not hallucinate high-frequency resolution beyond the true signal limit, particles were phase-randomized beyond `6.0 A` and refined from scratch with Stock RELION 5.1.1 vs Neon opt-in extensions (`2x RTX 4090`):
+
+| Method (`> 6.0 A` Phase-Randomized Null Input) | Wall Time | Speedup | Peak VRAM | PostProcess Res (A) | Delta vs Stock (A) | Sphericity | cFAR | tFAR |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| External NU-Refine reference | 2.84 | - | 2.88 | 0.004 | 0.293 | 0.771 | 0.457 | - |
-| Stock RELION baseline | 2.89 | -62.5 | 2.92 | 0.010 | 0.327 | 0.756 | 0.454 | 8.6 |
-| SideSplitter GPU (zero NN) | 2.86 | -52.1 | 2.86 | 0.012 | 0.368 | 0.775 | 0.458 | 17.3 |
-| CtfRefine Spatially Reg. Defocus (`300 A`) | 2.61 | -50.2 | 2.60 | 0.007 | 0.263 | 0.723 | 0.455 | 8.6 |
-| Stock + Blush | 2.89 | -53.8 | 2.89 | 0.020 | 0.334 | 0.792 | 0.454 | 10.6 |
-| Stock + Blush + Post-Hoc spIsoNet (~10 min) | **2.64** | **-42.4** | **2.63** | **0.178** | **0.446** | **0.848** | 0.454 | 10.6 |
-| Dynamic AutoMask + Blush | 2.90 | -48.6 | 2.90 | 0.019 | 0.339 | 0.794 | 0.454 | 10.7 |
-| Orient Rebalance + PPS + Blush (zero spIsoNet) | 2.90 | -51.4 | 2.90 | 0.026 | **0.403** | **0.817** | **0.898** | 10.6 |
-| Full Neon Pipeline (RegDef + Tilt + PPS + Blush + DynMask) | **2.69** | **-46.1** | **2.68** | 0.016 | 0.229 | 0.737 | 0.452 | 10.9 |
-| Full Neon Pipeline + Post-Hoc spIsoNet | **2.42** | **-39.4** | **2.40** | **0.112** | **0.321** | 0.765 | 0.452 | 10.9 |
+| Stock RELION 5.1.1 baseline | `1,672.8 s` | `1.00x` | `22.0 GiB` | **`6.03 A`** | `0.00 A` | `0.9359` | `0.6205` | `0.7595` |
+| Neon `--per_particle_scale` (Lagged-EM, prior `4.0`) | **`323.1 s`** | **`5.18x`** | **`9.7 GiB`** | **`6.03 A`** | **`0.00 A`** | `0.9370` | `0.6661` | `0.7815` |
+| Neon `--dynamic_automask` | **`307.3 s`** | **`5.44x`** | **`7.8 GiB`** | **`6.03 A`** | **`0.00 A`** | `0.9502` | `0.6265` | `0.7716` |
 
-### B. Focused Local Refinement (~30 kDa Flexible Peripheral Domain, `352^3` Box)
+*All three runs converged to `6.03 A` (`delta = 0.00 A` vs Stock), indicating no overfitting in this null-control test.*
 
-| Method | Disk Subtract Bloat | PostProcess Res (A) | B-factor (A^2) | PR_max | 3DFSC Res (A) | Outcome Notes |
-|---|---|---:|---:|---:|---:|---|
-| Traditional Disk Subtraction (`relion_particle_subtract`) | Tens of GB `.mrcs` | 6.38 | -379.8 | 0.0435 | 4.63 | Converged baseline |
-| Focused COM-Pivot Pure-ML (no `--solvent_correct_fsc`) | **0 GB (RAM)** | 6.62 | - | < 0.05 | 4.76 | Diluted by unmasked-box FSC |
-| True Focused RAM-Subtract + Live PPS (zero NN) | **0 GB (RAM)** | **4.20** | **-136.2** | **0.0298** | **4.21** | Clean convergence |
-| True Focused RAM-Subtract + Blush | **0 GB (RAM)** | *Stopped (overfit)* | - | - | - | Peaked `4.41 A` (it10), drifted to `4.64 A` (it13) |
-| True Focused RAM-Subtract + SideSplitter GPU | **0 GB (RAM)** | *Stopped (overfit)* | - | - | - | Peaked `5.33 A` (it03), plateaued `6.27-6.50 A` (it08) |
+### B. Focused Local Refinement of the 40S Small Subunit (`EMPIAR-10028`, `105,247` Particles, `360^3`)
 
-> **Practical Limitation Note:** On this small subtracted peripheral domain, aggressive local external regularizers (Blush and SideSplitter) tended to oscillate or overfit once high-frequency angular lock-in weakened, whereas pure Gold-Standard Bayesian COM-pivoted `--focused_mask` + live `--per_particle_scale` (no neural network) converged cleanly. Effectiveness of any opt-in algorithmic extension is dataset-dependent and should always be verified with Gold-Standard `PR_max` and 3DFSC checks.
+| Method (40S Focused Mask, COM-Pivoted RAM Subtraction) | Subtracted `.mrcs` Disk Bloat | Iterations | Wall Time | Peak VRAM | PostProcess Res (A) | B-factor (A^2) |
+|---|---|---:|---:|---:|---:|---:|
+| Focused RAM-Subtract + `--per_particle_scale` (zero NN) | **`0 GB` (RAM)** | `19` | `21.8 min` (`1,305 s`) | `9.6 GiB` | **`3.55 A`** | `-133.3` |
+| Focused RAM-Subtract + Blush (FP32) | **`0 GB` (RAM)** | `25` | `36.5 min` (`2,190 s`) | `14.1 GiB` | **`3.40 A`** | `-131.1` |
 
-### C. `Class3D --skip_align` Matrix (`K = 4`, 191,259 Particles)
+> **Practical Limitation Note:** On small, flexible, or low-SNR subtracted peripheral domains where high-frequency angular lock-in is weak, aggressive local external regularizers (Blush and SIDESPLITTER) can oscillate or overfit across iterations, whereas pure Gold-Standard Bayesian COM-pivoted `--focused_mask` + `--per_particle_scale` (no neural network) provides a conservative baseline. Always verify opt-in reconstructions with Gold-Standard phase-randomized `PR_max` and 3DFSC checks.
 
-| Mode | Wall Time | Final Class Fractions | Min Inter-Class CC | Ice-Scale Class Spread (`delta_scale`) |
-|---|---:|---|---:|---:|
-| Global Stock (`--skip_align`) | 22.1 min | 75.1% / 14.4% / 5.2% / 5.2% | 0.600 | 0.3144 (baseline) |
-| Global + Frozen Consensus Scale | 17.0 min | 77.6% / 11.2% / 6.3% / 5.0% | 0.622 | 0.2080 (-34%) |
-| Focused Subtract + Frozen Consensus Scale + Early-Stop (`2%`) | **54.9 min** (iter 24/25) | **42.6% / 28.6% / 15.3% / 13.5%** | **0.704** | **0.0661 (4.75x cleaner)** |
+### C. `Class3D --skip_align` & Early-Stopping (`EMPIAR-10028`, `K = 4`, `105,247` Particles, `360^3`)
+
+| Mode (`K = 4`, up to `25` iters) | Subtracted Disk Bloat | Iterations Run | Wall Time | Speedup | Peak VRAM |
+|---|---|---:|---:|---:|---:|
+| Global Stock RELION 5.1.1 (`--skip_align`) | `0 GB` | `25 / 25` | `38.3 min` (`2,301 s`) | `1.00x` | `14.0 GiB` |
+| Global Neon + Frozen Consensus Scale (`--per_particle_scale_consensus_init`) | `0 GB` | `25 / 25` | **`4.2 min`** (`250 s`) | **`9.20x`** | **`7.2 GiB`** |
+| Focused 40S RAM-Subtract + Frozen Scale + Early-Stop (`2%`) | **`0 GB` (RAM)** | **`22 / 25`** (auto-stopped) | **`12.9 min`** (`776 s`) | **`2.96x`** vs global Stock | **`7.2 GiB`** |
+
+### D. Runtime Overhead of Opt-In Extensions (`360^3` & `256^3`, `2x RTX 4090`)
+
+| Extension / Tool | Public Benchmark Scope | Baseline | Neon Opt-In | Overhead / Speedup |
+|---|---|---|---|---|
+| **`--per_particle_scale`** (`prior = 4 / 1 / 0`) | `360^3` 3-iter Refine3D (`256^3` in parens) | `24.4 s` (`11.8 s`) | `24.3-24.9 s` (`11.6-11.7 s`) | **`~0%` runtime overhead** |
+| **`--dynamic_automask`** (`tight` / `envelope` vs `default`) | `360^3` 4-iter Refine3D (`256^3` in parens) | `15.5 s` (`8.4 s`) default DynMask | `15.5 s` tight / `17.2 s` env (`8.3-8.4 s`) | **`+0-11%`** for envelope vs default |
+| **`CtfRefine` Reg. Defocus** (`--reg_defocus_sigma 300`, `v5.0.3` GPU) | `256^3` `4.8k` Beta-Gal (`--gpu`) | `18.9-52.3 s` (`v5.0.2`) | **`3.27-7.82 s`** (`v5.0.3` GPU L-BFGS) | **`3.80x-6.68x` faster** across all 5 hosts (`max_rel <= 2.15e-13`) |
+| **`CtfRefine` Reg. Defocus** (`plane` / `sigma 300`) | `360^3` `10k` 80S (`--gpu`) | `230.7 s` Stock CPU unreg | `61.7 s` (`plane`) / `108.6 s` (`v5.0.0` `sigma 300`) | **`2.1x-3.7x` faster** than Stock unreg |
+| **`SIDESPLITTER v1.2` GPU** (`default` / `--rotfl`) | `360^3` (`256^3` in parens) half-map pair | `232.8 s` (`136.5 s`) Stock CPU | **`6.08 s`** (`2.23 s`) GPU | **`38.3x` (`61.2x`) faster** (auto-inherits `--gpu` in `v5.0.3`) |
+| **`--auto_scratch`** (opt-in NVMe auto-staging) | `360^3` `20k` NFS 3-iter Refine3D | `91.5 s` NFS stream (`54.4 s` preread) | **`55.2 s`** (`-42%` RAM vs preread) | **`1.66x` faster** than NFS stream, auto-cleanup |
+| **`RELION_POLISH_GPU_FP32=1`** (opt-in GPU Polish) | `256^3` `4.8k` Beta-Gal (`2-GPU MPI`) | `15.47 s` (`v5.0.3` FP64 2-GPU) | **`14.65 s`** (`pearson_r = 1.0`) | **`1.06x`** over FP64 (`1.17x` on 4000 Ada `20.8 -> 17.9 s`) |
+| **`RELION_BLUSH_PRECISION=auto`** (opt-in BF16) | `360^3` `Class3D Skip K=8 + Blush` | `231.7 s` Blackwell FP32 | **`176.3 s`** Blackwell BF16 | **`1.31x` faster** on Blackwell (keep default FP32 on Ada) |
+| **`relion_neon_diag`** (`orient`, `scale`, `ctf`, `class3d`) | `360^3` (`256^3` in parens) | - | `1.1-3.9 s` (`1.1-3.3 s`) | **Seconds per job** |
 
 ---
 
@@ -172,6 +181,5 @@ All native extensions (`--per_particle_scale`, `--reg_defocus_sigma`/`--reg_defo
 - **Dynamic auto-masking (`--dynamic_automask`)**: Builds directly on RELION's standard real-space `autoMask` (low-pass filter, thresholding, Euclidean dilation, raised-cosine soft edge) paired with phase-randomized solvent-corrected FSC ([Chen et al., 2013](https://doi.org/10.1016/j.ultramic.2013.06.004)), conceptually inspired by iterative dynamic masking workflows (performs standard real-space solvent masking only; does not implement adaptive local cross-validation filtering / Non-Uniform Refinement).
 - **True focused local refinement & classification (`--focused_mask`)**: Builds on RELION signal subtraction ([Bai et al., 2015](https://doi.org/10.7554/eLife.11182)), localized reconstruction ([Ilca et al., 2015](https://doi.org/10.1038/ncomms9843)), and Multi-Body refinement ([Nakane et al., 2018](https://doi.org/10.7554/eLife.36861)), alongside workflow inspiration from mask-centered fulcrum pivoting and on-the-fly subtraction in local refinement ([Punjani, Zhang & Fleet, 2020](https://doi.org/10.1038/s41592-020-00990-8)).
 - **`relion_neon_diag` diagnostics**: Independent clean-room implementations of 3DFSC and Wadell sphericity ([Tan et al., 2017](https://doi.org/10.1038/nmeth.4347); [Wadell, 1935](https://doi.org/10.1086/624298)), SCF / SCF\* ([Baldwin & Lyumkis, 2020](https://doi.org/10.1016/j.pbiomolbio.2019.09.002); [Baldwin & Lyumkis, 2021](https://doi.org/10.1016/j.pbiomolbio.2020.06.003)), classical statistical metrics ([Huber, 1964](https://doi.org/10.1214/aoms/1177703732); Kish, 1965, *Survey Sampling*, Wiley; [Schwarz, 1978](https://doi.org/10.1214/aos/1176344136); [Ashman, Bird & Zepf, 1994](https://doi.org/10.1086/117248)), volume-weighted conical/toroidal directional FSC metrics (`cFAR`, `Relative Signal` / `tFAR`, addressing preferred-orientation diagnostic concepts discussed in [Peretroukhin, McLean & Punjani, 2026, *bioRxiv*](https://doi.org/10.64898/2026.08.11.744264)), and Friedel-ASU Fibonacci angular rebalancing (`orient --rebalance`).
-- **External NU-Refine reference** (Table 7A): Refers to CryoSPARC Non-Uniform Refinement ([Punjani, Zhang & Fleet, 2020](https://doi.org/10.1038/s41592-020-00990-8)).
 
 *CryoSPARC* is a trademark of Structura Biotechnology Inc. RELION-5 Neon is an independent open-source project and is not affiliated with, endorsed by, or sponsored by Structura Biotechnology Inc.

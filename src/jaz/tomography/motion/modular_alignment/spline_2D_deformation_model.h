@@ -5,6 +5,7 @@
 #include <src/jaz/image/raw_image.h>
 #include <src/jaz/image/buffered_image.h>
 #include <src/jaz/tomography/motion/2D_deformation.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
 
 
 class Spline2DDeformationModel
@@ -212,6 +213,7 @@ inline void Spline2DDeformationModel::updateDataTermGradient(
 						- y2  +        y3);
 	
 	RawImage<DataPoint> grad(gridSize.x, gridSize.y, 2, (DataPoint*)target);
+	const bool stockCompat = relion_tomo::stockBugCompat();
 
 	for (int dim = 0; dim < 2; dim++)
 	{
@@ -223,12 +225,12 @@ inline void Spline2DDeformationModel::updateDataTermGradient(
 		grad(cell.x + 1, cell.y,     dim).value   += vx[1] * vy[0] * g0[dim];
 		grad(cell.x + 1, cell.y,     dim).slope_x += vx[3] * vy[0] * g0[dim];
 		grad(cell.x + 1, cell.y,     dim).slope_y += vx[1] * vy[2] * g0[dim];
-		grad(cell.x + 1, cell.y,     dim).twist   += vx[2] * vy[2] * g0[dim];
+		grad(cell.x + 1, cell.y,     dim).twist   += (stockCompat ? vx[2] : vx[3]) * vy[2] * g0[dim];
 		
 		grad(cell.x,     cell.y + 1, dim).value   += vx[0] * vy[1] * g0[dim];
 		grad(cell.x,     cell.y + 1, dim).slope_x += vx[2] * vy[1] * g0[dim];
 		grad(cell.x,     cell.y + 1, dim).slope_y += vx[0] * vy[3] * g0[dim];
-		grad(cell.x,     cell.y + 1, dim).twist   += vx[3] * vy[3] * g0[dim];
+		grad(cell.x,     cell.y + 1, dim).twist   += (stockCompat ? vx[3] : vx[2]) * vy[3] * g0[dim];
 		
 		grad(cell.x + 1, cell.y + 1, dim).value   += vx[1] * vy[1] * g0[dim];
 		grad(cell.x + 1, cell.y + 1, dim).slope_x += vx[3] * vy[1] * g0[dim];

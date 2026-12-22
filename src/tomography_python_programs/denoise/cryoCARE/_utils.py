@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Tuple, List, Dict, Optional
+from typing import Tuple, List, Dict, Optional, Union
 
 import pandas as pd
 import starfile
@@ -77,57 +77,85 @@ def generate_train_data_config_json(
     Creates a Dict which can be saved as a json file for train_data_config.json file
     """
     number_normalisation_subvolumes = round(number_training_subvolumes * 0.1)
-    train_data_config_json = json.loads(f'{{"even": {json.dumps(even_tomos)}, "odd": {json.dumps(odd_tomos)}, "patch_shape": [{subvolume_dimensions}, {subvolume_dimensions}, {subvolume_dimensions}], \
-    "num_slices": {number_training_subvolumes}, "split": 0.9, "tilt_axis": "Y", "n_normalization_samples": {number_normalisation_subvolumes}, "path": "{training_dir}", "overwrite": "True"}}')
-    return train_data_config_json
+    dim = int(subvolume_dimensions)
+    return {
+        "even": [str(p) for p in even_tomos],
+        "odd": [str(p) for p in odd_tomos],
+        "patch_shape": [dim, dim, dim],
+        "num_slices": int(number_training_subvolumes),
+        "split": 0.9,
+        "tilt_axis": "Y",
+        "n_normalization_samples": int(number_normalisation_subvolumes),
+        "path": str(training_dir),
+        "overwrite": "True",
+    }
 
 def generate_train_config_json(
         training_dir: Path,
         output_directory: Path,
-	model_name: str,
-        gpu: Optional[List[int]] = None,
+        model_name: str,
+        gpu: Optional[Union[int, List[int]]] = None,
 ) -> Dict:
     """
     Creates a Dict which can be saved as a json file for train_config.json file
     """
-    if gpu is None:
-        gpu_json =  f''
-    else:
-        gpu_json = f', "gpu_id": {gpu}'
-    train_config_json = json.loads(f'{{"train_data": "{training_dir}", "epochs": 100, "steps_per_epoch": 200, "batch_size": 16, "unet_kern_size": 3, \
-    "unet_n_depth": 3, "unet_n_first": 16, "learning_rate": 0.0004, "model_name": "{model_name}", "path": "{output_directory}", "overwrite": "True"{gpu_json}}}')
+    train_config_json: Dict = {
+        "train_data": str(training_dir),
+        "epochs": 100,
+        "steps_per_epoch": 200,
+        "batch_size": 16,
+        "unet_kern_size": 3,
+        "unet_n_depth": 3,
+        "unet_n_first": 16,
+        "learning_rate": 0.0004,
+        "model_name": str(model_name),
+        "path": str(output_directory),
+        "overwrite": "True",
+    }
+    if gpu is not None:
+        if isinstance(gpu, (list, tuple)):
+            train_config_json["gpu_id"] = [int(g) for g in gpu]
+        else:
+            train_config_json["gpu_id"] = int(gpu)
     return train_config_json
 
 def generate_predict_json(
         even_tomos: List,
         odd_tomos: List,
-	training_dir: Path,
-	model_name: Path,
+        training_dir: Path,
+        model_name: Path,
         output_directory: Path,
-        n_tiles: Tuple[int,int,int],
-        gpu: Optional[List[int]] = None,
+        n_tiles: Tuple[int, int, int],
+        gpu: Optional[Union[int, List[int]]] = None,
 ) -> Dict:
     """
     Creates a Dict which can be saved as a json file for predict_config.json file
     """
-    if gpu is None:
-        gpu_json =  f''
-    else:
-        gpu_json = f', "gpu_id": {gpu}'
-    predict_json = json.loads(f'{{"path": "{model_name}", "even": {json.dumps(even_tomos)}, \
-    "odd": {json.dumps(odd_tomos)}, "n_tiles": {list(n_tiles)}, "output": "{output_directory / "tomograms"}", "overwrite": "True"{gpu_json}}}')
+    predict_json: Dict = {
+        "path": str(model_name),
+        "even": [str(p) for p in even_tomos],
+        "odd": [str(p) for p in odd_tomos],
+        "n_tiles": [int(t) for t in n_tiles],
+        "output": str(Path(output_directory) / "tomograms"),
+        "overwrite": "True",
+    }
+    if gpu is not None:
+        if isinstance(gpu, (list, tuple)):
+            predict_json["gpu_id"] = [int(g) for g in gpu]
+        else:
+            predict_json["gpu_id"] = int(gpu)
     return predict_json
 
 def save_json(
         training_dir: Path,
         output_json: Dict,
-	json_prefix: str,
+        json_prefix: str,
 ):
     """
     Saves json file in output directory with desired file name (prefix).
     """
-    with open(f'{training_dir}/{json_prefix}.json', 'w') as outfile:
-        json.dump(output_json, outfile, indent=4) 
+    with open(Path(training_dir) / f"{json_prefix}.json", "w") as outfile:
+        json.dump(output_json, outfile, indent=4)
 	
 def save_tilt_series_stars(
         global_star: pd.DataFrame,

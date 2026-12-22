@@ -4,6 +4,8 @@
  * Wave F-C: GPU-Resident Multi-GPU VDAM M-Step, Multi-GPU Direct-PPref P2P
  * Broadcast, Persistent cuFFT/Scratch Caches, and VDAM Trim Gating.
  ***************************************************************************/
+#include <unordered_map>
+#include "src/acc/settings.h"
 #include "src/acc/cuda/vdam_gpu_mstep.h"
 
 #ifdef _CUDA_ENABLED
@@ -24,6 +26,10 @@
 #endif
 
 #include "src/acc/cuda/cuda_reconstruct.h"
+#include "src/acc/cuda/cuda_settings.h"
+#ifndef ACC_DOUBLE_PRECISION
+#include "src/acc/cuda/bp_compact.h"
+#endif
 
 namespace vdam_mstep {
 
@@ -64,6 +70,12 @@ int gpuPartPrep2dMode()
     return v;
 }
 
+static int cudaP2pMode()
+{
+    static const int v = parseEnvToggle("RELION_CUDA_P2P", 1, 1);
+    return v;
+}
+
 namespace {
 
 struct ScopedDevice {
@@ -95,24 +107,29 @@ struct ScopedDevice {
     }
 };
 
-// Peer access cache (thread-safe, lazily enables peer access if supported).
+// Peer access cache (thread-safe, lazily enables and live-verifies peer access).
+// On some PCIe workstations (e.g., AMD Threadripper/EPYC with IOMMU / PCIe ACS enabled),
+// cudaDeviceCanAccessPeer() and cudaMemcpyPeerAsync() can report cudaSuccess while silently
+// dropping peer DMA writes. A one-time 256-byte loopback integrity probe catches broken P2P
+// deterministically and falls back to verified pinned-host staging.
 static bool tryEnablePeerAccess(int dev_a, int dev_b)
 {
     if (dev_a == dev_b || dev_a < 0 || dev_b < 0)
         return false;
+    if (cudaP2pMode() == 0)
+        return false;
     static std::mutex mu;
-    static std::unordered_map<uint64_t, int> state; // 1 = enabled, 0 = unavailable
+    static std::unordered_map<uint64_t, int> state; // 1 = verified enabled, 0 = unavailable/broken
     const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(dev_a)) << 32) |
                          static_cast<uint32_t>(dev_b);
-    {
-        std::lock_guard<std::mutex> lk(mu);
-        auto it = state.find(key);
-        if (it != state.end())
-            return it->second == 1;
-    }
+    std::lock_guard<std::mutex> lk(mu);
+    auto it = state.find(key);
+    if (it != state.end())
+        return it->second == 1;
 
     int can = 0;
     bool enabled = false;
+    bool peer_was_enabled = false;
     if (cudaDeviceCanAccessPeer(&can, dev_a, dev_b) == cudaSuccess && can != 0)
     {
         ScopedDevice g(dev_a);
@@ -123,7 +140,7 @@ static bool tryEnablePeerAccess(int dev_a, int dev_b)
             {
                 if (err == cudaErrorPeerAccessAlreadyEnabled)
                     cudaGetLastError();
-                enabled = true;
+                peer_was_enabled = true;
             }
             else
             {
@@ -136,10 +153,79 @@ static bool tryEnablePeerAccess(int dev_a, int dev_b)
         cudaGetLastError();
     }
 
+    if (peer_was_enabled)
     {
-        std::lock_guard<std::mutex> lk(mu);
-        state[key] = enabled ? 1 : 0;
+        constexpr size_t kProbeWords = 64;
+        constexpr size_t kProbeBytes = kProbeWords * sizeof(uint32_t);
+        uint32_t h_src[kProbeWords];
+        uint32_t h_init[kProbeWords];
+        uint32_t h_out[kProbeWords];
+        for (size_t i = 0; i < kProbeWords; i++)
+        {
+            h_src[i]  = 0xA55A1234u ^ (static_cast<uint32_t>(i) * 0x9E3779B9u);
+            h_init[i] = ~h_src[i];
+            h_out[i]  = 0u;
+        }
+        uint32_t *d_dst = nullptr;
+        uint32_t *d_src = nullptr;
+        bool alloc_ok = false;
+        {
+            ScopedDevice ga(dev_a);
+            if (ga.ok && cudaMalloc(&d_dst, kProbeBytes) == cudaSuccess &&
+                cudaMemcpy(d_dst, h_init, kProbeBytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+                cudaDeviceSynchronize() == cudaSuccess)
+            {
+                ScopedDevice gb(dev_b);
+                if (gb.ok && cudaMalloc(&d_src, kProbeBytes) == cudaSuccess &&
+                    cudaMemcpy(d_src, h_src, kProbeBytes, cudaMemcpyHostToDevice) == cudaSuccess &&
+                    cudaDeviceSynchronize() == cudaSuccess)
+                {
+                    alloc_ok = true;
+                }
+            }
+            if (!alloc_ok)
+                cudaGetLastError();
+        }
+        if (alloc_ok)
+        {
+            ScopedDevice ga(dev_a);
+            if (ga.ok &&
+                cudaMemcpyPeer(d_dst, dev_a, d_src, dev_b, kProbeBytes) == cudaSuccess &&
+                cudaDeviceSynchronize() == cudaSuccess &&
+                cudaMemcpy(h_out, d_dst, kProbeBytes, cudaMemcpyDeviceToHost) == cudaSuccess)
+            {
+                if (std::memcmp(h_out, h_src, kProbeBytes) == 0)
+                {
+                    enabled = true;
+                }
+                else
+                {
+                    std::fprintf(stderr,
+                        "[RELION-Neon] WARNING: CUDA P2P (%d <- %d) reported supported by driver "
+                        "but failed 256-byte integrity probe (likely PCIe ACS / IOMMU); "
+                        "disabling P2P and falling back to verified pinned-host staging.\n",
+                        dev_a, dev_b);
+                }
+            }
+            else
+            {
+                cudaGetLastError();
+            }
+        }
+        if (d_dst != nullptr) { ScopedDevice ga(dev_a); cudaFree(d_dst); cudaGetLastError(); }
+        if (d_src != nullptr) { ScopedDevice gb(dev_b); cudaFree(d_src); cudaGetLastError(); }
+        if (!enabled)
+        {
+            ScopedDevice ga(dev_a);
+            if (ga.ok)
+            {
+                cudaDeviceDisablePeerAccess(dev_b);
+                cudaGetLastError();
+            }
+        }
     }
+
+    state[key] = enabled ? 1 : 0;
     return enabled;
 }
 
@@ -156,7 +242,7 @@ struct PinnedHostStage {
         releaseUnlocked();
         if (bytes == 0)
             return nullptr;
-        if (cudaHostAlloc(&ptr, bytes, cudaHostAllocDefault) == cudaSuccess && ptr != nullptr)
+        if (cudaHostAlloc(&ptr, bytes, cudaHostAllocPortable) == cudaSuccess && ptr != nullptr)
         {
             pinned = true;
             cap = bytes;
@@ -222,9 +308,7 @@ static bool copyLinearPeer(
         return true;
     }
 
-    tryEnablePeerAccess(dst_dev, src_dev);
-    tryEnablePeerAccess(src_dev, dst_dev);
-
+    if (tryEnablePeerAccess(dst_dev, src_dev) && tryEnablePeerAccess(src_dev, dst_dev))
     {
         ScopedDevice g(dst_dev);
         if (g.ok)
@@ -305,6 +389,106 @@ __global__ void k_fp32ToFp64Add(
     }
 }
 
+#ifndef ACC_DOUBLE_PRECISION
+// Scatter Z-plane compact FP32 backprojector into dense FP64 [bp_z, bp_y, bp_x].
+// When accumulate == false (first bundle), out-of-sphere voxels are zeroed in-place.
+// When accumulate == true  (subsequent bundles), only in-sphere voxels are updated.
+__global__ void k_compactToDenseFp32ToFp64(
+    const float * __restrict__ src_r,
+    const float * __restrict__ src_i,
+    const float * __restrict__ src_w,
+    const bpcompact::BpCompactHostPlane * __restrict__ d_planes,
+    double2 * __restrict__ dst_d,
+    double * __restrict__ dst_w,
+    int bp_z,
+    int bp_y,
+    int bp_x,
+    bool accumulate)
+{
+    const size_t xy_stride = static_cast<size_t>(bp_y) * static_cast<size_t>(bp_x);
+    const size_t total = static_cast<size_t>(bp_z) * xy_stride;
+    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
+    {
+        const int z = static_cast<int>(idx / xy_stride);
+        const size_t rem = idx - static_cast<size_t>(z) * xy_stride;
+        const int y = static_cast<int>(rem / static_cast<size_t>(bp_x));
+        const int x = static_cast<int>(rem - static_cast<size_t>(y) * static_cast<size_t>(bp_x));
+        const bpcompact::BpCompactHostPlane p = d_planes[z];
+        if (x < p.x_count && y >= p.y_min && y <= p.y_max)
+        {
+            const size_t cidx = static_cast<size_t>(p.offset)
+                              + static_cast<size_t>(y - p.y_min) * static_cast<size_t>(p.x_pitch)
+                              + static_cast<size_t>(x);
+            if (!accumulate)
+            {
+                dst_d[idx] = make_double2(static_cast<double>(src_r[cidx]), static_cast<double>(src_i[cidx]));
+                dst_w[idx] = static_cast<double>(src_w[cidx]);
+            }
+            else
+            {
+                double2 cur = dst_d[idx];
+                cur.x += static_cast<double>(src_r[cidx]);
+                cur.y += static_cast<double>(src_i[cidx]);
+                dst_d[idx] = cur;
+                dst_w[idx] += static_cast<double>(src_w[cidx]);
+            }
+        }
+        else if (!accumulate)
+        {
+            dst_d[idx] = make_double2(0.0, 0.0);
+            dst_w[idx] = 0.0;
+        }
+    }
+}
+
+// Gather dense FP64 [bp_z, bp_y, bp_x] back into Z-plane compact FP32 layout, zeroing row-pitch padding.
+__global__ void k_denseToCompactFp64ToFp32(
+    const double2 * __restrict__ src_d,
+    const double * __restrict__ src_w,
+    const bpcompact::BpCompactHostPlane * __restrict__ d_planes,
+    float * __restrict__ dst_r,
+    float * __restrict__ dst_i,
+    float * __restrict__ dst_w,
+    int bp_z,
+    int bp_y,
+    int bp_x)
+{
+    const size_t xy_stride = static_cast<size_t>(bp_y) * static_cast<size_t>(bp_x);
+    for (int z = static_cast<int>(blockIdx.y); z < bp_z; z += static_cast<int>(gridDim.y))
+    {
+        const bpcompact::BpCompactHostPlane p = d_planes[z];
+        if (p.x_count <= 0 || p.y_max < p.y_min || p.x_pitch <= 0)
+            continue;
+        const size_t plane_elems = static_cast<size_t>(p.y_max - p.y_min + 1) * static_cast<size_t>(p.x_pitch);
+        const size_t z_base = static_cast<size_t>(z) * xy_stride;
+        const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+        for (size_t loc = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; loc < plane_elems; loc += stride)
+        {
+            const int y_rel = static_cast<int>(loc / static_cast<size_t>(p.x_pitch));
+            const int x = static_cast<int>(loc - static_cast<size_t>(y_rel) * static_cast<size_t>(p.x_pitch));
+            const size_t cidx = static_cast<size_t>(p.offset) + loc;
+            if (x < p.x_count)
+            {
+                const int y = p.y_min + y_rel;
+                const size_t didx = z_base + static_cast<size_t>(y) * static_cast<size_t>(bp_x) + static_cast<size_t>(x);
+                const double2 v = src_d[didx];
+                dst_r[cidx] = static_cast<float>(v.x);
+                dst_i[cidx] = static_cast<float>(v.y);
+                dst_w[cidx] = static_cast<float>(src_w[didx]);
+            }
+            else
+            {
+                dst_r[cidx] = 0.0f;
+                dst_i[cidx] = 0.0f;
+                dst_w[cidx] = 0.0f;
+            }
+        }
+    }
+}
+#endif
+
 // Batched FP32->FP64 accumulate from packed [n_bproj, 3, bp_elems] buffer
 __global__ void k_fp32PackedToFp64AddAll(
     const float * __restrict__ packed, // [j * 3 * bp_elems + {0,1,2} * bp_elems + elem]
@@ -325,6 +509,27 @@ __global__ void k_fp32PackedToFp64AddAll(
         cur.y += static_cast<double>(base[bp_elems + elem]);
         dst_d[idx] = cur;
         dst_w[idx] += static_cast<double>(base[2ULL * bp_elems + elem]);
+    }
+}
+
+// On-peer-GPU pack of 3*n_bproj separate FP32 backprojector arrays into contiguous [n_bproj, 3, bp_elems].
+// Replaces 3*n_bproj (=300+) small PCIe D2H transfers with 1 contiguous transfer (or 1 P2P copy).
+__global__ void k_packFp32BprojAll(
+    const float * const * __restrict__ d_ptrs, // [3 * n_bproj]: (real, imag, weight) per j
+    float * __restrict__ packed,               // [n_bproj * 3 * bp_elems]
+    int n_bproj,
+    size_t bp_elems)
+{
+    const size_t total = static_cast<size_t>(n_bproj) * bp_elems;
+    const size_t stride = static_cast<size_t>(blockDim.x) * static_cast<size_t>(gridDim.x);
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride)
+    {
+        const size_t j = idx / bp_elems;
+        const size_t elem = idx - j * bp_elems;
+        float *dst = packed + j * 3ULL * bp_elems;
+        dst[elem]                   = d_ptrs[j * 3ULL + 0ULL][elem];
+        dst[bp_elems + elem]        = d_ptrs[j * 3ULL + 1ULL][elem];
+        dst[2ULL * bp_elems + elem] = d_ptrs[j * 3ULL + 2ULL][elem];
     }
 }
 
@@ -1998,8 +2203,10 @@ bool shouldTrimSlabsForVdam(int device_id, bool dim_changed)
         cudaGetLastError();
         return true;
     }
-    // Trim only when free VRAM drops to <= 30% of total VRAM
-    return (free_b * 100ULL) <= (tot_b * 30ULL);
+    // Trim only when free VRAM drops to <= min(30% of total VRAM, 4 GiB)
+    // (avoids wasting 24-58 GiB threshold headroom on 80-192 GB A100/H100/B200 GPUs).
+    const size_t trim_thresh = std::min<size_t>((tot_b * 30ULL) / 100ULL, 4ULL << 30);
+    return free_b <= trim_thresh;
 }
 
 // ---------------------- Public API: Multi-GPU Direct-PPref Broadcast ----------------------
@@ -2031,8 +2238,11 @@ bool broadcast3DTextureArray(
         if (ddev == src_dev && darr == src_cuda_array)
             continue;
 
-        tryEnablePeerAccess(src_dev, ddev);
-        tryEnablePeerAccess(ddev, src_dev);
+        if (!tryEnablePeerAccess(src_dev, ddev) || !tryEnablePeerAccess(ddev, src_dev))
+        {
+            all_peer_ok = false;
+            break;
+        }
 
         ScopedDevice g(ddev);
         if (!g.ok) { all_peer_ok = false; break; }
@@ -2173,9 +2383,9 @@ static bool runGrad3DCoreOnDevice(
     double grad_stepsize,
     double tau2_fudge,
     bool use_fsc,
-    const RFLOAT *h_fsc_spectrum,
+    const double *h_fsc_spectrum,
     int fsc_len,
-    const RFLOAT *h_mom1_noise_power,
+    const double *h_mom1_noise_power,
     int mom1_noise_len,
     size_t reserve_bytes)
 {
@@ -2393,8 +2603,9 @@ bool cudaReconstructGrad3DPersistent(
         static_cast<const double2*>(cache->d_grad),
         cache->d_vol, // safe in-place overwrite: stage 1 already read d_vol before stage 7 writes d_vol
         ori_size, pad_size, padoridim, padding_factor, normfft, max_r2,
-        grad_stepsize, tau2_fudge, use_fsc, h_fsc_spectrum, fsc_len,
-        h_mom1_noise_power, mom1_noise_len, reserve);
+        grad_stepsize, tau2_fudge, use_fsc,
+        reinterpret_cast<const double*>(h_fsc_spectrum), fsc_len,
+        reinterpret_cast<const double*>(h_mom1_noise_power), mom1_noise_len, reserve);
 
     if (!ok ||
         cudaMemcpyAsync(h_vol_out, cache->d_vol, vol_bytes, cudaMemcpyDeviceToHost, cache->stream) != cudaSuccess ||
@@ -2424,9 +2635,9 @@ static bool runProj3DCoreOnDevice(
     bool do_gridding,
     int interpolator,
     int r_min_nn,
-    const RFLOAT *h_fourier_mask,
+    const double *h_fourier_mask,
     int fm_x, int fm_y, int fm_z,
-    RFLOAT *h_power_spectrum_out,
+    double *h_power_spectrum_out,
     Complex *h_data_out,
     void *dst_tex_array_3d,
     size_t reserve_bytes)
@@ -2636,8 +2847,8 @@ bool cudaProjectorComputeFT3DPersistent(
     const bool ok = runProj3DCoreOnDevice(
         *cache, cache->d_vol, ori_size, padoridim, pad_size, padding_factor, normfft,
         max_r2, min_r2, do_gridding, interpolator, r_min_nn,
-        h_fourier_mask, fm_x, fm_y, fm_z,
-        h_power_spectrum_out, h_data_out, dst_tex_array_3d, reserve);
+        reinterpret_cast<const double*>(h_fourier_mask), fm_x, fm_y, fm_z,
+        reinterpret_cast<double*>(h_power_spectrum_out), h_data_out, dst_tex_array_3d, reserve);
     // Keep zero-VRAM plan_d2z cached, but always release device scratch before returning
     // so Refine3D / Class3D / MPI / E-step never see pinned scratch VRAM!
     cache->releaseScratchOnly();
@@ -2702,6 +2913,110 @@ struct VdamGpuState::Impl {
     float2 *d2_proj_f2 = nullptr;               size_t cap2_proj_f2 = 0;
     double *d2_trans_tmp = nullptr;             size_t cap2_trans_tmp = 0;
     double *d2_misc = nullptr;                  size_t cap2_misc = 0;
+    std::unordered_map<int, cudaStream_t> peer_streams2d;
+    struct PeerBuf2D {
+        float *d_bproj_pack = nullptr;  size_t cap_bproj_pack = 0;
+        const float **d_ptr_table = nullptr; size_t cap_ptr_table = 0;
+        float2 *d_proj_f2 = nullptr;    size_t cap_proj_f2 = 0;
+    };
+    std::unordered_map<int, PeerBuf2D> peer_bufs2d;
+    std::unordered_map<uint64_t, bool> peer_p2p_ok;
+
+    bool canPeer2D(int dev_a, int dev_b) {
+        if (dev_a < 0 || dev_b < 0 || dev_a == dev_b) return false;
+        const int lo = std::min(dev_a, dev_b);
+        const int hi = std::max(dev_a, dev_b);
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(lo)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(hi));
+        auto it = peer_p2p_ok.find(key);
+        if (it != peer_p2p_ok.end())
+            return it->second;
+        // Delegate to tryEnablePeerAccess() so RELION_CUDA_P2P=0 and the 256-byte PCIe ACS loopback
+        // integrity probe are ALWAYS enforced before any peer DMA!
+        const bool ok = tryEnablePeerAccess(lo, hi) && tryEnablePeerAccess(hi, lo);
+        peer_p2p_ok[key] = ok;
+        return ok;
+    }
+
+    void disablePeer2D(int dev_a, int dev_b) {
+        const int lo = std::min(dev_a, dev_b);
+        const int hi = std::max(dev_a, dev_b);
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(lo)) << 32) |
+                             static_cast<uint64_t>(static_cast<uint32_t>(hi));
+        peer_p2p_ok[key] = false;
+    }
+
+    bool shouldKeepScratch2D(int dev0_id, size_t reserve_b, bool require_mgpu_opt = false) const {
+        if (require_mgpu_opt ? (getVdamMgpuOptMode() == 0) : (getVdamPipeOptMode() == 0 && getVdamMgpuOptMode() == 0))
+            return false;
+        if (shouldTrimSlabsForVdam(dev0_id, false))
+            return false;
+        ScopedDevice g(dev0_id);
+        size_t mfree = 0, mtot = 0;
+        bool keep = false;
+        if (g.ok && cudaMemGetInfo(&mfree, &mtot) == cudaSuccess)
+            keep = (mfree > reserve_b + (512ULL << 20));
+        cudaGetLastError();
+        return keep;
+    }
+
+    void trimTightPeerBufs2D(size_t reserve_b) {
+        for (auto &kv : peer_bufs2d)
+        {
+            const int pdev = kv.first;
+            bool keep_peer = !shouldTrimSlabsForVdam(pdev, false);
+            if (keep_peer)
+            {
+                ScopedDevice gp(pdev);
+                size_t mfree = 0, mtot = 0;
+                keep_peer = (gp.ok && cudaMemGetInfo(&mfree, &mtot) == cudaSuccess &&
+                             mfree > reserve_b + (512ULL << 20));
+                cudaGetLastError();
+            }
+            if (!keep_peer)
+            {
+                ScopedDevice gp(pdev);
+                if (!gp.ok) continue;
+                auto sit = peer_streams2d.find(pdev);
+                if (sit != peer_streams2d.end() && sit->second)
+                    cudaStreamSynchronize(sit->second);
+                if (kv.second.d_proj_f2)    { cudaFree(kv.second.d_proj_f2);    kv.second.d_proj_f2 = nullptr;    kv.second.cap_proj_f2 = 0; }
+                if (kv.second.d_ptr_table)  { cudaFree(kv.second.d_ptr_table);  kv.second.d_ptr_table = nullptr;  kv.second.cap_ptr_table = 0; }
+                if (kv.second.d_bproj_pack) { cudaFree(kv.second.d_bproj_pack); kv.second.d_bproj_pack = nullptr; kv.second.cap_bproj_pack = 0; }
+                cudaGetLastError();
+            }
+        }
+    }
+
+    void releasePeerBufs2D() {
+        for (auto &kv : peer_bufs2d)
+        {
+            ScopedDevice gp(kv.first);
+            if (!gp.ok) continue;
+            auto sit = peer_streams2d.find(kv.first);
+            if (sit != peer_streams2d.end() && sit->second)
+                cudaStreamSynchronize(sit->second);
+            if (kv.second.d_proj_f2)    { cudaFree(kv.second.d_proj_f2);    kv.second.d_proj_f2 = nullptr;    kv.second.cap_proj_f2 = 0; }
+            if (kv.second.d_ptr_table)  { cudaFree(kv.second.d_ptr_table);  kv.second.d_ptr_table = nullptr;  kv.second.cap_ptr_table = 0; }
+            if (kv.second.d_bproj_pack) { cudaFree(kv.second.d_bproj_pack); kv.second.d_bproj_pack = nullptr; kv.second.cap_bproj_pack = 0; }
+            cudaGetLastError();
+        }
+    }
+
+    cudaStream_t getPeerStream2D(int dev_id) {
+        auto it = peer_streams2d.find(dev_id);
+        if (it != peer_streams2d.end())
+            return it->second;
+        ScopedDevice g(dev_id);
+        if (!g.ok) return nullptr;
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        peer_streams2d[dev_id] = s;
+        return s;
+    }
 
     // ---- 3D GPU-resident storage (class c owned by owner = c % N on gpu_devices[owner]) ----
     struct Class3DRes {
@@ -2723,6 +3038,9 @@ struct VdamGpuState::Impl {
         int dev_id = -1;
         cudaStream_t st = nullptr;
         float *d_peer_stage = nullptr; size_t cap_peer_stage = 0;
+#ifndef ACC_DOUBLE_PRECISION
+        bpcompact::BpCompactHostPlane *d_compact_planes = nullptr; size_t cap_compact_planes = 0;
+#endif
         double *d_trans_tmp = nullptr; size_t cap_trans_tmp = 0;
         double *d_ext_mask = nullptr;  uint64_t ext_mask_hash = 0;
         double *d_misc = nullptr;      size_t cap_misc = 0;
@@ -2854,6 +3172,7 @@ struct VdamGpuState::Impl {
                 }
                 cudaGetLastError();
             }
+            releasePeerBufs2D();
         }
         else if (ref_dim == 3)
         {
@@ -2866,6 +3185,9 @@ struct VdamGpuState::Impl {
                 if (dh.d_misc)       { cudaFree(dh.d_misc);       dh.d_misc = nullptr;       dh.cap_misc = 0; }
                 if (dh.d_trans_tmp)  { cudaFree(dh.d_trans_tmp);  dh.d_trans_tmp = nullptr;  dh.cap_trans_tmp = 0; }
                 if (dh.d_peer_stage) { cudaFree(dh.d_peer_stage); dh.d_peer_stage = nullptr; dh.cap_peer_stage = 0; }
+#ifndef ACC_DOUBLE_PRECISION
+                if (dh.d_compact_planes) { cudaFree(dh.d_compact_planes); dh.d_compact_planes = nullptr; dh.cap_compact_planes = 0; }
+#endif
                 Dev3DCache *cache = getDev3DCacheRegistry().get(dh.dev_id);
                 std::lock_guard<std::mutex> clk(cache->mu);
                 cache->releaseScratchOnly();
@@ -2917,6 +3239,20 @@ struct VdamGpuState::Impl {
                 if (st2d)         { cudaStreamDestroy(st2d); st2d = nullptr; }
                 cudaGetLastError();
             }
+            releasePeerBufs2D();
+            peer_bufs2d.clear();
+            peer_p2p_ok.clear();
+            for (auto &kv : peer_streams2d) {
+                if (kv.second) {
+                    ScopedDevice gp(kv.first);
+                    if (gp.ok) {
+                        cudaStreamSynchronize(kv.second);
+                        cudaStreamDestroy(kv.second);
+                        cudaGetLastError();
+                    }
+                }
+            }
+            peer_streams2d.clear();
         }
         else if (ref_dim == 3)
         {
@@ -2954,6 +3290,9 @@ struct VdamGpuState::Impl {
                 if (dh.d_ext_mask)   cudaFree(dh.d_ext_mask);
                 if (dh.d_trans_tmp)  cudaFree(dh.d_trans_tmp);
                 if (dh.d_peer_stage) cudaFree(dh.d_peer_stage);
+#ifndef ACC_DOUBLE_PRECISION
+                if (dh.d_compact_planes) cudaFree(dh.d_compact_planes);
+#endif
                 if (dh.st)           cudaStreamDestroy(dh.st);
                 cudaGetLastError();
             }
@@ -3264,7 +3603,10 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
                 return false;
         }
 
-        // Pass 2: Bulk async transfer of peer bundles (1 pinned stage + 1 H2D + 1 fused kernel instead of 3*n_bproj sync round-trips!)
+        // Pass 2: Bulk async transfer of peer bundles
+        // v5.0.4 (RELION_VDAM_MGPU_OPT >= 1): pack all 3*n_bproj arrays on peer GPU via 1 kernel launch,
+        // then transfer via 1 single cudaMemcpyPeerAsync (when P2P enabled) or 1 single contiguous D2H->H2D!
+        const int mgpu_opt = getVdamMgpuOptMode();
         for (size_t bi = 0; bi < bundles.size(); bi++)
         {
             const auto &bv = bundles[bi];
@@ -3276,36 +3618,162 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
                 return false;
             }
 
-            // Async D2H all n_bproj arrays into one contiguous pinned host buffer with a SINGLE sync on bv.device_id
-            PinnedHostStage &stage = getPinnedStage();
-            std::lock_guard<std::mutex> slk(stage.mu);
-            float *h_pack = static_cast<float*>(stage.ensure(packed_all_bytes));
-            if (!h_pack) return false;
+            bool packed_transferred = false;
+            if (mgpu_opt > 0)
             {
-                ScopedDevice gs(bv.device_id);
-                if (!gs.ok) return false;
+                std::vector<const float*> h_ptrs(static_cast<size_t>(n_bproj) * 3ULL);
                 for (int j = 0; j < n_bproj; j++)
                 {
-                    float *dst_h = h_pack + static_cast<size_t>(j) * 3ULL * bp_elems;
-                    if (cudaMemcpyAsync(dst_h,                 bv.d_real[j],   bp_elems * sizeof(float), cudaMemcpyDeviceToHost, 0) != cudaSuccess ||
-                        cudaMemcpyAsync(dst_h + bp_elems,      bv.d_imag[j],   bp_elems * sizeof(float), cudaMemcpyDeviceToHost, 0) != cudaSuccess ||
-                        cudaMemcpyAsync(dst_h + 2 * bp_elems,  bv.d_weight[j], bp_elems * sizeof(float), cudaMemcpyDeviceToHost, 0) != cudaSuccess)
+                    h_ptrs[static_cast<size_t>(j) * 3ULL + 0ULL] = bv.d_real[j];
+                    h_ptrs[static_cast<size_t>(j) * 3ULL + 1ULL] = bv.d_imag[j];
+                    h_ptrs[static_cast<size_t>(j) * 3ULL + 2ULL] = bv.d_weight[j];
+                }
+                const size_t ptr_bytes = h_ptrs.size() * sizeof(const float*);
+                auto &pb = impl_->peer_bufs2d[bv.device_id];
+                bool peer_packed_ok = false;
+                cudaStream_t pst = impl_->getPeerStream2D(bv.device_id);
+                {
+                    ScopedDevice gs(bv.device_id);
+                    if (gs.ok &&
+                        Impl::growBuf(pb.d_bproj_pack, pb.cap_bproj_pack, packed_all_bytes, reserve) &&
+                        Impl::growBuf(pb.d_ptr_table, pb.cap_ptr_table, ptr_bytes, reserve))
+                    {
+                        const int blk_pack = static_cast<int>(std::min<size_t>((static_cast<size_t>(n_bproj) * bp_elems + threads - 1) / threads, 4096ULL));
+                        if (cudaMemcpyAsync(pb.d_ptr_table, h_ptrs.data(), ptr_bytes, cudaMemcpyHostToDevice, pst) == cudaSuccess)
+                        {
+                            k_packFp32BprojAll<<<blk_pack, threads, 0, pst>>>(pb.d_ptr_table, pb.d_bproj_pack, n_bproj, bp_elems);
+                            if (cudaGetLastError() == cudaSuccess && cudaStreamSynchronize(pst) == cudaSuccess)
+                                peer_packed_ok = true;
+                        }
+                        if (!peer_packed_ok) cudaGetLastError();
+                    }
+                }
+                if (peer_packed_ok)
+                {
+                    // Option 2a: Direct GPU-to-GPU P2P transfer (1 DMA, 0 host copies)
+                    if (impl_->canPeer2D(dev0, bv.device_id))
+                    {
+                        if (cudaMemcpyPeerAsync(impl_->d2_peer_stage, dev0, pb.d_bproj_pack, bv.device_id,
+                                                packed_all_bytes, impl_->st2d) == cudaSuccess)
+                        {
+                            packed_transferred = true;
+                        }
+                        else
+                        {
+                            cudaGetLastError();
+                            impl_->disablePeer2D(dev0, bv.device_id);
+                        }
+                    }
+                    // Option 2b: Single contiguous D2H into pinned stage + single contiguous H2D (safe on PCIe ACS)
+                    if (!packed_transferred)
+                    {
+                        PinnedHostStage &stage = getPinnedStage();
+                        std::lock_guard<std::mutex> slk(stage.mu);
+                        float *h_pack = static_cast<float*>(stage.ensure(packed_all_bytes));
+                        if (h_pack)
+                        {
+                            bool d2h_ok = false;
+                            {
+                                ScopedDevice gs(bv.device_id);
+                                if (gs.ok &&
+                                    cudaMemcpyAsync(h_pack, pb.d_bproj_pack, packed_all_bytes, cudaMemcpyDeviceToHost, pst) == cudaSuccess &&
+                                    cudaStreamSynchronize(pst) == cudaSuccess)
+                                {
+                                    d2h_ok = true;
+                                }
+                                else
+                                {
+                                    cudaGetLastError();
+                                }
+                            }
+                            if (d2h_ok &&
+                                cudaMemcpyAsync(impl_->d2_peer_stage, h_pack, packed_all_bytes, cudaMemcpyHostToDevice, impl_->st2d) == cudaSuccess &&
+                                cudaStreamSynchronize(impl_->st2d) == cudaSuccess)
+                            {
+                                packed_transferred = true;
+                            }
+                            else
+                            {
+                                cudaGetLastError();
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (!packed_transferred)
+            {
+                // Legacy path (RELION_VDAM_MGPU_OPT=0 or tight-VRAM fallback): 3*n_bproj D2H + 1 H2D
+                PinnedHostStage &stage = getPinnedStage();
+                std::lock_guard<std::mutex> slk(stage.mu);
+                float *h_pack = static_cast<float*>(stage.ensure(packed_all_bytes));
+                if (!h_pack) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
+                {
+                    ScopedDevice gs(bv.device_id);
+                    if (!gs.ok) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
+                    cudaStream_t pst = (getVdamPipeOptMode() > 0) ? impl_->getPeerStream2D(bv.device_id) : nullptr;
+                    for (int j = 0; j < n_bproj; j++)
+                    {
+                        float *dst_h = h_pack + static_cast<size_t>(j) * 3ULL * bp_elems;
+                        if (cudaMemcpyAsync(dst_h,                 bv.d_real[j],   bp_elems * sizeof(float), cudaMemcpyDeviceToHost, pst) != cudaSuccess ||
+                            cudaMemcpyAsync(dst_h + bp_elems,      bv.d_imag[j],   bp_elems * sizeof(float), cudaMemcpyDeviceToHost, pst) != cudaSuccess ||
+                            cudaMemcpyAsync(dst_h + 2 * bp_elems,  bv.d_weight[j], bp_elems * sizeof(float), cudaMemcpyDeviceToHost, pst) != cudaSuccess)
+                        {
+                            cudaGetLastError();
+                            impl_->releaseTransientScratch(/*release_bp=*/true);
+                            return false;
+                        }
+                    }
+                    if (cudaStreamSynchronize(pst) != cudaSuccess)
                     {
                         cudaGetLastError();
+                        impl_->releaseTransientScratch(/*release_bp=*/true);
                         return false;
                     }
                 }
-                if (cudaStreamSynchronize(0) != cudaSuccess)
+                // Synchronize st2d BEFORE unlocking stage.mu so h_pack DMA is guaranteed complete!
+                if (cudaMemcpyAsync(impl_->d2_peer_stage, h_pack, packed_all_bytes, cudaMemcpyHostToDevice, impl_->st2d) != cudaSuccess ||
+                    cudaStreamSynchronize(impl_->st2d) != cudaSuccess)
                 {
                     cudaGetLastError();
+                    impl_->releaseTransientScratch(/*release_bp=*/true);
                     return false;
                 }
             }
-            // Single contiguous H2D into dev0 + single fused accumulate kernel across all n_bproj
-            if (cudaMemcpyAsync(impl_->d2_peer_stage, h_pack, packed_all_bytes, cudaMemcpyHostToDevice, impl_->st2d) != cudaSuccess)
+            else if (mgpu_opt == 2)
             {
-                cudaGetLastError();
-                return false;
+                // Live RELION_VDAM_MGPU_OPT=2 self-check: verify GPU-packed d2_peer_stage bitwise vs legacy 3*n_bproj D2H
+                static std::atomic<int> bpref_chk(0);
+                if (bpref_chk.fetch_add(1, std::memory_order_relaxed) < 2)
+                {
+                    if (cudaStreamSynchronize(impl_->st2d) != cudaSuccess) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
+                    std::vector<float> h_gpu(packed_all_bytes / sizeof(float));
+                    std::vector<float> h_ref(packed_all_bytes / sizeof(float));
+                    if (cudaMemcpy(h_gpu.data(), impl_->d2_peer_stage, packed_all_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+                    {
+                        impl_->releaseTransientScratch(/*release_bp=*/true);
+                        return false;
+                    }
+                    {
+                        ScopedDevice gs(bv.device_id);
+                        if (!gs.ok) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
+                        for (int j = 0; j < n_bproj; j++)
+                        {
+                            float *dst_r = h_ref.data() + static_cast<size_t>(j) * 3ULL * bp_elems;
+                            if (cudaMemcpy(dst_r,                bv.d_real[j],   bp_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                cudaMemcpy(dst_r + bp_elems,     bv.d_imag[j],   bp_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                cudaMemcpy(dst_r + 2 * bp_elems, bv.d_weight[j], bp_elems * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess)
+                            {
+                                impl_->releaseTransientScratch(/*release_bp=*/true);
+                                return false;
+                            }
+                        }
+                    }
+                    if (std::memcmp(h_gpu.data(), h_ref.data(), packed_all_bytes) != 0)
+                        REPORT_ERROR("RELION_VDAM_MGPU_OPT=2 self-check FAILED: GPU-packed 2D BPref differs from legacy D2H");
+                    std::cout << " [RELION_VDAM_MGPU_OPT=2] PASS 2D BPref packed reduction (peer dev=" << bv.device_id
+                              << ", n_bproj=" << n_bproj << ", bytes=" << packed_all_bytes << ", bitwise identical)" << std::endl;
+                }
             }
             const int blk_all = static_cast<int>(std::min<size_t>((static_cast<size_t>(n_bproj) * bp_elems + threads - 1) / threads, 4096ULL));
             k_fp32PackedToFp64AddAll<<<blk_all, threads, 0, impl_->st2d>>>(
@@ -3313,6 +3781,7 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
             if (cudaStreamSynchronize(impl_->st2d) != cudaSuccess)
             {
                 cudaGetLastError();
+                impl_->releaseTransientScratch(/*release_bp=*/true);
                 return false;
             }
         }
@@ -3328,8 +3797,70 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
         const int n_devs = static_cast<int>(impl_->gpu_devices.size());
         const size_t d_bytes = bp_elems * sizeof(double2);
         const size_t w_bytes = bp_elems * sizeof(double);
-        const size_t stage_bytes = 3ULL * bp_elems * sizeof(float);
         const size_t reserve = impl_->scratchReserve();
+
+#ifndef ACC_DOUBLE_PRECISION
+        auto getCompactElems = [&](const BackprojDeviceView &bv, int j) -> size_t {
+            if (j < static_cast<int>(bv.compact_xyz.size()) && bv.compact_xyz[j] > 0)
+                return bv.compact_xyz[j];
+            return 0;
+        };
+
+        auto resolveHostPlanes = [&](const BackprojDeviceView &bv, int j, size_t c_xyz,
+                                     std::vector<bpcompact::BpCompactHostPlane> &derived_buf,
+                                     const bpcompact::BpCompactHostPlane *&out_planes) -> bool {
+            out_planes = nullptr;
+            if (j < static_cast<int>(bv.h_compact_planes.size()) &&
+                j < static_cast<int>(bv.h_compact_planes_count.size()) &&
+                bv.h_compact_planes[j] != nullptr &&
+                bv.h_compact_planes_count[j] == static_cast<size_t>(bp_z))
+            {
+                out_planes = static_cast<const bpcompact::BpCompactHostPlane*>(bv.h_compact_planes[j]);
+                return true;
+            }
+            if (j < static_cast<int>(bv.d_compact_planes.size()) && bv.d_compact_planes[j] != nullptr)
+            {
+                std::vector<bpcompact::BpCompactPlane> dev_p(static_cast<size_t>(bp_z));
+                {
+                    ScopedDevice gs(bv.device_id);
+                    if (!gs.ok || cudaMemcpy(dev_p.data(), bv.d_compact_planes[j],
+                                             static_cast<size_t>(bp_z) * sizeof(bpcompact::BpCompactPlane),
+                                             cudaMemcpyDeviceToHost) != cudaSuccess)
+                    {
+                        cudaGetLastError();
+                        return false;
+                    }
+                }
+                derived_buf.resize(static_cast<size_t>(bp_z));
+                for (int z = 0; z < bp_z; ++z)
+                {
+                    const auto &dp = dev_p[static_cast<size_t>(z)];
+                    if (dp.x_pitch <= 0)
+                    {
+                        derived_buf[static_cast<size_t>(z)] = { dp.offset, 0, -1, 0, 0 };
+                        continue;
+                    }
+                    const uint64_t next_off = (z + 1 < bp_z)
+                        ? dev_p[static_cast<size_t>(z + 1)].offset
+                        : static_cast<uint64_t>(c_xyz);
+                    const uint64_t plane_elems = (next_off > dp.offset) ? (next_off - dp.offset) : 0ULL;
+                    const int y_cnt = static_cast<int>(plane_elems / static_cast<uint64_t>(dp.x_pitch));
+                    if (y_cnt <= 0)
+                    {
+                        derived_buf[static_cast<size_t>(z)] = { dp.offset, 0, -1, 0, 0 };
+                        continue;
+                    }
+                    const int x_cnt = std::min(bp_x, static_cast<int>(dp.x_pitch));
+                    derived_buf[static_cast<size_t>(z)] = {
+                        dp.offset, dp.y_min, dp.y_min + y_cnt - 1, x_cnt, dp.x_pitch
+                    };
+                }
+                out_planes = derived_buf.data();
+                return true;
+            }
+            return false;
+        };
+#endif
 
         for (int c = 0; c < K; c++)
         {
@@ -3338,22 +3869,52 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
             ScopedDevice g(cr.dev_id);
             if (!g.ok) { impl_->releaseTransientScratch(/*release_bp=*/true); return false; }
 
+            size_t max_peer_elems = 0;
+#ifndef ACC_DOUBLE_PRECISION
+            bool any_compact = false;
+#endif
+            const int js[2] = {c, c + K};
+            for (size_t bi = 0; bi < bundles.size(); bi++)
+            {
+                const auto &bv = bundles[bi];
+                for (int h = 0; h < 2; h++)
+                {
+#ifndef ACC_DOUBLE_PRECISION
+                    const size_t c_xyz = getCompactElems(bv, js[h]);
+                    if (c_xyz > 0) any_compact = true;
+                    const size_t elems = (c_xyz > 0) ? c_xyz : bp_elems;
+#else
+                    const size_t elems = bp_elems;
+#endif
+                    if (bv.device_id != cr.dev_id && elems > max_peer_elems)
+                        max_peer_elems = elems;
+                }
+            }
+            const size_t stage_bytes = 3ULL * max_peer_elems * sizeof(float);
+#ifndef ACC_DOUBLE_PRECISION
+            const size_t planes_bytes = any_compact ? (static_cast<size_t>(bp_z) * sizeof(bpcompact::BpCompactHostPlane)) : 0ULL;
+#endif
+
             if (!Impl::growBuf(cr.d_bp_d1, cr.cap_bp_d1, d_bytes, reserve) ||
                 !Impl::growBuf(cr.d_bp_w1, cr.cap_bp_w1, w_bytes, reserve) ||
                 !Impl::growBuf(cr.d_bp_d2, cr.cap_bp_d2, d_bytes, reserve) ||
                 !Impl::growBuf(cr.d_bp_w2, cr.cap_bp_w2, w_bytes, reserve) ||
-                (bundles.size() > 1 && !Impl::growBuf(dh.d_peer_stage, dh.cap_peer_stage, stage_bytes, reserve)))
+                (stage_bytes > 0 && !Impl::growBuf(dh.d_peer_stage, dh.cap_peer_stage, stage_bytes, reserve))
+#ifndef ACC_DOUBLE_PRECISION
+                || (planes_bytes > 0 && !Impl::growBuf(dh.d_compact_planes, dh.cap_compact_planes, planes_bytes, reserve))
+#endif
+                )
             {
                 impl_->releaseTransientScratch(/*release_bp=*/true);
                 return false;
             }
 
+            double2 *dst_ds[2] = {cr.d_bp_d1, cr.d_bp_d2};
+            double *dst_ws[2] = {cr.d_bp_w1, cr.d_bp_w2};
+
             for (size_t bi = 0; bi < bundles.size(); bi++)
             {
                 const auto &bv = bundles[bi];
-                const int js[2] = {c, c + K};
-                double2 *dst_ds[2] = {cr.d_bp_d1, cr.d_bp_d2};
-                double *dst_ws[2] = {cr.d_bp_w1, cr.d_bp_w2};
 
                 for (int h = 0; h < 2; h++)
                 {
@@ -3361,21 +3922,165 @@ bool VdamGpuState::ingestBackprojectorsFromGpu(
                     const float *sr = bv.d_real[j];
                     const float *si = bv.d_imag[j];
                     const float *sw = bv.d_weight[j];
+#ifndef ACC_DOUBLE_PRECISION
+                    const size_t c_xyz = getCompactElems(bv, j);
+                    const bool is_compact = (c_xyz > 0);
+                    const size_t copy_elems = is_compact ? c_xyz : bp_elems;
+                    std::vector<bpcompact::BpCompactHostPlane> derived_planes;
+                    const bpcompact::BpCompactHostPlane *h_planes = nullptr;
+                    if (is_compact)
+                    {
+                        if (!resolveHostPlanes(bv, j, c_xyz, derived_planes, h_planes) || h_planes == nullptr)
+                        {
+                            impl_->releaseTransientScratch(/*release_bp=*/true);
+                            return false;
+                        }
+                        if (cudaMemcpyAsync(dh.d_compact_planes, h_planes, planes_bytes,
+                                            cudaMemcpyHostToDevice, dh.st) != cudaSuccess)
+                        {
+                            cudaGetLastError();
+                            impl_->releaseTransientScratch(/*release_bp=*/true);
+                            return false;
+                        }
+                    }
+#else
+                    const bool is_compact = false;
+                    const size_t copy_elems = bp_elems;
+#endif
                     if (bv.device_id != cr.dev_id)
                     {
                         float *pr = dh.d_peer_stage;
-                        float *pi = pr + bp_elems;
-                        float *pw = pi + bp_elems;
-                        if (!copyLinearPeer(cr.dev_id, pr, bv.device_id, sr, bp_elems * sizeof(float), dh.st) ||
-                            !copyLinearPeer(cr.dev_id, pi, bv.device_id, si, bp_elems * sizeof(float), dh.st) ||
-                            !copyLinearPeer(cr.dev_id, pw, bv.device_id, sw, bp_elems * sizeof(float), dh.st))
+                        float *pi = pr + copy_elems;
+                        float *pw = pi + copy_elems;
+                        if (!copyLinearPeer(cr.dev_id, pr, bv.device_id, sr, copy_elems * sizeof(float), dh.st) ||
+                            !copyLinearPeer(cr.dev_id, pi, bv.device_id, si, copy_elems * sizeof(float), dh.st) ||
+                            !copyLinearPeer(cr.dev_id, pw, bv.device_id, sw, copy_elems * sizeof(float), dh.st))
+                        {
+                            impl_->releaseTransientScratch(/*release_bp=*/true);
                             return false;
+                        }
                         sr = pr; si = pi; sw = pw;
                     }
-                    if (bi == 0)
-                        k_fp32ToFp64Copy<<<blocks, threads, 0, dh.st>>>(sr, si, sw, dst_ds[h], dst_ws[h], bp_elems);
+
+#ifndef ACC_DOUBLE_PRECISION
+                    if (is_compact)
+                    {
+                        k_compactToDenseFp32ToFp64<<<blocks, threads, 0, dh.st>>>(
+                            sr, si, sw, dh.d_compact_planes,
+                            dst_ds[h], dst_ws[h], bp_z, bp_y, bp_x, /*accumulate=*/(bi > 0));
+                        if (cudaGetLastError() != cudaSuccess)
+                        {
+                            impl_->releaseTransientScratch(/*release_bp=*/true);
+                            return false;
+                        }
+
+                        if (bpCompactMode() == 2 && c == 0 && h == 0 && bi == 0)
+                        {
+                            static std::atomic<int> vdam_bp_compact_chk(0);
+                            if (vdam_bp_compact_chk.fetch_add(1, std::memory_order_relaxed) < 2)
+                            {
+                                if (cudaStreamSynchronize(dh.st) != cudaSuccess)
+                                {
+                                    cudaGetLastError();
+                                    impl_->releaseTransientScratch(/*release_bp=*/true);
+                                    return false;
+                                }
+                                std::vector<bpcompact::BpCompactHostPlane> planes_vec(h_planes, h_planes + bp_z);
+                                std::vector<float> hcr(c_xyz), hci(c_xyz), hcw(c_xyz);
+                                std::vector<double2> h_dd(bp_elems);
+                                std::vector<double> h_dw(bp_elems);
+                                if (cudaMemcpy(hcr.data(), sr, c_xyz * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(hci.data(), si, c_xyz * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(hcw.data(), sw, c_xyz * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(h_dd.data(), dst_ds[h], d_bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                                    cudaMemcpy(h_dw.data(), dst_ws[h], w_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+                                {
+                                    cudaGetLastError();
+                                    impl_->releaseTransientScratch(/*release_bp=*/true);
+                                    return false;
+                                }
+                                size_t bad_pad = 0;
+                                if (!bpcompact::checkCompactPaddingZero(hcr.data(), hci.data(), hcw.data(), planes_vec, bad_pad))
+                                    REPORT_ERROR("RELION_BP_COMPACT=2 3D VDAM ingest FAILED: non-zero compact padding voxels=" + std::to_string(bad_pad));
+
+                                std::vector<float> ref_r(bp_elems), ref_i(bp_elems), ref_w(bp_elems);
+                                bpcompact::expandCompactToDense(
+                                    hcr.data(), hci.data(), hcw.data(),
+                                    ref_r.data(), ref_i.data(), ref_w.data(),
+                                    bp_x, bp_y, bp_z, planes_vec);
+                                for (size_t n = 0; n < bp_elems; ++n)
+                                {
+                                    const double er = static_cast<double>(ref_r[n]);
+                                    const double ei = static_cast<double>(ref_i[n]);
+                                    const double ew = static_cast<double>(ref_w[n]);
+                                    if (!std::isfinite(h_dd[n].x) || !std::isfinite(h_dd[n].y) || !std::isfinite(h_dw[n]) ||
+                                        h_dd[n].x != er || h_dd[n].y != ei || h_dw[n] != ew)
+                                    {
+                                        REPORT_ERROR("RELION_BP_COMPACT=2 3D VDAM compactToDenseKernel mismatch at voxel " + std::to_string(n));
+                                    }
+                                }
+
+                                // Verify denseToCompactKernel round-trip on GPU if VRAM allows
+                                size_t free_b = 0, total_b = 0;
+                                const size_t rt_bytes = c_xyz * sizeof(float);
+                                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > 3ULL * rt_bytes + reserve)
+                                {
+                                    float *d_rtr = nullptr, *d_rti = nullptr, *d_rtw = nullptr;
+                                    auto free_rt = [&]() {
+                                        if (d_rtr) { cudaFree(d_rtr); d_rtr = nullptr; }
+                                        if (d_rti) { cudaFree(d_rti); d_rti = nullptr; }
+                                        if (d_rtw) { cudaFree(d_rtw); d_rtw = nullptr; }
+                                    };
+                                    if (cudaMalloc(&d_rtr, rt_bytes) == cudaSuccess &&
+                                        cudaMalloc(&d_rti, rt_bytes) == cudaSuccess &&
+                                        cudaMalloc(&d_rtw, rt_bytes) == cudaSuccess)
+                                    {
+                                        dim3 rt_grid(16, static_cast<unsigned>(std::min(bp_z, 256)));
+                                        k_denseToCompactFp64ToFp32<<<rt_grid, threads, 0, dh.st>>>(
+                                            dst_ds[h], dst_ws[h], dh.d_compact_planes,
+                                            d_rtr, d_rti, d_rtw, bp_z, bp_y, bp_x);
+                                        std::vector<float> rtr(c_xyz), rti(c_xyz), rtw(c_xyz);
+                                        const bool rt_ok =
+                                            cudaMemcpyAsync(rtr.data(), d_rtr, rt_bytes, cudaMemcpyDeviceToHost, dh.st) == cudaSuccess &&
+                                            cudaMemcpyAsync(rti.data(), d_rti, rt_bytes, cudaMemcpyDeviceToHost, dh.st) == cudaSuccess &&
+                                            cudaMemcpyAsync(rtw.data(), d_rtw, rt_bytes, cudaMemcpyDeviceToHost, dh.st) == cudaSuccess &&
+                                            cudaStreamSynchronize(dh.st) == cudaSuccess;
+                                        free_rt();
+                                        if (rt_ok)
+                                        {
+                                            size_t rt_pad = 0;
+                                            if (!bpcompact::checkCompactPaddingZero(rtr.data(), rti.data(), rtw.data(), planes_vec, rt_pad))
+                                                REPORT_ERROR("RELION_BP_COMPACT=2 3D VDAM denseToCompactKernel non-zero padding=" + std::to_string(rt_pad));
+                                            for (size_t n = 0; n < c_xyz; ++n)
+                                            {
+                                                if (rtr[n] != hcr[n] || rti[n] != hci[n] || rtw[n] != hcw[n])
+                                                    REPORT_ERROR("RELION_BP_COMPACT=2 3D VDAM denseToCompactKernel round-trip mismatch at idx " + std::to_string(n));
+                                            }
+                                        }
+                                        else
+                                        {
+                                            cudaGetLastError();
+                                        }
+                                    }
+                                    else
+                                    {
+                                        cudaGetLastError();
+                                        free_rt();
+                                    }
+                                }
+                                std::cout << " [RELION_BP_COMPACT=2] PASS 3D VDAM compactToDense/denseToCompact (compact_xyz="
+                                          << c_xyz << ", dense_xyz=" << bp_elems << ", bitwise identical)" << std::endl;
+                            }
+                        }
+                    }
                     else
-                        k_fp32ToFp64Add<<<blocks, threads, 0, dh.st>>>(sr, si, sw, dst_ds[h], dst_ws[h], bp_elems);
+#endif
+                    {
+                        if (bi == 0)
+                            k_fp32ToFp64Copy<<<blocks, threads, 0, dh.st>>>(sr, si, sw, dst_ds[h], dst_ws[h], bp_elems);
+                        else
+                            k_fp32ToFp64Add<<<blocks, threads, 0, dh.st>>>(sr, si, sw, dst_ds[h], dst_ws[h], bp_elems);
+                    }
                 }
             }
         }
@@ -4072,7 +4777,10 @@ bool VdamGpuState::runMstep(
         impl_->dirty_host = true;
         impl_->has_ingested_bp = false;
         if (cfg.max_r2 > impl_->max_r2_seen) impl_->max_r2_seen = cfg.max_r2;
-        impl_->releaseTransientScratch(/*release_bp=*/true);
+        if (!impl_->shouldKeepScratch2D(dev0, reserve, /*require_mgpu_opt=*/true))
+            impl_->releaseTransientScratch(/*release_bp=*/true);
+        else
+            impl_->trimTightPeerBufs2D(reserve);
         return true;
     }
 
@@ -4540,8 +5248,18 @@ bool VdamGpuState::computeAndUploadProjectors2D(
 
     struct TransientScratchGuard {
         VdamGpuState::Impl *im;
-        ~TransientScratchGuard() { im->releaseTransientScratch(/*release_bp=*/true); }
-    } scratch_guard{impl_};
+        int dev0_id;
+        size_t reserve_b;
+        bool succeeded = false;
+        ~TransientScratchGuard() {
+            // Keep 2D transient scratch alive across VDAM iterations only when VRAM headroom is ample
+            // on dev0 (and release peer buffers independently on tight-VRAM heterogeneous peers).
+            if (succeeded && im->shouldKeepScratch2D(dev0_id, reserve_b, /*require_mgpu_opt=*/false))
+                im->trimTightPeerBufs2D(reserve_b);
+            else
+                im->releaseTransientScratch(/*release_bp=*/true);
+        }
+    } scratch_guard{impl_, dev0, reserve, false};
 
     const size_t fft_img_bytes = static_cast<size_t>(padoridim) * out_x * sizeof(cufftDoubleComplex);
     const int max_B = std::max(1, std::min(32, static_cast<int>((160ULL << 20) / std::max<size_t>(1, fft_img_bytes))));
@@ -4611,18 +5329,18 @@ bool VdamGpuState::computeAndUploadProjectors2D(
                                       static_cast<size_t>(in_x) * sizeof(float2), pad_size,
                                       cudaMemcpyDeviceToDevice, st) != cudaSuccess)
                     return false;
-                if (db.layered_array != nullptr)
-                {
-                    cudaMemcpy3DParms cp = {0};
-                    cp.srcPtr = make_cudaPitchedPtr(const_cast<float2*>(src_f2), static_cast<size_t>(in_x) * sizeof(float2),
-                                                    static_cast<size_t>(in_x), static_cast<size_t>(pad_size));
-                    cp.dstArray = static_cast<cudaArray_t>(db.layered_array);
-                    cp.dstPos = make_cudaPos(0, 0, static_cast<size_t>(c));
-                    cp.extent = make_cudaExtent(static_cast<size_t>(in_x), static_cast<size_t>(pad_size), 1);
-                    cp.kind = cudaMemcpyDeviceToDevice;
-                    if (cudaMemcpy3DAsync(&cp, st) != cudaSuccess)
-                        return false;
-                }
+            }
+            if (db.layered_array != nullptr)
+            {
+                cudaMemcpy3DParms cp = {0};
+                cp.srcPtr = make_cudaPitchedPtr(const_cast<float2*>(impl_->d2_proj_f2), static_cast<size_t>(in_x) * sizeof(float2),
+                                                static_cast<size_t>(in_x), static_cast<size_t>(pad_size));
+                cp.dstArray = static_cast<cudaArray_t>(db.layered_array);
+                cp.dstPos = make_cudaPos(0, 0, static_cast<size_t>(off));
+                cp.extent = make_cudaExtent(static_cast<size_t>(in_x), static_cast<size_t>(pad_size), static_cast<size_t>(B));
+                cp.kind = cudaMemcpyDeviceToDevice;
+                if (cudaMemcpy3DAsync(&cp, st) != cudaSuccess)
+                    return false;
             }
         }
 
@@ -4656,61 +5374,219 @@ bool VdamGpuState::computeAndUploadProjectors2D(
 
         if (has_peers)
         {
-            // Single contiguous D2H into pinned host stage (B * out_elems * 8 bytes ~ 2-6 MB) then async H2D to each peer GPU!
-            // (Over PCIe NODE without NVLink, one contiguous D2H + batched H2D avoids B*2 small peer-copy round-trips!)
             const size_t batch_bytes = static_cast<size_t>(B) * f2_img_bytes;
-            PinnedHostStage &stage = getPinnedStage();
-            std::lock_guard<std::mutex> slk(stage.mu);
-            float2 *h_f2 = static_cast<float2*>(stage.ensure(batch_bytes));
-            if (!h_f2) return false;
-            if (cudaMemcpy(h_f2, impl_->d2_proj_f2, batch_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+            const int mgpu_opt = getVdamMgpuOptMode();
+
+            // Determine whether any peer needs a pinned host bounce (non-P2P or legacy mode)
+            bool need_host_bounce = (mgpu_opt == 0);
+            if (!need_host_bounce)
             {
-                cudaGetLastError();
-                return false;
+                for (const auto &db : dst_bundles)
+                {
+                    if (db.device_id != dev0 && !impl_->canPeer2D(db.device_id, dev0))
+                    {
+                        need_host_bounce = true;
+                        break;
+                    }
+                }
             }
-            for (const auto &db : dst_bundles)
-            {
-                if (db.device_id == dev0) continue;
-                ScopedDevice gd(db.device_id);
-                if (!gd.ok) return false;
-                for (int b = 0; b < B; b++)
+
+            PinnedHostStage &stage = getPinnedStage();
+            std::unique_lock<std::mutex> slk(stage.mu, std::defer_lock);
+            float2 *h_f2 = nullptr;
+            auto ensureHostBounce = [&]() -> bool {
+                if (h_f2 != nullptr) return true;
+                if (!slk.owns_lock()) slk.lock();
+                h_f2 = static_cast<float2*>(stage.ensure(batch_bytes));
+                if (!h_f2) return false;
+                if (getVdamPipeOptMode() > 0 || mgpu_opt > 0)
                 {
-                    const int c = off + b;
-                    const float2 *src_h = h_f2 + static_cast<size_t>(b) * out_elems;
-                    if (cudaMemcpy2DAsync(db.tex2d_ptrs[c], db.tex2d_pitches[c],
-                                          src_h, static_cast<size_t>(in_x) * sizeof(float2),
-                                          static_cast<size_t>(in_x) * sizeof(float2), pad_size,
-                                          cudaMemcpyHostToDevice, 0) != cudaSuccess)
+                    if (cudaMemcpyAsync(h_f2, impl_->d2_proj_f2, batch_bytes, cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                        cudaStreamSynchronize(st) != cudaSuccess)
                     {
                         cudaGetLastError();
                         return false;
                     }
                 }
-                if (db.layered_array != nullptr)
-                {
-                    // Single contiguous 3D layered copy for all B layers at once!
-                    cudaMemcpy3DParms cp = {0};
-                    cp.srcPtr = make_cudaPitchedPtr(h_f2, static_cast<size_t>(in_x) * sizeof(float2),
-                                                    static_cast<size_t>(in_x), static_cast<size_t>(pad_size));
-                    cp.dstArray = static_cast<cudaArray_t>(db.layered_array);
-                    cp.dstPos = make_cudaPos(0, 0, static_cast<size_t>(off));
-                    cp.extent = make_cudaExtent(static_cast<size_t>(in_x), static_cast<size_t>(pad_size), static_cast<size_t>(B));
-                    cp.kind = cudaMemcpyHostToDevice;
-                    if (cudaMemcpy3DAsync(&cp, 0) != cudaSuccess)
-                    {
-                        cudaGetLastError();
-                        return false;
-                    }
-                }
-                if (cudaStreamSynchronize(0) != cudaSuccess)
+                else if (cudaMemcpy(h_f2, impl_->d2_proj_f2, batch_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
                 {
                     cudaGetLastError();
                     return false;
+                }
+                return true;
+            };
+            if (need_host_bounce && !ensureHostBounce())
+                return false;
+
+            // RAII sync guard ensures in-flight DMA from h_f2 / d2_proj_f2 is ALWAYS synchronized before slk unlocks!
+            struct PeerSyncGuard {
+                std::vector<std::pair<int, cudaStream_t> > peers;
+                bool synced = false;
+                bool syncAll() {
+                    if (synced) return true;
+                    synced = true;
+                    bool all_ok = true;
+                    for (const auto &sp : peers)
+                    {
+                        ScopedDevice gd(sp.first);
+                        if (!gd.ok || cudaStreamSynchronize(sp.second) != cudaSuccess)
+                        {
+                            cudaGetLastError();
+                            all_ok = false;
+                        }
+                    }
+                    return all_ok;
+                }
+                ~PeerSyncGuard() { syncAll(); }
+            } peer_guard;
+            peer_guard.peers.reserve(dst_bundles.size());
+
+            for (const auto &db : dst_bundles)
+            {
+                if (db.device_id == dev0) continue;
+                cudaStream_t pst = (getVdamPipeOptMode() > 0 || mgpu_opt > 0) ? impl_->getPeerStream2D(db.device_id) : nullptr;
+                peer_guard.peers.emplace_back(db.device_id, pst);
+
+                bool fast_fanout_ok = false;
+                if (mgpu_opt > 0)
+                {
+                    auto &pb = impl_->peer_bufs2d[db.device_id];
+                    ScopedDevice gd(db.device_id);
+                    if (gd.ok && Impl::growBuf(pb.d_proj_f2, pb.cap_proj_f2, batch_bytes, reserve))
+                    {
+                        bool got_on_peer = false;
+                        if (impl_->canPeer2D(db.device_id, dev0))
+                        {
+                            if (cudaMemcpyPeerAsync(pb.d_proj_f2, db.device_id, impl_->d2_proj_f2, dev0, batch_bytes, pst) == cudaSuccess)
+                                got_on_peer = true;
+                            else
+                            {
+                                cudaGetLastError();
+                                impl_->disablePeer2D(db.device_id, dev0);
+                            }
+                        }
+                        if (!got_on_peer)
+                        {
+                            ScopedDevice gback(dev0);
+                            if (gback.ok && ensureHostBounce())
+                            {
+                                ScopedDevice gd2(db.device_id);
+                                if (gd2.ok && cudaMemcpyAsync(pb.d_proj_f2, h_f2, batch_bytes, cudaMemcpyHostToDevice, pst) == cudaSuccess)
+                                    got_on_peer = true;
+                                else
+                                    cudaGetLastError();
+                            }
+                        }
+                        if (got_on_peer)
+                        {
+                            // Single PCIe/P2P transfer done; now fan out ON-DEVICE HBM-to-HBM to tex2d_ptrs & layered_array!
+                            bool fan_ok = true;
+                            for (int b = 0; b < B; b++)
+                            {
+                                const int c = off + b;
+                                const float2 *src_d = pb.d_proj_f2 + static_cast<size_t>(b) * out_elems;
+                                if (cudaMemcpy2DAsync(db.tex2d_ptrs[c], db.tex2d_pitches[c],
+                                                      src_d, static_cast<size_t>(in_x) * sizeof(float2),
+                                                      static_cast<size_t>(in_x) * sizeof(float2), pad_size,
+                                                      cudaMemcpyDeviceToDevice, pst) != cudaSuccess)
+                                {
+                                    cudaGetLastError();
+                                    fan_ok = false;
+                                    break;
+                                }
+                            }
+                            if (fan_ok && db.layered_array != nullptr)
+                            {
+                                cudaMemcpy3DParms cp = {0};
+                                cp.srcPtr = make_cudaPitchedPtr(pb.d_proj_f2, static_cast<size_t>(in_x) * sizeof(float2),
+                                                                static_cast<size_t>(in_x), static_cast<size_t>(pad_size));
+                                cp.dstArray = static_cast<cudaArray_t>(db.layered_array);
+                                cp.dstPos = make_cudaPos(0, 0, static_cast<size_t>(off));
+                                cp.extent = make_cudaExtent(static_cast<size_t>(in_x), static_cast<size_t>(pad_size), static_cast<size_t>(B));
+                                cp.kind = cudaMemcpyDeviceToDevice;
+                                if (cudaMemcpy3DAsync(&cp, pst) != cudaSuccess)
+                                {
+                                    cudaGetLastError();
+                                    fan_ok = false;
+                                }
+                            }
+                            if (fan_ok)
+                                fast_fanout_ok = true;
+                        }
+                    }
+                }
+
+                if (!fast_fanout_ok)
+                {
+                    if (!ensureHostBounce()) return false;
+                    ScopedDevice gd(db.device_id);
+                    if (!gd.ok) return false;
+                    for (int b = 0; b < B; b++)
+                    {
+                        const int c = off + b;
+                        const float2 *src_h = h_f2 + static_cast<size_t>(b) * out_elems;
+                        if (cudaMemcpy2DAsync(db.tex2d_ptrs[c], db.tex2d_pitches[c],
+                                              src_h, static_cast<size_t>(in_x) * sizeof(float2),
+                                              static_cast<size_t>(in_x) * sizeof(float2), pad_size,
+                                              cudaMemcpyHostToDevice, pst) != cudaSuccess)
+                        {
+                            cudaGetLastError();
+                            return false;
+                        }
+                    }
+                    if (db.layered_array != nullptr)
+                    {
+                        cudaMemcpy3DParms cp = {0};
+                        cp.srcPtr = make_cudaPitchedPtr(h_f2, static_cast<size_t>(in_x) * sizeof(float2),
+                                                        static_cast<size_t>(in_x), static_cast<size_t>(pad_size));
+                        cp.dstArray = static_cast<cudaArray_t>(db.layered_array);
+                        cp.dstPos = make_cudaPos(0, 0, static_cast<size_t>(off));
+                        cp.extent = make_cudaExtent(static_cast<size_t>(in_x), static_cast<size_t>(pad_size), static_cast<size_t>(B));
+                        cp.kind = cudaMemcpyHostToDevice;
+                        if (cudaMemcpy3DAsync(&cp, pst) != cudaSuccess)
+                        {
+                            cudaGetLastError();
+                            return false;
+                        }
+                    }
+                }
+            }
+            // Pass 2: synchronize all peer streams after overlapping all PCIe/P2P links
+            if (!peer_guard.syncAll())
+                return false;
+
+            if (mgpu_opt == 2 && off == 0)
+            {
+                static std::atomic<int> proj_chk(0);
+                if (proj_chk.fetch_add(1, std::memory_order_relaxed) < 2)
+                {
+                    std::vector<float2> h_ref0(out_elems);
+                    if (cudaMemcpy(h_ref0.data(), impl_->d2_proj_f2, f2_img_bytes, cudaMemcpyDeviceToHost) != cudaSuccess)
+                        return false;
+                    for (const auto &db : dst_bundles)
+                    {
+                        if (db.device_id == dev0) continue;
+                        std::vector<float2> h_peer0(out_elems);
+                        {
+                            ScopedDevice gd(db.device_id);
+                            if (!gd.ok ||
+                                cudaMemcpy2D(h_peer0.data(), static_cast<size_t>(in_x) * sizeof(float2),
+                                             db.tex2d_ptrs[0], db.tex2d_pitches[0],
+                                             static_cast<size_t>(in_x) * sizeof(float2), pad_size,
+                                             cudaMemcpyDeviceToHost) != cudaSuccess)
+                                return false;
+                        }
+                        if (std::memcmp(h_ref0.data(), h_peer0.data(), f2_img_bytes) != 0)
+                            REPORT_ERROR("RELION_VDAM_MGPU_OPT=2 self-check FAILED: peer 2D projector broadcast mismatch");
+                        std::cout << " [RELION_VDAM_MGPU_OPT=2] PASS 2D projector broadcast (peer dev=" << db.device_id
+                                  << ", B=" << B << ", bytes=" << f2_img_bytes << ", bitwise identical)" << std::endl;
+                    }
                 }
             }
         }
     }
 
+    scratch_guard.succeeded = true;
     return true;
 }
 

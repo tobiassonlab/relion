@@ -20,6 +20,7 @@
 
 #include "lbfgs.h"
 #include <src/error.h>
+#include <cstring>
 
 std::vector<double> LBFGS::optimize(
 		const std::vector<double> &initial,
@@ -259,16 +260,18 @@ lbfgsfloatval_t LBFGS::FastLibLbfgsAdapter::evaluate(
 		const lbfgsfloatval_t *x, lbfgsfloatval_t *g,
 		const int n, const lbfgsfloatval_t step)
 {
-	for (int i = 0; i < n; i++)
+	static_assert(sizeof(lbfgsfloatval_t) == sizeof(double),
+	              "FastLibLbfgsAdapter memcpy requires LBFGS_FLOAT == 64 (double)");
+	if (n > 0)
 	{
-		x_vec[i] = x[i];
+		std::memcpy(x_vec.data(), x, static_cast<size_t>(n) * sizeof(double));
 	}
 
 	double fx = opt.gradAndValue(x_vec, grad_vec);
 
-	for (int i = 0; i < n; i++)
+	if (n > 0)
 	{
-		g[i] = grad_vec[i];
+		std::memcpy(g, grad_vec.data(), static_cast<size_t>(n) * sizeof(double));
 	}
 
 	return fx;
@@ -282,9 +285,9 @@ int LBFGS::FastLibLbfgsAdapter::progress(
 {
 	if (verbose)
 	{
-		for (int i = 0; i < n; i++)
+		if (n > 0)
 		{
-			x_vec[i] = x[i];
+			std::memcpy(x_vec.data(), x, static_cast<size_t>(n) * sizeof(double));
 		}
 
 		opt.report(k, fx, x_vec);

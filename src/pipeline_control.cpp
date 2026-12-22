@@ -17,17 +17,40 @@
  * source code. Additional authorship citations may be added, but existing
  * author citations must be preserved.
  ***************************************************************************/
+#include <cstdlib>
 #include "src/pipeline_control.h"
 
 std::string pipeline_control_outputname = "";
 
+static std::string get_abort_check_dir()
+{
+	if (pipeline_control_outputname != "")
+		return pipeline_control_outputname;
+	const char *env_dir = std::getenv("RELION_ABORT_CHECK_DIR");
+	if (env_dir != NULL && env_dir[0] != '\0')
+	{
+		std::string d(env_dir);
+		if (d[d.size() - 1] != '/')
+			d += "/";
+		return d;
+	}
+	return "";
+}
+
 int pipeline_control_relion_exit(int mode)
 {
 
-    if (pipeline_control_outputname != "")
+    std::string target_dir = pipeline_control_outputname;
+    // In multi-step jobs (e.g. Masked CTFFIND / AutoPick+MaskFilter), intermediate steps omit
+    // --pipeline_control so they cannot write RELION_JOB_EXIT_SUCCESS early, while still
+    // propagating RELION_JOB_EXIT_ABORTED via RELION_ABORT_CHECK_DIR on user abort.
+    if (target_dir == "" && mode == 2)
+        target_dir = get_abort_check_dir();
+
+    if (target_dir != "")
     {
 		std::ofstream  fh;
-		std::string fn = pipeline_control_outputname;
+		std::string fn = target_dir;
 		if (mode==0)
 		{
 			fn += RELION_JOB_EXIT_SUCCESS;
@@ -68,11 +91,12 @@ bool is_under_pipeline_control()
 
 bool pipeline_control_check_abort_job()
 {
-	if (pipeline_control_outputname == "")
+	std::string abort_dir = get_abort_check_dir();
+	if (abort_dir == "")
     	return false;
 
 	struct stat buffer;
-	if (stat((pipeline_control_outputname+RELION_JOB_ABORT_NOW).c_str(), &buffer) == 0)
+	if (stat((abort_dir+RELION_JOB_ABORT_NOW).c_str(), &buffer) == 0)
 	{
 		return true;
 	}

@@ -382,15 +382,182 @@ static void TranslateAndNormCorrect(MultidimArray<RFLOAT > &img_in,
 {
 	//Temporary array because translate is out-of-place
 	AccPtr<XFLOAT> temp = img_out.make<XFLOAT>(img_in.nzyxdim);
-	temp.allAlloc();
+#ifdef _CUDA_ENABLED
+	if (getVdamPipeOptMode() > 0 && img_in.nzyxdim > 0)
+	{
+		// Thread-local 2-slot pinned ring buffer with per-slot CUDA events:
+		// avoids per-particle host malloc/free and pageable H2D sync stalls while remaining
+		// 100% stream-safe even when downstream normalizeAndTransformImage skips streamSync.
+		struct PinnedTranslateRing
+		{
+			enum { kSlots = 2 };
+			int dev_id = -1;
+			int next_slot = 0;
+			XFLOAT *buf[kSlots] = {nullptr, nullptr};
+			size_t cap[kSlots] = {0, 0};
+			cudaEvent_t ev[kSlots] = {nullptr, nullptr};
+			bool ev_recorded[kSlots] = {false, false};
 
-	for (unsigned long i = 0; i < img_in.nzyxdim; i++)
-		temp[i] = (XFLOAT) img_in.data[i];
+			bool resetEventsForDevice(int cur_dev)
+			{
+				if (dev_id == cur_dev && ev[0] != nullptr && ev[1] != nullptr)
+					return true;
+				if (dev_id >= 0)
+				{
+					int saved = cur_dev;
+					if (cudaSetDevice(dev_id) == cudaSuccess)
+					{
+						for (int s = 0; s < kSlots; s++)
+						{
+							if (ev[s] != nullptr)
+							{
+								if (ev_recorded[s])
+									cudaEventSynchronize(ev[s]);
+								cudaEventDestroy(ev[s]);
+							}
+						}
+					}
+					cudaGetLastError();
+					cudaSetDevice(saved);
+				}
+				for (int s = 0; s < kSlots; s++)
+				{
+					ev[s] = nullptr;
+					ev_recorded[s] = false;
+				}
+				dev_id = cur_dev;
+				for (int s = 0; s < kSlots; s++)
+				{
+					if (cudaEventCreateWithFlags(&ev[s], cudaEventDisableTiming) != cudaSuccess)
+					{
+						cudaGetLastError();
+						for (int j = 0; j < s; j++)
+						{
+							if (ev[j] != nullptr)
+								cudaEventDestroy(ev[j]);
+							ev[j] = nullptr;
+						}
+						cudaGetLastError();
+						dev_id = -1;
+						return false;
+					}
+				}
+				return true;
+			}
 
-	temp.cpToDevice();
-#ifndef _CUDA_ENABLED
-	temp.streamSync();
+			XFLOAT *acquire(int cur_dev, size_t n, int &slot_out)
+			{
+				// Cap per-thread pinned ring to <= 16 MiB/slot (covers all 2D boxes and small 3D
+				// boxes up to 160^3; large 3D subtomograms fall back to pageable allocation).
+				if (n * sizeof(XFLOAT) > (16ULL << 20))
+					return nullptr;
+				if (!resetEventsForDevice(cur_dev))
+					return nullptr;
+				const int s = next_slot;
+				next_slot = (next_slot + 1) % kSlots;
+				if (ev_recorded[s] && ev[s] != nullptr)
+				{
+					if (cudaEventSynchronize(ev[s]) != cudaSuccess)
+					{
+						cudaGetLastError();
+						return nullptr;
+					}
+					ev_recorded[s] = false;
+				}
+				if (n > cap[s])
+				{
+					if (buf[s] != nullptr)
+					{
+						cudaFreeHost(buf[s]);
+						buf[s] = nullptr;
+						cap[s] = 0;
+					}
+					size_t alloc_n = n;
+					if (cudaHostAlloc(reinterpret_cast<void **>(&buf[s]), alloc_n * sizeof(XFLOAT), cudaHostAllocPortable) == cudaSuccess)
+						cap[s] = alloc_n;
+					else
+					{
+						cudaGetLastError();
+						buf[s] = nullptr;
+						cap[s] = 0;
+					}
+				}
+				slot_out = s;
+				return buf[s];
+			}
+
+			~PinnedTranslateRing()
+			{
+				// Best-effort cleanup on owning device; ignore errors if CUDA runtime already shutting down
+				int saved_dev = -1;
+				const bool have_saved = (cudaGetDevice(&saved_dev) == cudaSuccess);
+				if (dev_id >= 0 && cudaSetDevice(dev_id) == cudaSuccess)
+				{
+					for (int s = 0; s < kSlots; s++)
+					{
+						if (ev[s] != nullptr)
+						{
+							if (ev_recorded[s])
+								cudaEventSynchronize(ev[s]);
+							cudaEventDestroy(ev[s]);
+							ev[s] = nullptr;
+						}
+						ev_recorded[s] = false;
+					}
+				}
+				for (int s = 0; s < kSlots; s++)
+				{
+					if (buf[s] != nullptr)
+					{
+						cudaFreeHost(buf[s]);
+						buf[s] = nullptr;
+					}
+				}
+				if (have_saved && saved_dev >= 0)
+					cudaSetDevice(saved_dev);
+				cudaGetLastError();
+			}
+		};
+		static thread_local PinnedTranslateRing ring;
+		int cur_dev = 0;
+		cudaGetDevice(&cur_dev);
+		int slot = 0;
+		XFLOAT *h_pin = ring.acquire(cur_dev, (size_t)img_in.nzyxdim, slot);
+		if (h_pin != nullptr)
+		{
+			temp.deviceAlloc();
+			const size_t n = (size_t)img_in.nzyxdim;
+			const RFLOAT *src = img_in.data;
+			for (size_t i = 0; i < n; i++)
+				h_pin[i] = (XFLOAT)src[i];
+			HANDLE_ERROR(cudaMemcpyAsync(temp(), h_pin, n * sizeof(XFLOAT), cudaMemcpyHostToDevice, temp.getStream()));
+			if (ring.ev[slot] != nullptr)
+			{
+				HANDLE_ERROR(cudaEventRecord(ring.ev[slot], temp.getStream()));
+				ring.ev_recorded[slot] = true;
+			}
+		}
+		else
+		{
+			temp.allAlloc();
+			for (unsigned long i = 0; i < img_in.nzyxdim; i++)
+				temp[i] = (XFLOAT) img_in.data[i];
+			temp.cpToDevice();
+		}
+	}
+	else
 #endif
+	{
+		temp.allAlloc();
+
+		for (unsigned long i = 0; i < img_in.nzyxdim; i++)
+			temp[i] = (XFLOAT) img_in.data[i];
+
+		temp.cpToDevice();
+#ifndef _CUDA_ENABLED
+		temp.streamSync();
+#endif
+	}
 
 	// Apply the norm_correction term
 	if (normcorr!=1)
@@ -478,7 +645,16 @@ void normalizeAndTransformImage(	AccPtr<XFLOAT> &img_in,
 
 			AccPtr<ACCCOMPLEX> d_Fimg_local = img_in.make<ACCCOMPLEX>(keep != NULL ? (size_t) 0 : xSize * ySize * zSize);
 			AccPtr<ACCCOMPLEX> &d_Fimg = (keep != NULL) ? *keep : d_Fimg_local;
+#ifdef _CUDA_ENABLED
+			const bool fast_skip_host = (keep != NULL && skipHost && getVdamPipeOptMode() > 0);
+			if (fast_skip_host)
+				d_Fimg.deviceAlloc();
+			else
+				d_Fimg.allAlloc();
+#else
+			const bool fast_skip_host = false;
 			d_Fimg.allAlloc();
+#endif
 #ifndef _CUDA_ENABLED
 			accMLO->transformer1.fouriers.streamSync();
 #else
@@ -497,7 +673,8 @@ void normalizeAndTransformImage(	AccPtr<XFLOAT> &img_in,
 
 			if (keep != NULL && skipHost)
 			{
-				d_Fimg.streamSync();
+				if (!fast_skip_host || d_Fimg.getStream() != accMLO->transformer1.fouriers.getStream())
+					d_Fimg.streamSync();
 				img_out.reshape(zSize, ySize, xSize);   // dimensions only; h7s10EnsureHost fills on demand
 				return;
 			}
@@ -587,6 +764,38 @@ static void softMaskBackgroundValue(
 			~g_sum_bg);
 #endif
 }
+
+#ifdef _CUDA_ENABLED
+static void cosineFilterFromSums(
+		AccDataTypes::Image<XFLOAT> &vol,
+		bool do_Mnoise,
+		AccDataTypes::Image<XFLOAT> Noise,
+		XFLOAT radius,
+		XFLOAT radius_p,
+		XFLOAT cosine_width,
+		AccPtr<XFLOAT> &g_sum,
+		AccPtr<XFLOAT> &g_sum_bg)
+{
+	int block_dim = 128;
+	cuda_kernel_cosineFilterFromSums<<<block_dim,SOFTMASK_BLOCK_SIZE,0,vol.getStream()>>>(
+			~vol,
+			vol.getxyz(),
+			vol.getx(),
+			vol.gety(),
+			vol.getz(),
+			vol.getx()/2,
+			vol.gety()/2,
+			vol.getz()/2,
+			!do_Mnoise,
+			~Noise,
+			radius,
+			radius_p,
+			cosine_width,
+			~g_sum,
+			~g_sum_bg,
+			(int)g_sum.getSize());
+}
+#endif
 
 static void cosineFilter(
 		AccDataTypes::Image<XFLOAT> &vol,

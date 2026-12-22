@@ -25,9 +25,11 @@
 
 #include <src/mpi.h>
 #include <src/ctf.h>
+#include <src/acc/settings.h>
 #include <src/float16.h>
 #include <src/fftw_plan_cache.h>
 #include <src/mrcs_writer.h>
+#include <src/async_stack_flusher.h>
 #include <src/jaz/single_particle/micrograph_handler.h>
 #include <src/jaz/single_particle/movie_loader.h>
 #include <src/jaz/single_particle/spa_extraction.h>
@@ -715,12 +717,39 @@ void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const 
 		barstep = XMIPP_MAX(1, my_nr_micrographs / 60);
 	}
 
-	const bool use_prefetch = (!micrographHandler->saveMem && my_nr_micrographs > 1);
+	const bool use_prefetch = (!micrographHandler->saveMem && my_nr_micrographs > 1
+	                           && MovieLoader::AsyncMoviePrefetcher::getMoviePrefetchMode() > 0);
 	MovieLoader::AsyncMoviePrefetcher prefetcher;
+	prefetcher.setRamBudget(std::max(1, local_ranks));
+	auto enqueuePrefetchFor = [&](long next_idx)
+	{
+		if (!use_prefetch || next_idx < 0 || next_idx >= my_nr_micrographs)
+			return;
+		const long g_next = mg_indices[next_idx];
+		if (mdts[g_next].numberOfObjects() > 0)
+		{
+			MovieLoader::AsyncMoviePrefetcher::Request req;
+			if (micrographHandler->buildPrefetchRequest(
+					mdts[g_next], micrographHandler->firstFrame, fc, req))
+				prefetcher.enqueue(req);
+		}
+	};
+	if (use_prefetch)
+		enqueuePrefetchFor(0);
+
+	const bool use_async_flusher = (relion_io::getLocalStageOutMode() >= 1 && my_nr_micrographs > 1);
+	const bool nfs_out = use_async_flusher && relion_cache::isRemotePath(outPath.empty() ? "." : outPath);
+	std::unique_ptr<relion_io::AsyncStackFlusher> stack_flusher;
+	if (use_async_flusher)
+		stack_flusher.reset(new relion_io::AsyncStackFlusher(nfs_out ? 3 : 1));
 
 	int pctot = 0;
 	long nr_done = 0;
 	FileName prevdir = "";
+#ifdef _CUDA_ENABLED
+	// Hoisted decoded-frame ring (eliminates multi-GiB mmap/page-fault churn per movie)
+	std::vector<std::vector<float>> gpu_batch_frames[2];
+#endif
 
 	for (long idx = 0; idx < my_nr_micrographs; idx++)
 	{
@@ -729,23 +758,12 @@ void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const 
 		if (pipeline_control_check_abort_job())
 		{
 			prefetcher.stop();
+			if (stack_flusher) stack_flusher->shutdownAndJoin();
 			abortRecombJobCleanly();
 		}
 
-		// Enqueue 1-movie-ahead async prefetch for the next micrograph
-		if (use_prefetch && idx + 1 < my_nr_micrographs)
-		{
-			const long g_next = mg_indices[idx + 1];
-			if (mdts[g_next].numberOfObjects() > 0)
-			{
-				MovieLoader::AsyncMoviePrefetcher::Request req;
-				if (micrographHandler->buildPrefetchRequest(
-						mdts[g_next], micrographHandler->firstFrame, fc, req))
-				{
-					prefetcher.enqueue(req);
-				}
-			}
-		}
+		// Prefetch for idx+1 is enqueued strictly AFTER openMovieStream(idx) calls take(idx)
+		// so the worker never evicts ready_ before movie idx consumes it.
 
 		const int pc = mdts[g].numberOfObjects();
 		if (pc == 0) continue;
@@ -843,6 +861,7 @@ void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const 
 			mdtOut, micrographHandler->firstFrame, fc,
 			session, nr_omp_threads, NULL, true,
 			use_prefetch ? &prefetcher : NULL);
+		enqueuePrefetchFor(idx + 1);
 
 		const std::string stackFn = fn_root + "_shiny" + suffix + ".mrcs";
 		const size_t slice_bytes = static_cast<size_t>(out_size) * static_cast<size_t>(out_size)
@@ -851,6 +870,7 @@ void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const 
 		resetCtfScaleForPremultiply(mdtOut, pc);
 
 		bool handled_on_gpu = false;
+		bool flushed_async = false;
 		bool gpuCtxOk = false;
 #ifdef _CUDA_ENABLED
 		gpuCtxOk = ensureGpuPass2Context(sqMg, s_out_mg, out_size);
@@ -875,27 +895,41 @@ void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const 
 			{
 				const int w0 = static_cast<int>(session.getWidth());
 				const int h0 = static_cast<int>(session.getHeight());
-				const int batch_sz = std::max(1, std::min(session.getBatchSize(), fc));
+				const int raw_batch_sz = std::max(1, std::min(session.getBatchSize(), fc));
+				const bool async_polish = (getPolishGpuAsyncMode() >= 1);
+				const bool overlap_decode = async_polish && !micrographHandler->saveMem
+				                         && fc > 1 && nr_omp_threads >= 2;
+				const int max_ring_batch = std::max(1, raw_batch_sz / 2);
+				const int batch_sz = overlap_decode
+					? std::max(1, std::min(std::min(raw_batch_sz, 4), max_ring_batch))
+					: raw_batch_sz;
+				const int nt_extract = overlap_decode
+					? std::max(1, std::min(8, nr_omp_threads / 4))
+					: nr_omp_threads;
+				const int nt_decode = overlap_decode
+					? std::max(1, nr_omp_threads - nt_extract)
+					: nr_omp_threads;
 				const size_t sq_pix = static_cast<size_t>(sqMg) * static_cast<size_t>(sqMg);
-				std::vector<std::vector<float>> batch_frames;
 				std::vector<double> h_shifts(static_cast<size_t>(gpu_batch_p) * 2);
 
-				for (int f0 = 0; f0 < fc && gpu_ok; f0 += batch_sz)
+				auto feedDecodedBatch = [&](int f0, int cnt, const std::vector<std::vector<float>>& frames)
 				{
-					const int cnt = std::min(batch_sz, fc - f0);
-					session.readBatch(f0, cnt, batch_frames);
-
 					for (int bf = 0; bf < cnt && gpu_ok; bf++)
 					{
 						const int f = f0 + bf;
-						const float* frame_ptr = batch_frames[bf].data();
+						const float* frame_ptr = frames[bf].data();
 
 						for (int p0 = 0; p0 < pc && gpu_ok; p0 += gpu_batch_p)
 						{
 							const int n_p = std::min(gpu_batch_p, pc - p0);
 							float* h_pin = cudaMotionPass2AcquirePatchBuf(gpu_ctx);
+							if (h_pin == NULL)
+							{
+								gpu_ok = false;
+								break;
+							}
 
-							#pragma omp parallel for schedule(static) num_threads(nr_omp_threads) if(nr_omp_threads > 1 && n_p > 1)
+							#pragma omp parallel for schedule(static) num_threads(nt_extract) if(nt_extract > 1 && n_p > 1)
 							for (int bi = 0; bi < n_p; bi++)
 							{
 								const int p = p0 + bi;
@@ -912,6 +946,61 @@ void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const 
 								gpu_ok = false;
 						}
 					}
+				};
+
+				if (overlap_decode && fc > batch_sz)
+				{
+					int cur_buf = 0;
+					std::thread decode_thr;
+					std::exception_ptr decode_exc = nullptr;
+					struct JoinGuard {
+						std::thread& t;
+						~JoinGuard() { if (t.joinable()) t.join(); }
+					} join_guard{decode_thr};
+
+					const int first_cnt = std::min(batch_sz, fc);
+					session.readBatch(0, first_cnt, gpu_batch_frames[cur_buf], nr_omp_threads);
+
+					for (int f0 = 0; f0 < fc && gpu_ok; f0 += batch_sz)
+					{
+						const int cnt = std::min(batch_sz, fc - f0);
+						const int next_f0 = f0 + batch_sz;
+						const int next_buf = cur_buf ^ 1;
+						const bool has_next = (next_f0 < fc);
+
+						if (has_next)
+						{
+							const int next_cnt = std::min(batch_sz, fc - next_f0);
+							decode_exc = nullptr;
+							decode_thr = std::thread([&, next_f0, next_cnt, next_buf]() {
+								try
+								{
+									session.readBatch(next_f0, next_cnt, gpu_batch_frames[next_buf], nt_decode);
+								}
+								catch (...)
+								{
+									decode_exc = std::current_exception();
+								}
+							});
+						}
+
+						feedDecodedBatch(f0, cnt, gpu_batch_frames[cur_buf]);
+
+						if (decode_thr.joinable())
+							decode_thr.join();
+						if (decode_exc)
+							std::rethrow_exception(decode_exc);
+						cur_buf = next_buf;
+					}
+				}
+				else
+				{
+					for (int f0 = 0; f0 < fc && gpu_ok; f0 += batch_sz)
+					{
+						const int cnt = std::min(batch_sz, fc - f0);
+						session.readBatch(f0, cnt, gpu_batch_frames[0]);
+						feedDecodedBatch(f0, cnt, gpu_batch_frames[0]);
+					}
 				}
 			}
 
@@ -919,9 +1008,30 @@ void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const 
 			{
 				session.close();
 
+				const size_t total_stack_bytes = static_cast<size_t>(pc) * slice_bytes;
+				const bool do_async_out = (stack_flusher != nullptr && total_stack_bytes <= (256ULL << 20));
 				relion_io::MrcsBufferedStackWriter writer;
-				writer.open(stackFn, out_size, out_size, angpix_out[ogmg],
-				            write_float16, relion_io::MrcsBufferedStackWriter::StatsMode::GLOBAL_STDDEV);
+				relion_io::AsyncStackFlusher::Job async_job;
+				double a_min = std::numeric_limits<double>::max();
+				double a_max = -std::numeric_limits<double>::max();
+				double a_sum = 0.0, a_sum2 = 0.0;
+				bool a_has = false;
+
+				if (do_async_out)
+				{
+					async_job.fn_mrcs = stackFn;
+					async_job.nx = out_size;
+					async_job.ny = out_size;
+					async_job.nz = pc;
+					async_job.angpix = angpix_out[ogmg];
+					async_job.write_float16 = write_float16;
+					async_job.payload.resize(total_stack_bytes);
+				}
+				else
+				{
+					writer.open(stackFn, out_size, out_size, angpix_out[ogmg],
+					            write_float16, relion_io::MrcsBufferedStackWriter::StatsMode::GLOBAL_STDDEV);
+				}
 
 				std::vector<unsigned char> batch_bytes(static_cast<size_t>(gpu_batch_p) * slice_bytes);
 				std::vector<CudaMotionSliceStats> batch_stats(gpu_batch_p);
@@ -967,21 +1077,64 @@ void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const 
 						break;
 					}
 
-					for (int bi = 0; bi < n_p; bi++)
+					if (do_async_out)
 					{
-						relion_io::MrcsBufferedStackWriter::SliceStats st;
-						st.min_val = batch_stats[bi].min_val;
-						st.max_val = batch_stats[bi].max_val;
-						st.sum_val = batch_stats[bi].sum_val;
-						st.sum2_val = batch_stats[bi].sum2_val;
-						st.slice_std = 0.0;
-						writer.appendPreconvertedSlice(batch_bytes.data() + static_cast<size_t>(bi) * slice_bytes, st);
+						std::memcpy(
+							async_job.payload.data() + static_cast<size_t>(p0) * slice_bytes,
+							batch_bytes.data(),
+							static_cast<size_t>(n_p) * slice_bytes);
+						for (int bi = 0; bi < n_p; bi++)
+						{
+							if (!a_has) { a_min = batch_stats[bi].min_val; a_max = batch_stats[bi].max_val; a_has = true; }
+							else {
+								if (batch_stats[bi].min_val < a_min) a_min = batch_stats[bi].min_val;
+								if (batch_stats[bi].max_val > a_max) a_max = batch_stats[bi].max_val;
+							}
+							a_sum += batch_stats[bi].sum_val;
+							a_sum2 += batch_stats[bi].sum2_val;
+						}
+					}
+					else
+					{
+						for (int bi = 0; bi < n_p; bi++)
+						{
+							relion_io::MrcsBufferedStackWriter::SliceStats st;
+							st.min_val = batch_stats[bi].min_val;
+							st.max_val = batch_stats[bi].max_val;
+							st.sum_val = batch_stats[bi].sum_val;
+							st.sum2_val = batch_stats[bi].sum2_val;
+							st.slice_std = 0.0;
+							writer.appendPreconvertedSlice(batch_bytes.data() + static_cast<size_t>(bi) * slice_bytes, st);
+						}
 					}
 				}
 
 				if (gpu_ok)
 				{
-					writer.finalize();
+					if (do_async_out)
+					{
+						const double total_pix = static_cast<double>(out_size) * static_cast<double>(out_size) * static_cast<double>(pc);
+						if (a_has && total_pix > 0.0)
+						{
+							async_job.amin = a_min;
+							async_job.amax = a_max;
+							async_job.amean = a_sum / total_pix;
+							double var = a_sum2 / total_pix - async_job.amean * async_job.amean;
+							async_job.arms = std::sqrt(var > 0.0 ? var : 0.0);
+						}
+						for (int p = 0; p < pc; p++)
+							mdtOut.setValue(EMDL_IMAGE_NAME, ZIO::itoa(p + 1) + "@" + stackFn, p);
+						std::ostringstream oss;
+						mdtOut.write(oss);
+						async_job.fn_star = fn_root + "_shiny" + suffix + ".star";
+						async_job.star_bytes = oss.str();
+						stack_flusher->enqueue(std::move(async_job));
+						flushed_async = true;
+					}
+					else
+					{
+						writer.finalize();
+					}
 					handled_on_gpu = true;
 				}
 			}
@@ -1012,12 +1165,17 @@ void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const 
 				prefetcher.stop();
 				if (verb > 0)
 				{
-					progress_bar(my_nr_micrographs);
-					std::cout << " + GPU Pass 2 unavailable; the CPU engine processes the remaining "
+					std::cout << "\n + GPU Pass 2 unavailable; the CPU engine processes the remaining "
 					          << (my_nr_micrographs - idx) << " micrograph(s)." << std::endl;
 				}
 				releaseGpu();
 				gpu_disabled_after_fail = true;
+#ifdef _CUDA_ENABLED
+				gpu_batch_frames[0].clear();
+				gpu_batch_frames[0].shrink_to_fit();
+				gpu_batch_frames[1].clear();
+				gpu_batch_frames[1].shrink_to_fit();
+#endif
 				const std::vector<long> rest(mg_indices.begin() + idx, mg_indices.end());
 				if (processListCpu(mdts, rest))
 					return;
@@ -1286,11 +1444,13 @@ void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const 
 		}
 
 		// Write _shiny.star atomically strictly AFTER .mrcs finalize/close succeeds!
-		for (int p = 0; p < pc; p++)
+		// (When flushed_async is true, AsyncStackFlusher already owns both .mrcs and .star.)
+		if (!flushed_async)
 		{
-			mdtOut.setValue(EMDL_IMAGE_NAME, ZIO::itoa(p + 1) + "@" + stackFn, p);
-		}
-		{
+			for (int p = 0; p < pc; p++)
+			{
+				mdtOut.setValue(EMDL_IMAGE_NAME, ZIO::itoa(p + 1) + "@" + stackFn, p);
+			}
 			std::ostringstream oss;
 			mdtOut.write(oss);
 			const std::string star_str = oss.str();
@@ -1308,6 +1468,8 @@ void FrameRecombiner::processList(const std::vector<MetaDataTable>& mdts, const 
 	}
 
 	prefetcher.stop();
+	if (stack_flusher)
+		stack_flusher->finishAndJoin();
 
 	if (verb > 0)
 	{

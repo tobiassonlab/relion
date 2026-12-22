@@ -20,10 +20,81 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 #include <omp.h>
 #include "src/mask.h"
+
+namespace
+{
+struct SoftMaskCosLut
+{
+	uint64_t radius_bits = 0;
+	uint64_t cw_bits = 0;
+	long int r2_lo = 0;
+	long int r2_hi = -1;
+	bool valid = false;
+	std::vector<RFLOAT> vals;
+
+	void ensure(RFLOAT radius, RFLOAT cosine_width)
+	{
+		uint64_t rb = 0, cb = 0;
+		const double rd = (double)radius;
+		const double cd = (double)cosine_width;
+		std::memcpy(&rb, &rd, sizeof(uint64_t));
+		std::memcpy(&cb, &cd, sizeof(uint64_t));
+		if (valid && rb == radius_bits && cb == cw_bits)
+			return;
+		radius_bits = rb;
+		cw_bits = cb;
+		const RFLOAT radius_p = radius + cosine_width;
+		const RFLOAT radius2 = radius * radius;
+		const RFLOAT radius_p2 = radius_p * radius_p;
+		const RFLOAT pi_over_cw = (cosine_width > (RFLOAT)0.) ? (PI / cosine_width) : (RFLOAT)0.;
+		if (!std::isfinite((double)radius2) || !std::isfinite((double)radius_p2) ||
+		    (double)radius2 > 1e15 || (double)radius_p2 > 1e15)
+		{
+			r2_lo = 1;
+			r2_hi = 0;
+			vals.clear();
+			valid = false;
+			return;
+		}
+		r2_lo = (long int)std::ceil((double)radius2);
+		if (r2_lo < 0) r2_lo = 0;
+		r2_hi = (long int)std::floor((double)radius_p2);
+		if (r2_hi >= r2_lo && (r2_hi - r2_lo) < 2000000L)
+		{
+			const size_t n = (size_t)(r2_hi - r2_lo + 1);
+			vals.resize(n);
+			for (size_t idx = 0; idx < n; idx++)
+			{
+				const RFLOAT r2 = (RFLOAT)(r2_lo + (long int)idx);
+				const RFLOAT r = sqrt(r2);
+				vals[idx] = (RFLOAT)0.5 + (RFLOAT)0.5 * cos(pi_over_cw * (radius_p - r));
+			}
+			valid = true;
+		}
+		else
+		{
+			vals.clear();
+			valid = false;
+		}
+	}
+};
+
+inline bool maskUseRadialLut()
+{
+	const char *sp = std::getenv("RELION_STOCK_PARITY");
+	if (sp != nullptr && sp[0] != '\0' && std::atoi(sp) != 0)
+		return false;
+	const char *p = std::getenv("RELION_CPU_SKIP_ALIGN_PREP");
+	if (p != nullptr && p[0] != '\0' && std::atoi(p) == 0)
+		return false;
+	return true;
+}
+} // anonymous namespace
 
 // https://stackoverflow.com/questions/48273190/undefined-symbol-error-for-stdstringempty-c-standard-method-linking-error/48273604#48273604
 #if defined(__APPLE__)
@@ -64,6 +135,21 @@ void softMaskOutsideMap(MultidimArray<RFLOAT> &vol, RFLOAT radius, RFLOAT cosine
 #endif
 		;
 
+	const bool use_lut = maskUseRadialLut();
+	const RFLOAT *lut_p = nullptr;
+	long int lut_lo = 0, lut_hi = -1;
+	thread_local SoftMaskCosLut tl_lut;
+	if (use_lut)
+	{
+		tl_lut.ensure(radius, cosine_width);
+		if (tl_lut.valid)
+		{
+			lut_p = tl_lut.vals.data();
+			lut_lo = tl_lut.r2_lo;
+			lut_hi = tl_lut.r2_hi;
+		}
+	}
+
 	RFLOAT sum_bg = 0., sum = 0.;
 	if (Mnoise == NULL)
 	{
@@ -71,27 +157,51 @@ void softMaskOutsideMap(MultidimArray<RFLOAT> &vol, RFLOAT radius, RFLOAT cosine
 		#pragma omp parallel for schedule(static) reduction(+:sum, sum_bg) if(use_omp)
 		for (long int k = z0; k <= z1; k++)
 		{
-			const RFLOAT k2 = (RFLOAT)(k * k);
+			const long int k2_i = k * k;
 			for (long int i = y0; i <= y1; i++)
 			{
-				const RFLOAT ki2 = k2 + (RFLOAT)(i * i);
+				const long int ki2_i = k2_i + i * i;
 				RFLOAT* row = &A3D_ELEM(vol, k, i, 0);
-				for (long int j = x0; j <= x1; j++)
+				if (lut_p != nullptr)
 				{
-					const RFLOAT r2 = ki2 + (RFLOAT)(j * j);
-					if (r2 < radius2)
-						continue;
-					else if (r2 > radius_p2)
+					for (long int j = x0; j <= x1; j++)
 					{
-						sum    += 1.;
-						sum_bg += row[j];
+						const long int r2_i = ki2_i + j * j;
+						if (r2_i < lut_lo)
+							continue;
+						else if (r2_i > lut_hi)
+						{
+							sum    += 1.;
+							sum_bg += row[j];
+						}
+						else
+						{
+							const RFLOAT raisedcos = lut_p[r2_i - lut_lo];
+							sum += raisedcos;
+							sum_bg += raisedcos * row[j];
+						}
 					}
-					else
+				}
+				else
+				{
+					const RFLOAT ki2 = (RFLOAT)ki2_i;
+					for (long int j = x0; j <= x1; j++)
 					{
-						const RFLOAT r = sqrt(r2);
-						const RFLOAT raisedcos = 0.5 + 0.5 * cos(pi_over_cw * (radius_p - r));
-						sum += raisedcos;
-						sum_bg += raisedcos * row[j];
+						const RFLOAT r2 = ki2 + (RFLOAT)(j * j);
+						if (r2 < radius2)
+							continue;
+						else if (r2 > radius_p2)
+						{
+							sum    += 1.;
+							sum_bg += row[j];
+						}
+						else
+						{
+							const RFLOAT r = sqrt(r2);
+							const RFLOAT raisedcos = 0.5 + 0.5 * cos(pi_over_cw * (radius_p - r));
+							sum += raisedcos;
+							sum_bg += raisedcos * row[j];
+						}
 					}
 				}
 			}
@@ -103,27 +213,50 @@ void softMaskOutsideMap(MultidimArray<RFLOAT> &vol, RFLOAT radius, RFLOAT cosine
 	#pragma omp parallel for schedule(static) if(use_omp)
 	for (long int k = z0; k <= z1; k++)
 	{
-		const RFLOAT k2 = (RFLOAT)(k * k);
+		const long int k2_i = k * k;
 		for (long int i = y0; i <= y1; i++)
 		{
-			const RFLOAT ki2 = k2 + (RFLOAT)(i * i);
+			const long int ki2_i = k2_i + i * i;
 			RFLOAT* row = &A3D_ELEM(vol, k, i, 0);
 			const RFLOAT* nrow = (Mnoise == NULL) ? NULL : &A3D_ELEM(*Mnoise, k, i, 0);
-			for (long int j = x0; j <= x1; j++)
+			if (lut_p != nullptr)
 			{
-				const RFLOAT r2 = ki2 + (RFLOAT)(j * j);
-				if (r2 < radius2)
-					continue;
-				else if (r2 > radius_p2)
+				for (long int j = x0; j <= x1; j++)
 				{
-					row[j] = (nrow == NULL) ? sum_bg : nrow[j];
+					const long int r2_i = ki2_i + j * j;
+					if (r2_i < lut_lo)
+						continue;
+					else if (r2_i > lut_hi)
+					{
+						row[j] = (nrow == NULL) ? sum_bg : nrow[j];
+					}
+					else
+					{
+						const RFLOAT raisedcos = lut_p[r2_i - lut_lo];
+						const RFLOAT add = (nrow == NULL) ? sum_bg : nrow[j];
+						row[j] = ((RFLOAT)1. - raisedcos) * row[j] + raisedcos * add;
+					}
 				}
-				else
+			}
+			else
+			{
+				const RFLOAT ki2 = (RFLOAT)ki2_i;
+				for (long int j = x0; j <= x1; j++)
 				{
-					const RFLOAT r = sqrt(r2);
-					const RFLOAT raisedcos = 0.5 + 0.5 * cos(pi_over_cw * (radius_p - r));
-					const RFLOAT add = (nrow == NULL) ? sum_bg : nrow[j];
-					row[j] = (1. - raisedcos) * row[j] + raisedcos * add;
+					const RFLOAT r2 = ki2 + (RFLOAT)(j * j);
+					if (r2 < radius2)
+						continue;
+					else if (r2 > radius_p2)
+					{
+						row[j] = (nrow == NULL) ? sum_bg : nrow[j];
+					}
+					else
+					{
+						const RFLOAT r = sqrt(r2);
+						const RFLOAT raisedcos = 0.5 + 0.5 * cos(pi_over_cw * (radius_p - r));
+						const RFLOAT add = (nrow == NULL) ? sum_bg : nrow[j];
+						row[j] = (1. - raisedcos) * row[j] + raisedcos * add;
+					}
 				}
 			}
 		}

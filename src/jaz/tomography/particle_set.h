@@ -84,6 +84,19 @@ class ParticleSet
 				const std::vector<std::vector<ParticleIndex>>& particlesByTomogram,
 				int segment_count);
 
+		// Split non-empty tomograms into segments using particle*frame-weighted Longest Processing Time (LPT).
+		// When frameCounts is provided, weight[t] = particles[t].size() * max(1, frameCounts[t]);
+		// otherwise weight[t] = particles[t].size().
+		static std::vector<std::vector<int>> splitEvenlyLpt(
+				const std::vector<std::vector<ParticleIndex>>& particlesByTomogram,
+				int segment_count,
+				const std::vector<int>& frameCounts = std::vector<int>());
+
+		static std::vector<std::vector<int>> splitEvenlyLpt(
+				const std::vector<std::vector<ParticleIndex>>& particlesByTomogram,
+				const TomogramSet& tomogramSet,
+				int segment_count);
+
 		// Simplified version of above for single-MPI-node versions.
 		static std::vector<int> enumerate(
 				const std::vector<std::vector<ParticleIndex>>& particlesByTomogram);

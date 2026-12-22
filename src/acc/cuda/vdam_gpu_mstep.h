@@ -151,6 +151,30 @@ struct BackprojDeviceView {
     std::vector<const float*> d_real;
     std::vector<const float*> d_imag;
     std::vector<const float*> d_weight;
+    // Optional Z-plane compact metadata (empty or nullptr/0 entries => dense layout):
+    std::vector<const void*> d_compact_planes;   // bpcompact::BpCompactPlane* on this device
+    std::vector<size_t> compact_xyz;             // compactXYZ when compact, 0 when dense
+    std::vector<const void*> h_compact_planes;   // bpcompact::BpCompactHostPlane* on host (len = bp_z)
+    std::vector<size_t> h_compact_planes_count;  // length of h_compact_planes[j] (== bp_z when compact)
+
+    template <typename BackprojT>
+    void setCompactFrom(int j, const BackprojT &bp) {
+#if !defined(ACC_DOUBLE_PRECISION)
+        if (bp.isCompact()) {
+            const size_t n = d_real.size();
+            if (d_compact_planes.size() < n) d_compact_planes.assign(n, nullptr);
+            if (compact_xyz.size() < n) compact_xyz.assign(n, 0);
+            if (h_compact_planes.size() < n) h_compact_planes.assign(n, nullptr);
+            if (h_compact_planes_count.size() < n) h_compact_planes_count.assign(n, 0);
+            d_compact_planes[j] = bp.d_compactPlanes;
+            compact_xyz[j] = bp.compactXYZ;
+            h_compact_planes[j] = bp.compactHostPlanes.empty() ? nullptr : bp.compactHostPlanes.data();
+            h_compact_planes_count[j] = bp.compactHostPlanes.size();
+        }
+#else
+        (void)j; (void)bp;
+#endif
+    }
 };
 
 struct Projector2DDeviceView {

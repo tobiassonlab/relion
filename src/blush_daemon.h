@@ -25,6 +25,7 @@ public:
 	void shutdown();
 
 	bool isActive() const { return active; }
+	int numWorkers() const { return num_workers; }
 	const std::string& socketPath() const { return sock_path; }
 
 	// Run Blush via daemon using an existing STAR file on disk.
@@ -76,6 +77,7 @@ private:
 	bool active;
 	bool is_owner;
 	pid_t child_pid;
+	int num_workers;
 	std::string sock_path;
 };
 

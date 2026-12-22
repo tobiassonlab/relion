@@ -20,6 +20,7 @@
 
 #include "ctf_refiner.h"
 #include "tilt_helper.h"
+#include "src/local_cache.h"
 
 #include <src/jaz/single_particle/image_log.h>
 #include <src/jaz/single_particle/img_proc/filter_helper.h>
@@ -40,6 +41,7 @@
 #include <src/mrcs_reader.h>
 #include <src/pool_prefetch.h>
 #include <src/time.h>
+#include <src/acc/settings.h>
 
 #ifdef _CUDA_ENABLED
 #include <src/acc/cuda/cuda_reconstruct.h>
@@ -260,8 +262,10 @@ void CtfRefiner::read(int argc, char **argv)
 
 void CtfRefiner::init()
 {
-	// Configure OpenMP & multi-threaded FFTW once for this process
+	// Configure OpenMP, multi-threaded FFTW & soft RLIMIT_NOFILE once for this process
 	relionInitCpuThreading(nr_omp_threads);
+	if (!fn_scratch.empty())
+		relion_cache::setLegacyScratchActive(true);
 
 	// Resolve target CUDA device ONLY when --gpu is explicitly passed (ZERO CUDA calls otherwise!)
 	gpu_dev_id = -1;
@@ -580,6 +584,7 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 						oh.active_two_xuyu = act.two_xuyu.empty() ? nullptr : act.two_xuyu.data();
 						oh.active_u4 = act.u4.empty() ? nullptr : act.u4.data();
 						oh.active_gamma_off = (act.has_even_zernike && !act.gamma_off.empty()) ? act.gamma_off.data() : nullptr;
+						oh.active_f_freq = act.f_freq.empty() ? nullptr : act.f_freq.data();
 					}
 					else
 					{
@@ -591,6 +596,7 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 						oh.active_two_xuyu = nullptr;
 						oh.active_u4 = nullptr;
 						oh.active_gamma_off = nullptr;
+						oh.active_f_freq = nullptr;
 					}
 				}
 
@@ -611,6 +617,12 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 				cfg.do_aberr = do_aberr_fit ? 1 : 0;
 				cfg.do_mag = do_mag_fit ? 1 : 0;
 				cfg.keep_accum_in_vram = write_temp_files ? 0 : 1;
+				cfg.nr_omp_threads = std::max(1, nr_omp_threads);
+				const std::string effDefocusMode = do_defocus_fit ? defocusEstimator.getEffectiveFittingMode() : std::string();
+				cfg.defocus_bf_kf_fixed = (want_defocus_compact && effDefocusMode.size() == 5 && effDefocusMode[4] == 'f') ? 1 : 0;
+				cfg.defocus_only = (cfg.defocus_bf_kf_fixed && !defocusEstimator.needsFullObsPred()
+				                 && effDefocusMode[0] == 'f' && effDefocusMode[1] != 'f'
+				                 && effDefocusMode[2] == 'f' && effDefocusMode[3] == 'f') ? 1 : 0;
 
 				std::string fail_reason;
 				CudaCtfRefineContext* raw_ctx = cudaCtfRefineCreate(
@@ -633,7 +645,8 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 						std::cout << " + GPU Tier 2 active on device " << gpu_dev_id
 						          << " (batch=" << gpu_batch_cap
 						          << ", FP32:FP64=" << gpu_fp64_ratio
-						          << ":1, L-BFGS=" << (gpu_can_lbfgs ? "GPU" : "CPU") << ")" << std::endl;
+						          << ":1, L-BFGS=" << (gpu_can_lbfgs ? "GPU" : "CPU")
+						          << ", opt=" << getCtfGpuOptMode() << ")" << std::endl;
 					}
 				}
 				else if (verb > 0)
@@ -938,10 +951,12 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 
 				bool gpu_ok = true;
 				bool stageB_partial = false;
+				const bool async_stageB = (getCtfGpuOptMode() >= 1);
 
 				if (!need_stageA)
 				{
 					// Pure Stage B (Tilt / Aberration / Magnification): zero host 2D downloads per micrograph
+					// With RELION_CTF_GPU_OPT >= 1, double-buffered pinned staging overlaps host packing with GPU work.
 					for (int b0 = 0; gpu_ok && b0 < pc; b0 += gpu_batch_cap)
 					{
 						const int n_b = std::min(gpu_batch_cap, pc - b0);
@@ -958,7 +973,7 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 							break;
 						}
 						stageB_partial = true;
-						if (!cudaCtfRefineAccumulateEstimators(gpu_ctx, n_b, do_tilt_fit, do_aberr_fit, do_mag_fit))
+						if (!cudaCtfRefineAccumulateEstimators(gpu_ctx, n_b, do_tilt_fit, do_aberr_fit, do_mag_fit, !async_stageB))
 						{
 							gpu_ok = false;
 						}
@@ -973,14 +988,15 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 					std::vector<int> partOg;
 					std::vector<size_t> partOffsets;
 					std::vector<double> compactP2, compactOP, partO2Sum;
+					size_t totalActive = 0;
 					bool use_gpu_lbfgs_mg = false;
+					bool skip_host_compact = false;
 
 					if (need_defocus_compact)
 					{
 						const auto& activeByOg = defocusEstimator.getActivePixelsByGroup();
 						partOg.resize(pc);
 						partOffsets.resize(pc);
-						size_t totalActive = 0;
 						for (int p = 0; p < pc; p++)
 						{
 							const int og = obsModel.getOpticsGroup(mdt, p);
@@ -988,10 +1004,14 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 							partOffsets[p] = totalActive;
 							totalActive += activeByOg[og].pix_idx.size();
 						}
-						compactP2.resize(totalActive);
-						compactOP.resize(totalActive);
-						partO2Sum.resize(pc, 0.0);
 						use_gpu_lbfgs_mg = gpu_can_lbfgs && (pc <= gpu_max_lbfgs_particles);
+						skip_host_compact = use_gpu_lbfgs_mg && (getCtfGpuOptMode() >= 1) && (getCtfRegFastMode() == 1);
+						if (!skip_host_compact)
+						{
+							compactP2.resize(totalActive);
+							compactOP.resize(totalActive);
+						}
+						partO2Sum.resize(pc, 0.0);
 					}
 
 					std::vector<Image<Complex>> hostObs, hostPredT;
@@ -1030,9 +1050,9 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 							if (!cudaCtfRefineExtractDefocusCompact(
 									gpu_ctx, n_b, b0,
 									partOffsets.data() + b0, batch_active,
-									compactP2.empty() ? nullptr : (compactP2.data() + partOffsets[b0]),
-									compactOP.empty() ? nullptr : (compactOP.data() + partOffsets[b0]),
-									partO2Sum.data() + b0,
+									(skip_host_compact || compactP2.empty()) ? nullptr : (compactP2.data() + partOffsets[b0]),
+									(skip_host_compact || compactOP.empty()) ? nullptr : (compactOP.data() + partOffsets[b0]),
+									skip_host_compact ? nullptr : (partO2Sum.data() + b0),
 									use_gpu_lbfgs_mg))
 							{
 								gpu_ok = false;
@@ -1066,10 +1086,23 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 						if (use_gpu_lbfgs_mg)
 						{
 							if (!cudaCtfRefinePrepareGpuLbfgs(gpu_ctx, pc, partOg.data(), partOffsets.data()))
+							{
+								if (skip_host_compact && totalActive > 0)
+								{
+									compactP2.resize(totalActive);
+									compactOP.resize(totalActive);
+									if (!cudaCtfRefineDownloadLbfgsCompact(
+											gpu_ctx, pc, partOg.data(), partOffsets.data(), totalActive,
+											compactP2.data(), compactOP.data(), partO2Sum.data()))
+									{
+										gpu_ok = false;
+									}
+								}
 								use_gpu_lbfgs_mg = false;
+							}
 						}
 
-						if (do_defocus_fit)
+						if (gpu_ok && do_defocus_fit)
 						{
 							if (need_defocus_compact)
 							{
@@ -1086,30 +1119,37 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 							}
 						}
 
-						if (do_bfac_fit)
+						if (gpu_ok && do_bfac_fit)
 						{
 							bfactorEstimator.processMicrograph(g, mdt, hostObs, hostPredT, do_ctf_padding);
 						}
-						stageA_done_on_gpu = true;
+						if (gpu_ok)
+							stageA_done_on_gpu = true;
 
-						if (need_stageB)
+						if (gpu_ok && need_stageB)
 						{
 							if (single_batch)
 							{
 								// Reuse resident d_obs / d_predT / d_predNT with updated CTF params
 								CudaCtfParticleParams* h_params = nullptr;
-								cudaCtfRefineAcquireBatchInput(gpu_ctx, &h_params);
-								fillGpuBatchParams(mdt, 0, pc, h_params);
-								if (!cudaCtfRefineUpdateBatchParams(gpu_ctx, pc))
+								if (!cudaCtfRefineAcquireBatchInput(gpu_ctx, &h_params) || !h_params)
 								{
 									gpu_ok = false;
 								}
 								else
 								{
-									stageB_partial = true;
-									if (!cudaCtfRefineAccumulateEstimators(gpu_ctx, pc, do_tilt_fit, do_aberr_fit, do_mag_fit))
+									fillGpuBatchParams(mdt, 0, pc, h_params);
+									if (!cudaCtfRefineUpdateBatchParams(gpu_ctx, pc))
 									{
 										gpu_ok = false;
+									}
+									else
+									{
+										stageB_partial = true;
+										if (!cudaCtfRefineAccumulateEstimators(gpu_ctx, pc, do_tilt_fit, do_aberr_fit, do_mag_fit, !async_stageB))
+										{
+											gpu_ok = false;
+										}
 									}
 								}
 							}
@@ -1131,7 +1171,7 @@ void CtfRefiner::processMicrographList(const std::vector<long>& mg_indices)
 										break;
 									}
 									stageB_partial = true;
-									if (!cudaCtfRefineAccumulateEstimators(gpu_ctx, n_b, do_tilt_fit, do_aberr_fit, do_mag_fit))
+									if (!cudaCtfRefineAccumulateEstimators(gpu_ctx, n_b, do_tilt_fit, do_aberr_fit, do_mag_fit, !async_stageB))
 									{
 										gpu_ok = false;
 									}

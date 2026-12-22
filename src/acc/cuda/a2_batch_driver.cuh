@@ -2071,7 +2071,7 @@ void stageB_local_e2(MlClass *accMLO, std::vector<std::unique_ptr<Member>> &M, A
 		if (ok)
 		{
 			std::vector<const std::vector<int> *> dirs_list((size_t)B), psis_list((size_t)B);
-			std::vector<const std::vector<double> *> dp_list((size_t)B), pp_list((size_t)B);
+			std::vector<const std::vector<RFLOAT> *> dp_list((size_t)B), pp_list((size_t)B);
 			for (int b = 0; b < B; b++)
 			{
 				dirs_list[(size_t)b] = &batch[b]->op.pointer_dir_nonzeroprior;

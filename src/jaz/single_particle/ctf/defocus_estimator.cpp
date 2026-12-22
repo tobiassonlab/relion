@@ -24,6 +24,9 @@
 
 #include <src/ctf.h>
 #include <src/time.h>
+#include <src/acc/settings.h>
+#include <src/acc/cuda/cuda_ctf_refine.h>
+#include <atomic>
 
 #include <src/jaz/single_particle/obs_model.h>
 #include <src/jaz/single_particle/reference_map.h>
@@ -257,6 +260,206 @@ bool fitHuberIntercept1D(
 	return std::isfinite(c_out);
 }
 
+thread_local CudaCtfRefineContext* tls_active_gpu_ctx = nullptr;
+
+struct ScopedTlsGpuCtx
+{
+	CudaCtfRefineContext* prev;
+	explicit ScopedTlsGpuCtx(CudaCtfRefineContext* ctx) : prev(tls_active_gpu_ctx)
+	{
+		tls_active_gpu_ctx = ctx;
+	}
+	~ScopedTlsGpuCtx()
+	{
+		tls_active_gpu_ctx = prev;
+	}
+};
+
+bool isDecoupledDefocusOnly(const ModularCtfOptimisation& mco)
+{
+	if (mco.getMode(ModularCtfOptimisation::Defocus) != ModularCtfOptimisation::PerParticle)
+		return false;
+	for (int cp = 0; cp < ModularCtfOptimisation::CtfParamCount; cp++)
+	{
+		if (cp == ModularCtfOptimisation::Defocus) continue;
+		if (mco.getMode(static_cast<ModularCtfOptimisation::CtfParam>(cp)) != ModularCtfOptimisation::Fixed)
+			return false;
+	}
+	return true;
+}
+
+bool trySolveDecoupledDefocus1DOnGpu(
+	ModularCtfOptimisation& mco,
+	const std::vector<double>& x_start,
+	const double* prior_dz_plane,
+	const double* prior_alpha,
+	int max_iters,
+	bool debug,
+	const char* stage_label,
+	std::vector<double>& x_out)
+{
+#ifndef _CUDA_ENABLED
+	(void)mco; (void)x_start; (void)prior_dz_plane; (void)prior_alpha;
+	(void)max_iters; (void)debug; (void)stage_label; (void)x_out;
+	return false;
+#else
+	CudaCtfRefineContext* gpuCtx = tls_active_gpu_ctx;
+	const int opt_mode = getCtfGpuOptMode();
+	// Independent per-particle 1D Newton converges tighter than Stock's coupled micrograph L-BFGS
+	// (shifting weakly constrained particles by up to ~25-45 A vs Stock's coupled stopping point).
+	// Keep Stock coupled L-BFGS (accelerated by folded 56-reg k_evalDefocusOnlyFoldedFP64 + pinned I/O)
+	// as the default for bit-exact Stock RELION 5.1.1 parity; enable 1D Newton only on explicit opt-in.
+	const char* env_1d = std::getenv("RELION_CTF_GPU_1D_SOLVER");
+	const bool enable_1d_newton = (env_1d != nullptr && env_1d[0] != '\0' && std::atoi(env_1d) > 0);
+	if (!enable_1d_newton || gpuCtx == nullptr || opt_mode < 1 || debug || !isDecoupledDefocusOnly(mco))
+		return false;
+
+	const int pc = mco.getParticleCount();
+	if (pc <= 0 || static_cast<int>(x_start.size()) != pc || max_iters <= 0)
+		return false;
+
+	std::vector<double> local_params;
+	double* params_buf = nullptr;
+	double* out_pin = nullptr;
+	if (cudaCtfRefineGetLbfgsPinnedBuffers(gpuCtx, &params_buf, &out_pin))
+	{
+		// Write directly into pinned host staging buffer
+	}
+	else
+	{
+		local_params.resize(static_cast<size_t>(pc) * ModularCtfOptimisation::CtfParamCount);
+		params_buf = local_params.data();
+	}
+
+	for (int p = 0; p < pc; p++)
+	{
+		double* dst = params_buf + static_cast<size_t>(p) * ModularCtfOptimisation::CtfParamCount;
+		dst[ModularCtfOptimisation::Phase]               = mco.getParamValue(ModularCtfOptimisation::Phase, x_start, p);
+		dst[ModularCtfOptimisation::Defocus]             = x_start[p];
+		dst[ModularCtfOptimisation::Astigmatism1]        = mco.getParamValue(ModularCtfOptimisation::Astigmatism1, x_start, p);
+		dst[ModularCtfOptimisation::Astigmatism2]        = mco.getParamValue(ModularCtfOptimisation::Astigmatism2, x_start, p);
+		dst[ModularCtfOptimisation::SphericalAberration] = mco.getParamValue(ModularCtfOptimisation::SphericalAberration, x_start, p);
+		dst[ModularCtfOptimisation::BFactor]             = mco.getParamValue(ModularCtfOptimisation::BFactor, x_start, p);
+		dst[ModularCtfOptimisation::ScaleFactor]         = mco.getParamValue(ModularCtfOptimisation::ScaleFactor, x_start, p);
+	}
+
+	std::vector<double> dz_out(pc, 0.0);
+	std::vector<int> conv_out(pc, 0);
+	if (!cudaCtfRefineSolveDefocus1D(
+			gpuCtx, pc, params_buf, prior_dz_plane, prior_alpha,
+			max_iters, 1e-10, dz_out.data(), conv_out.data()))
+	{
+		return false;
+	}
+
+	bool all_conv = true;
+	x_out.resize(pc);
+	for (int p = 0; p < pc; p++)
+	{
+		if (conv_out[p] == 1 && std::isfinite(dz_out[p]))
+		{
+			x_out[p] = dz_out[p];
+		}
+		else
+		{
+			x_out[p] = x_start[p];
+			all_conv = false;
+		}
+	}
+
+	if (!all_conv)
+	{
+		if (prior_alpha != nullptr)
+		{
+			double stage3_eps = 1e-9;
+			std::vector<double> g_tmp(pc, 0.0);
+			mco.gradAndValue(x_out, g_tmp);
+			double g2 = 0.0, x2 = 0.0;
+			for (int p = 0; p < pc; p++)
+			{
+				g2 += g_tmp[p] * g_tmp[p];
+				x2 += x_out[p] * x_out[p];
+			}
+			const double g0_norm = std::sqrt(g2);
+			const double x0_norm = std::max(1.0, std::sqrt(x2));
+			if (g0_norm > 0.0 && std::isfinite(g0_norm))
+				stage3_eps = std::min(1e-9, std::max(1e-14, 1e-4 * (g0_norm / x0_norm)));
+			x_out = LBFGS::optimize(x_out, mco, debug, max_iters, stage3_eps, 1e-12);
+		}
+		else
+		{
+			x_out = LBFGS::optimize(x_out, mco, debug, max_iters, 1e-9);
+		}
+	}
+
+	// Live =2 self-check: cross-check GPU-resident 1D solver against Stock liblbfgs
+	if (opt_mode == 2)
+	{
+		std::vector<double> x_ref;
+		if (prior_alpha != nullptr)
+		{
+			double stage3_eps = 1e-9;
+			std::vector<double> g_ref0(pc, 0.0);
+			mco.gradAndValue(x_start, g_ref0);
+			double g2 = 0.0, x2 = 0.0;
+			for (int p = 0; p < pc; p++)
+			{
+				g2 += g_ref0[p] * g_ref0[p];
+				x2 += x_start[p] * x_start[p];
+			}
+			const double g0_norm = std::sqrt(g2);
+			const double x0_norm = std::max(1.0, std::sqrt(x2));
+			if (g0_norm > 0.0 && std::isfinite(g0_norm))
+				stage3_eps = std::min(1e-9, std::max(1e-14, 1e-4 * (g0_norm / x0_norm)));
+			x_ref = LBFGS::optimize(x_start, mco, debug, max_iters, stage3_eps, 1e-12);
+		}
+		else
+		{
+			x_ref = LBFGS::optimize(x_start, mco, debug, max_iters, 1e-9);
+		}
+
+		const std::vector<double>& partK1 = mco.getPartK1();
+		double max_dz_A = 0.0;
+		for (int p = 0; p < pc; p++)
+		{
+			if (!std::isfinite(x_out[p]) || !std::isfinite(x_ref[p]))
+			{
+				REPORT_ERROR(std::string("RELION_CTF_GPU_OPT=2 1D GPU solver self-check FAILED (non-finite dz) in ") + stage_label);
+			}
+			const double k1p = (p < static_cast<int>(partK1.size()) && std::isfinite(partK1[p]) && partK1[p] > 0.0) ? partK1[p] : 1.0;
+			const double dz_A = std::fabs(x_out[p] - x_ref[p]) / k1p;
+			if (dz_A > max_dz_A) max_dz_A = dz_A;
+		}
+
+		std::vector<double> g_dummy(pc, 0.0);
+		const double cost_gpu = mco.gradAndValue(x_out, g_dummy);
+		const double cost_ref = mco.gradAndValue(x_ref, g_dummy);
+		const double cost_abs = std::fabs(cost_gpu - cost_ref);
+		const double cost_rel = cost_abs / std::max(1e-30, std::fabs(cost_ref));
+
+		const bool dz_ok = std::isfinite(max_dz_A) && (max_dz_A <= 1e-2);
+		const bool cost_ok = std::isfinite(cost_gpu) && std::isfinite(cost_ref)
+		                  && (cost_abs <= 1e-15 + 1e-9 * std::fabs(cost_ref));
+		if (!dz_ok || !cost_ok)
+		{
+			REPORT_ERROR(std::string("RELION_CTF_GPU_OPT=2 1D GPU solver self-check FAILED in ") + stage_label
+				+ ": max_dz_A=" + std::to_string(max_dz_A)
+				+ " cost_rel=" + std::to_string(cost_rel));
+		}
+
+		static std::atomic<int> solver1d_logs(0);
+		if (solver1d_logs.fetch_add(1, std::memory_order_relaxed) < 4)
+		{
+			std::cout << " [RELION_CTF_GPU_OPT=2] PASS 1D GPU solver (" << stage_label
+			          << ", pc=" << pc << ", all_conv=" << (all_conv ? 1 : 0)
+			          << ", max_dz_A=" << max_dz_A << ", cost_rel=" << cost_rel << ")" << std::endl;
+		}
+	}
+
+	return true;
+#endif
+}
+
 } // anonymous namespace
 
 DefocusEstimator::DefocusEstimator()
@@ -476,13 +679,21 @@ void DefocusEstimator::runDefocusOptimisation(
 	// Default path (100% bit-exact with stock / Wave 10 when regularization is OFF)
 	if (!regSoftEffective && !regPlaneEffective)
 	{
-		std::vector<double> x = LBFGS::optimize(x0, mco, debug, max_iters, 1e-9);
+		std::vector<double> x;
+		if (!trySolveDecoupledDefocus1DOnGpu(mco, x0, nullptr, nullptr, max_iters, debug, "MLE", x))
+		{
+			x = LBFGS::optimize(x0, mco, debug, max_iters, 1e-9);
+		}
 		mco.writeToTable(x);
 		return;
 	}
 
-	// Stage 1: Standard unregularized L-BFGS fit
-	std::vector<double> x1 = LBFGS::optimize(x0, mco, debug, max_iters, 1e-9);
+	// Stage 1: Standard unregularized fit (GPU-resident 1D solver for decoupled fpfff, else L-BFGS)
+	std::vector<double> x1;
+	if (!trySolveDecoupledDefocus1DOnGpu(mco, x0, nullptr, nullptr, max_iters, debug, "Stage1", x1))
+	{
+		x1 = LBFGS::optimize(x0, mco, debug, max_iters, 1e-9);
+	}
 	const int pc = mco.getParticleCount();
 	if (pc <= 0 || (regPlaneEffective && pc == 1))
 	{
@@ -777,46 +988,134 @@ void DefocusEstimator::runDefocusOptimisation(
 		// achieves lower regularized 1D cost
 		std::vector<double> x_init = x1;
 		const int dzOff = mco.getParamOffset(ModularCtfOptimisation::Defocus);
-		#pragma omp parallel for schedule(static) num_threads(nr_omp_threads)
-		for (int p = 0; p < pc; p++)
+		const int fast_mode = getCtfRegFastMode();
+		if (fast_mode >= 1)
 		{
-			if (priorAlpha[p] > 0.0)
+			std::vector<double> cost_pl;
+			mco.evaluateParticles1DCost(x1, priorDzPlane, priorAlpha, cost_pl);
+
+			double max_s1_rel = 0.0;
+			for (int p = 0; p < pc; p++)
 			{
-				const double dz_stage1 = x1[dzOff + p];
-				const double dz_plane  = priorDzPlane[p];
-				const double cost_s1   = mco.evaluateParticle1DCost(p, x1, dz_stage1);
-				const double cost_pl   = mco.evaluateParticle1DCost(p, x1, dz_plane);
-				if (cost_pl < cost_s1)
+				if (priorAlpha[p] > 0.0)
 				{
-					x_init[dzOff + p] = dz_plane;
+					const double dz_stage1 = x1[dzOff + p];
+					const double dz_plane  = priorDzPlane[p];
+					const double diff      = dz_stage1 - dz_plane;
+					const double cost_s1   = E[p] + 0.5 * priorAlpha[p] * diff * diff;
+					if (fast_mode == 2)
+					{
+						const double ref_s1 = mco.evaluateParticle1DCost(p, x1, dz_stage1);
+						const double ad = std::fabs(cost_s1 - ref_s1);
+						const double rel = ad / std::max(1e-30, std::fabs(ref_s1));
+						if (!std::isfinite(ad) || ad > 1e-18 + 1e-10 * std::fabs(ref_s1))
+						{
+							REPORT_ERROR("RELION_CTF_REG_FAST=2 self-check FAILED in cost_s1 reuse: rel=" + std::to_string(rel));
+						}
+						if (rel > max_s1_rel) max_s1_rel = rel;
+					}
+					if (cost_pl[p] < cost_s1)
+					{
+						x_init[dzOff + p] = dz_plane;
+					}
+				}
+			}
+			if (fast_mode == 2)
+			{
+				static std::atomic<int> s1_checks(0);
+				if (s1_checks.fetch_add(1, std::memory_order_relaxed) < 4)
+				{
+					std::cout << " [RELION_CTF_REG_FAST=2] PASS Stage3A cost_s1 reuse (pc=" << pc
+					          << ", max_rel=" << max_s1_rel << ")" << std::endl;
+				}
+			}
+		}
+		else
+		{
+			#pragma omp parallel for schedule(static) num_threads(nr_omp_threads)
+			for (int p = 0; p < pc; p++)
+			{
+				if (priorAlpha[p] > 0.0)
+				{
+					const double dz_stage1 = x1[dzOff + p];
+					const double dz_plane  = priorDzPlane[p];
+					const double cost_s1   = mco.evaluateParticle1DCost(p, x1, dz_stage1);
+					const double cost_pl   = mco.evaluateParticle1DCost(p, x1, dz_plane);
+					if (cost_pl < cost_s1)
+					{
+						x_init[dzOff + p] = dz_plane;
+					}
 				}
 			}
 		}
 
-		// Scale-invariant L-BFGS stopping tolerance: because obs is normalized by 1/s^2,
-		// on large boxes (352-512 px) the initial Stage 3 prior gradient can have
-		// ||g|| / ||x|| ~ 1e-10 < 1e-9, causing liblbfgs to exit on iter 0 with
-		// LBFGS_ALREADY_MINIMIZED. Scaling eps relative to ||g(x_init)|| / ||x_init||
-		// guarantees >= 1e4x gradient reduction independent of box size and sigma_z.
-		double stage3_eps = 1e-9;
+		std::vector<double> x3;
+		if (!trySolveDecoupledDefocus1DOnGpu(
+				mco, x_init, priorDzPlane.data(), priorAlpha.data(), max_iters, debug, "Stage3A", x3))
 		{
+			// Scale-invariant L-BFGS stopping tolerance: because obs is normalized by 1/s^2,
+			// on large boxes (352-512 px) the initial Stage 3 prior gradient can have
+			// ||g|| / ||x|| ~ 1e-10 < 1e-9, causing liblbfgs to exit on iter 0 with
+			// LBFGS_ALREADY_MINIMIZED. Scaling eps relative to ||g(x_init)|| / ||x_init||
+			// guarantees >= 1e4x gradient reduction independent of box size and sigma_z.
+			double stage3_eps = 1e-9;
+			double f_init = 0.0;
 			std::vector<double> g_init(x_init.size(), 0.0);
-			mco.gradAndValue(x_init, g_init);
-			double g2 = 0.0, x2 = 0.0;
-			for (size_t i = 0; i < x_init.size(); i++)
 			{
-				g2 += g_init[i] * g_init[i];
-				x2 += x_init[i] * x_init[i];
+				f_init = mco.gradAndValue(x_init, g_init);
+				double g2 = 0.0, x2 = 0.0;
+				for (size_t i = 0; i < x_init.size(); i++)
+				{
+					g2 += g_init[i] * g_init[i];
+					x2 += x_init[i] * x_init[i];
+				}
+				const double g0_norm = std::sqrt(g2);
+				const double x0_norm = std::max(1.0, std::sqrt(x2));
+				if (g0_norm > 0.0 && std::isfinite(g0_norm))
+				{
+					stage3_eps = std::min(1e-9, std::max(1e-14, 1e-4 * (g0_norm / x0_norm)));
+				}
 			}
-			const double g0_norm = std::sqrt(g2);
-			const double x0_norm = std::max(1.0, std::sqrt(x2));
-			if (g0_norm > 0.0 && std::isfinite(g0_norm))
+
+			if (fast_mode >= 1)
 			{
-				stage3_eps = std::min(1e-9, std::max(1e-14, 1e-4 * (g0_norm / x0_norm)));
+				struct CachedInitOptimisation : public FastDifferentiableOptimization
+				{
+					const ModularCtfOptimisation& base;
+					const std::vector<double>& x0_ref;
+					double f0_val;
+					const std::vector<double>& g0_ref;
+					mutable bool consumed;
+
+					CachedInitOptimisation(
+						const ModularCtfOptimisation& b,
+						const std::vector<double>& x0,
+						double f0,
+						const std::vector<double>& g0)
+						: base(b), x0_ref(x0), f0_val(f0), g0_ref(g0), consumed(false) {}
+
+					double gradAndValue(const std::vector<double>& x, std::vector<double>& gradDest) const override
+					{
+						if (!consumed && x.size() == x0_ref.size() &&
+						    std::equal(x.begin(), x.end(), x0_ref.begin()))
+						{
+							consumed = true;
+							gradDest = g0_ref;
+							return f0_val;
+						}
+						consumed = true;
+						return base.gradAndValue(x, gradDest);
+					}
+				};
+
+				CachedInitOptimisation cachedOpt(mco, x_init, f_init, g_init);
+				x3 = LBFGS::optimize(x_init, cachedOpt, debug, max_iters, stage3_eps, 1e-12);
+			}
+			else
+			{
+				x3 = LBFGS::optimize(x_init, mco, debug, max_iters, stage3_eps, 1e-12);
 			}
 		}
-
-		std::vector<double> x3 = LBFGS::optimize(x_init, mco, debug, max_iters, stage3_eps, 1e-12);
 		mco.clearDefocusPrior();
 		mco.writeToTable(x3);
 		return;
@@ -913,6 +1212,7 @@ void DefocusEstimator::processMicrograph(
 
 		if (!x0.empty())
 		{
+			ScopedTlsGpuCtx gpu_scope(nullptr);
 			runDefocusOptimisation(mco, mdt, x0);
 		}
 			
@@ -967,6 +1267,7 @@ void DefocusEstimator::processMicrographCompact(
 
 		if (!x0.empty())
 		{
+			ScopedTlsGpuCtx gpu_scope(gpuCtx);
 			runDefocusOptimisation(mco, mdt, x0);
 		}
 

@@ -405,6 +405,10 @@ void FourierBackprojection::backprojectSlice_backward(
 		const double yy = y >= h3/2? y - h3 : y;
 		const double zz = z >= d3/2? z - d3 : z;
 
+		const double r2 = yy * yy + zz * zz;
+		const double maxFreq2 = static_cast<double>(maxFreq) * static_cast<double>(maxFreq);
+		if (r2 > maxFreq2) continue;
+
 		const double yz = normal.y * yy + normal.z * zz;
 
 		long int x0, x1;
@@ -442,7 +446,7 @@ void FourierBackprojection::backprojectSlice_backward(
 			if (x1 > wh3-1) x1 = wh3-1;
 		}
 
-		const int max_x = (int) sqrt(maxFreq*maxFreq - yy*yy - zz*zz);
+		const int max_x = (int) sqrt(maxFreq2 - r2);
 
 		if (x1 > max_x) x1 = max_x;
 

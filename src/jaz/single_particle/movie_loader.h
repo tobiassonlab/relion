@@ -6,6 +6,7 @@
 #include <src/mrcs_writer.h>
 #include <src/jaz/image/buffered_image.h>
 #include <src/renderEER.h>
+#include <src/acc/settings.h>
 
 #include <algorithm>
 #include <atomic>
@@ -297,6 +298,8 @@ class MovieLoader
 
 			std::shared_ptr<std::vector<unsigned char>> raw_bytes; // for in-memory TIFF or MRC
 			std::vector<toff_t> tiff_dir_offsets;                  // pre-indexed IFD offsets for TIFF_IN_MEM
+			bool tiff_uniform_strips_checked = false;
+			bool tiff_uniform_strips_val = false;
 			std::shared_ptr<EERRenderer> eer_renderer;             // for EER (already opened & read)
 			bool eer_frames_loaded = false;
 			std::exception_ptr exc;
@@ -309,11 +312,146 @@ class MovieLoader
 				frame0 = fc = 0;
 				raw_bytes.reset();
 				tiff_dir_offsets.clear();
+				tiff_uniform_strips_checked = false;
+				tiff_uniform_strips_val = false;
 				eer_renderer.reset();
 				eer_frames_loaded = false;
 				exc = nullptr;
 			}
 		};
+
+		// Shared in-memory TIFFClientOpen cursor & helper (used by AsyncMoviePrefetcher and MovieStreamSession)
+		struct MemTiffCursor
+		{
+			const unsigned char *data;
+			toff_t size;
+			toff_t pos;
+		};
+
+		static tsize_t memTiffReadCb(thandle_t h, tdata_t buf, tsize_t len)
+		{
+			MemTiffCursor *c = static_cast<MemTiffCursor*>(h);
+			if (len <= 0 || c->pos >= c->size) return 0;
+			const toff_t avail = c->size - c->pos;
+			const toff_t n = (static_cast<toff_t>(len) < avail) ? static_cast<toff_t>(len) : avail;
+			std::memcpy(buf, c->data + c->pos, static_cast<size_t>(n));
+			c->pos += n;
+			return static_cast<tsize_t>(n);
+		}
+		static tsize_t memTiffWriteCb(thandle_t, tdata_t, tsize_t) { return static_cast<tsize_t>(-1); }
+		static toff_t memTiffSeekCb(thandle_t h, toff_t off, int whence)
+		{
+			MemTiffCursor *c = static_cast<MemTiffCursor*>(h);
+			int64_t base = 0;
+			if (whence == SEEK_SET) base = 0;
+			else if (whence == SEEK_CUR) base = static_cast<int64_t>(c->pos);
+			else if (whence == SEEK_END) base = static_cast<int64_t>(c->size);
+			else return static_cast<toff_t>(-1);
+			const int64_t target = base + static_cast<int64_t>(off);
+			if (target < 0 || target > static_cast<int64_t>(c->size))
+				return static_cast<toff_t>(-1);
+			c->pos = static_cast<toff_t>(target);
+			return c->pos;
+		}
+		static int memTiffCloseCb(thandle_t) { return 0; }
+		static toff_t memTiffSizeCb(thandle_t h) { return static_cast<MemTiffCursor*>(h)->size; }
+		static int memTiffMapCb(thandle_t, tdata_t*, toff_t*) { return 0; }
+		static void memTiffUnmapCb(thandle_t, tdata_t, toff_t) {}
+
+		static TIFF* openMemTiffHandle(const std::string &name, MemTiffCursor &cursor)
+		{
+			return TIFFClientOpen(
+				name.c_str(), "rm", &cursor,
+				memTiffReadCb, memTiffWriteCb, memTiffSeekCb,
+				memTiffCloseCb, memTiffSizeCb, memTiffMapCb, memTiffUnmapCb);
+		}
+
+		// Pre-index all TIFF IFD offsets and check uniform strip geometry on a background thread.
+		static void preindexMemTiff(
+			const std::string &movieFn,
+			const std::vector<unsigned char> &bytes,
+			std::vector<toff_t> &out_offsets,
+			bool &out_uniform_checked,
+			bool &out_uniform_val,
+			const std::atomic<bool> *cancel_flag)
+		{
+			out_offsets.clear();
+			out_uniform_checked = false;
+			out_uniform_val = false;
+			if (bytes.empty()) return;
+
+			EERRenderer::silenceTIFFWarnings();
+			MemTiffCursor cur{bytes.data(), static_cast<toff_t>(bytes.size()), 0};
+			TIFF *t = openMemTiffHandle(movieFn, cur);
+			if (t == NULL) return;
+
+			if (!TIFFIsTiled(t))
+			{
+				uint32_t width = 0, length = 0, rps = 0;
+				uint16_t bps = 0, sf = 0, spp = 1, comp = 0;
+				if (TIFFGetField(t, TIFFTAG_IMAGEWIDTH, &width) == 1 &&
+				    TIFFGetField(t, TIFFTAG_IMAGELENGTH, &length) == 1)
+				{
+					TIFFGetFieldDefaulted(t, TIFFTAG_BITSPERSAMPLE, &bps);
+					TIFFGetFieldDefaulted(t, TIFFTAG_SAMPLEFORMAT, &sf);
+					TIFFGetFieldDefaulted(t, TIFFTAG_SAMPLESPERPIXEL, &spp);
+					TIFFGetFieldDefaulted(t, TIFFTAG_ROWSPERSTRIP, &rps);
+					TIFFGetFieldDefaulted(t, TIFFTAG_COMPRESSION, &comp);
+
+					const uint32_t ns = TIFFNumberOfStrips(t);
+					const uint64_t expected_sb = (rps > 0 && (bps % 8) == 0)
+						? (static_cast<uint64_t>(width) * std::min<uint32_t>(length, rps) * (bps / 8))
+						: 0ULL;
+					const bool supported_strip_comp =
+						(comp == COMPRESSION_LZW || comp == COMPRESSION_ADOBE_DEFLATE
+						 || comp == COMPRESSION_DEFLATE || comp == COMPRESSION_NONE);
+					bool uniform_strips = (spp == 1 && rps > 0 && ns >= 2
+						&& ns == 1u + (length - 1u) / rps
+						&& supported_strip_comp
+						&& expected_sb > 0 && expected_sb <= (4u << 20)
+						&& TIFFStripSize(t) == static_cast<tmsize_t>(expected_sb));
+
+					bool cancelled = false;
+					do {
+						if (cancel_flag && cancel_flag->load(std::memory_order_relaxed))
+						{
+							cancelled = true;
+							break;
+						}
+						if (uniform_strips)
+						{
+							uint32_t fw = 0, fh = 0, fr = 0;
+							uint16_t fb = 0, fs = 0, fsp = 1, fc_t = 0;
+							TIFFGetField(t, TIFFTAG_IMAGEWIDTH, &fw);
+							TIFFGetField(t, TIFFTAG_IMAGELENGTH, &fh);
+							TIFFGetFieldDefaulted(t, TIFFTAG_ROWSPERSTRIP, &fr);
+							TIFFGetFieldDefaulted(t, TIFFTAG_BITSPERSAMPLE, &fb);
+							TIFFGetFieldDefaulted(t, TIFFTAG_SAMPLEFORMAT, &fs);
+							TIFFGetFieldDefaulted(t, TIFFTAG_SAMPLESPERPIXEL, &fsp);
+							TIFFGetFieldDefaulted(t, TIFFTAG_COMPRESSION, &fc_t);
+							if (fw != width || fh != length || fr != rps || fb != bps
+							    || fs != sf || fsp != spp || fc_t != comp || TIFFIsTiled(t)
+							    || TIFFNumberOfStrips(t) != ns)
+							{
+								uniform_strips = false;
+							}
+						}
+						out_offsets.push_back(TIFFCurrentDirOffset(t));
+					} while (TIFFReadDirectory(t) != 0);
+
+					if (cancelled)
+					{
+						out_offsets.clear();
+					}
+					else if (!out_offsets.empty())
+					{
+						out_uniform_checked = true;
+						out_uniform_val = uniform_strips;
+					}
+				}
+			}
+			TIFFClose(t);
+		}
 
 		// Per-node MPI-aware available RAM helper (bytes) for bounding prefetch /
 		// in-memory TIFF / FFT scratch on 64 GiB RAM nodes.
@@ -368,11 +506,30 @@ class MovieLoader
 				}
 			}
 
+			// Runtime toggle for Wave 2 1-movie look-ahead NFS prefetch (MotionCorr & Polishing):
+			//   0 = off, 1 = on (default), 2 = live self-check verifying prefetched bytes vs direct read
+			static inline int getMoviePrefetchMode()
+			{
+				static const int mode = []() -> int {
+					const char *e = std::getenv("RELION_MOVIE_PREFETCH");
+					if (e == NULL || e[0] == '\0')
+						return 1;
+					int v = std::atoi(e);
+					if (v < 0) return 0;
+					if (v > 2) return 2;
+					return v;
+				}();
+				return mode;
+			}
+
 			void enqueue(const Request &req)
 			{
-				if (req.movieFn.empty() || CompressedMRCReader::isCompressedMRC(req.movieFn))
+				if (getMoviePrefetchMode() <= 0)
 					return;
-				if (!req.isEER && !isTiffFile(req.movieFn) && !isUncompressedMrcFile(req.movieFn))
+				if (req.movieFn.empty())
+					return;
+				const bool is_comp_mrc = CompressedMRCReader::isCompressedMRC(req.movieFn);
+				if (!req.isEER && !is_comp_mrc && !isTiffFile(req.movieFn) && !isUncompressedMrcFile(req.movieFn))
 					return;
 
 				startWorkerIfNeeded();
@@ -396,6 +553,13 @@ class MovieLoader
 					return true;
 				});
 
+				if (self_check_err_)
+				{
+					std::exception_ptr e = self_check_err_;
+					self_check_err_ = nullptr;
+					lk.unlock();
+					std::rethrow_exception(e);
+				}
 				if (has_ready_ && ready_.movieFn == movieFn)
 				{
 					out = std::move(ready_);
@@ -428,6 +592,11 @@ class MovieLoader
 		private:
 			void workerLoop()
 			{
+#ifdef _OPENMP
+				// Never spawn OpenMP teams inside background movie prefetcher
+				omp_set_num_threads(1);
+#endif
+				bool verified_once = false;
 				while (true)
 				{
 					Request req;
@@ -466,10 +635,35 @@ class MovieLoader
 							rsv = reserved_ram_bytes_;
 						}
 						const uint64_t avail_ram = getPerRankAvailableRamBytes(lmr, rsv);
+						uint64_t max_cap = (4ULL << 30);
+						if (const char *cap_env = std::getenv("RELION_MOVIE_PREFETCH_MAX_MB"))
+						{
+							long mb = std::strtol(cap_env, NULL, 10);
+							if (mb >= 64 && mb <= 32768)
+								max_cap = static_cast<uint64_t>(mb) << 20;
+						}
 						const uint64_t prefetch_cap = std::min<uint64_t>(
-							2ULL << 30, static_cast<uint64_t>(avail_ram * 0.10));
+							max_cap, static_cast<uint64_t>(avail_ram * 0.25));
 
 						const std::string clean_path = cleanMoviePath(req.movieFn);
+						if (CompressedMRCReader::isCompressedMRC(req.movieFn))
+						{
+#ifdef POSIX_FADV_WILLNEED
+							struct stat cst;
+							if (prefetch_cap > 0 && ::stat(clean_path.c_str(), &cst) == 0 && S_ISREG(cst.st_mode) &&
+							    cst.st_size > 0 && static_cast<uint64_t>(cst.st_size) <= prefetch_cap)
+							{
+								int fd = ::open(clean_path.c_str(), O_RDONLY);
+								if (fd >= 0)
+								{
+									(void)::posix_fadvise(fd, 0, cst.st_size, POSIX_FADV_WILLNEED);
+									::close(fd);
+								}
+							}
+#endif
+						}
+						else
+						{
 						struct stat st;
 						if (prefetch_cap > 0 && ::stat(clean_path.c_str(), &st) == 0 && S_ISREG(st.st_mode) &&
 						    st.st_size > 0 && static_cast<uint64_t>(st.st_size) <= prefetch_cap)
@@ -512,12 +706,48 @@ class MovieLoader
 								auto bytes = std::make_shared<std::vector<unsigned char>>();
 								if (readWholeFileSequential(clean_path, *bytes, prefetch_cap, &cancel_))
 								{
+									if (getMoviePrefetchMode() == 2 && !verified_once && !cancel_.load(std::memory_order_relaxed))
+									{
+										std::vector<unsigned char> ref_bytes;
+										if (!readWholeFileSequential(clean_path, ref_bytes, prefetch_cap, &cancel_))
+										{
+											if (!cancel_.load(std::memory_order_relaxed))
+											{
+												std::lock_guard<std::mutex> lk(mu_);
+												self_check_err_ = std::make_exception_ptr(RelionError(
+													"RELION_MOVIE_PREFETCH=2 reference read failed on " + clean_path, __FILE__, __LINE__));
+											}
+										}
+										else if (ref_bytes.size() != bytes->size() ||
+										         (!ref_bytes.empty() && std::memcmp(ref_bytes.data(), bytes->data(), ref_bytes.size()) != 0))
+										{
+											std::lock_guard<std::mutex> lk(mu_);
+											self_check_err_ = std::make_exception_ptr(RelionError(
+												"RELION_MOVIE_PREFETCH=2 bitwise self-check FAILED on " + clean_path, __FILE__, __LINE__));
+										}
+										else
+										{
+											std::fprintf(stderr, "[RELION_MOVIE_PREFETCH=2] PASS verified %zu bytes on %s\n",
+											             ref_bytes.size(), clean_path.c_str());
+											verified_once = true;
+										}
+									}
 									result.raw_bytes = std::move(bytes);
 									result.isTiff = isTiffFile(req.movieFn);
 									result.isMrc  = isUncompressedMrcFile(req.movieFn);
+									if (result.isTiff && getPolishGpuAsyncMode() >= 1 && !cancel_.load(std::memory_order_relaxed))
+									{
+										preindexMemTiff(
+											req.movieFn, *result.raw_bytes,
+											result.tiff_dir_offsets,
+											result.tiff_uniform_strips_checked,
+											result.tiff_uniform_strips_val,
+											&cancel_);
+									}
 									ok = true;
 								}
 							}
+						}
 						}
 					}
 					catch (...)
@@ -553,6 +783,7 @@ class MovieLoader
 			bool has_ready_;
 			int local_mpi_ranks_;
 			uint64_t reserved_ram_bytes_;
+			std::exception_ptr self_check_err_;
 		};
 
 		// =========================================================================
@@ -639,6 +870,9 @@ class MovieLoader
 
 			void releaseRawBytes()
 			{
+				mem_tiff_handles_.clear();
+				mem_tiff_sbufs_.clear();
+				mem_tiff_cursors_.clear();
 				raw_bytes_.reset();
 				tiff_dir_offsets_.clear();
 				mrc_slice_buf_.clear();
@@ -650,6 +884,9 @@ class MovieLoader
 				disk_tiff_.close();
 				disk_tiff_handles_.clear();
 				disk_tiff_sbufs_.clear();
+				mem_tiff_handles_.clear();
+				mem_tiff_sbufs_.clear();
+				mem_tiff_cursors_.clear();
 				if (mrc_fd_ >= 0)
 				{
 #ifdef POSIX_FADV_DONTNEED
@@ -1317,6 +1554,8 @@ class MovieLoader
 						2ULL << 30, static_cast<uint64_t>(avail_ram * 0.15));
 
 					// Try in-memory TIFFClientOpen (1 sequential NAS read + --j parallel LZW decode!)
+					bool reusable_uniform_checked = false;
+					bool reusable_uniform_val = false;
 					if (!saveMem)
 					{
 						if (reusable != NULL && reusable->isTiff && reusable->raw_bytes &&
@@ -1324,6 +1563,8 @@ class MovieLoader
 						{
 							raw_bytes_ = reusable->raw_bytes;
 							tiff_dir_offsets_ = reusable->tiff_dir_offsets;
+							reusable_uniform_checked = reusable->tiff_uniform_strips_checked;
+							reusable_uniform_val = reusable->tiff_uniform_strips_val;
 						}
 						else
 						{
@@ -1402,11 +1643,14 @@ class MovieLoader
 									tiff_dir_offsets_.push_back(TIFFCurrentDirOffset(ftiff.t));
 								} while (TIFFReadDirectory(ftiff.t) != 0);
 							}
+							else if (reusable_uniform_checked)
+							{
+								uniform_strips = uniform_strips && reusable_uniform_val;
+							}
 							else
 							{
-								// Reused offsets from prefetch/cache: verify first dir only is sufficient
-								// for strip-parallel only if we check conservatively; check all dirs lazily?
-								// Conservatively check requested dirs quickly (O(fc) header peeks in RAM).
+								// Reused offsets from prefetch/cache without pre-checked uniform flag:
+								// check all dirs quickly (O(fc) header peeks in RAM).
 								for (size_t di = 0; uniform_strips && di < tiff_dir_offsets_.size(); di++)
 								{
 									if (!TIFFSetSubDirectory(ftiff.t, tiff_dir_offsets_[di])) { uniform_strips = false; break; }
@@ -1670,23 +1914,107 @@ class MovieLoader
 
 			// Decode frames [f_start, f_start + count) (relative to frame0_) directly into caller-owned
 			// float buffers dst_ptrs[0..count-1] (each of length w0_ * h0_). Zero intermediate copies!
-			void readBatchInto(int f_start, int count, float * const *dst_ptrs)
+			// If override_threads > 0, limits OpenMP threads for this call without changing batch_size_.
+			void readBatchInto(int f_start, int count, float * const *dst_ptrs, int override_threads = -1)
 			{
 				if (count <= 0) return;
 				const size_t npix = static_cast<size_t>(w0_) * static_cast<size_t>(h0_);
+				const int eff_threads = (override_threads > 0) ? override_threads : num_threads_;
+				const bool use_async_tiff = (getPolishGpuAsyncMode() >= 1);
+
+				auto ensureMemTiffPool = [&](int nt_need, size_t min_sbuf) -> int
+				{
+					while (static_cast<int>(mem_tiff_handles_.size()) < nt_need)
+					{
+						std::unique_ptr<MovieLoader::MemTiffCursor> cur(
+							new MovieLoader::MemTiffCursor{raw_bytes_->data(), static_cast<toff_t>(raw_bytes_->size()), 0});
+						TIFF *h = MovieLoader::openMemTiffHandle(movieFn_, *cur);
+						if (h == NULL) break;
+						mem_tiff_cursors_.push_back(std::move(cur));
+						mem_tiff_handles_.emplace_back(new ScopedTiffHandle(h));
+						mem_tiff_sbufs_.emplace_back(new ScopedTiffBuf());
+					}
+					const int got = std::min(nt_need, static_cast<int>(mem_tiff_handles_.size()));
+					if (min_sbuf > 0)
+					{
+						for (int i = 0; i < got; i++)
+							mem_tiff_sbufs_[i]->ensure(min_sbuf);
+					}
+					return got;
+				};
 
 				switch (kind_)
 				{
 					case Kind::TIFF_IN_MEM:
 					{
-						// Strip-parallel multi-handle decode whenever threads exceed frame count
-						// (e.g. --sbs, large frames with batch_size < num_threads_, or tail batches).
-						if (tiff_uniform_strips_ && num_threads_ > count && tiff_nstrips_ >= 2)
+						// Strip-parallel multi-handle decode: when RELION_POLISH_GPU_ASYNC >= 1,
+						// run strip-parallel for ALL uniform-strip TIFF batches (not only num_threads > count)
+						// and reuse persistent per-thread TIFFClientOpen handles + strip buffers across batches.
+						if (tiff_uniform_strips_ && tiff_nstrips_ >= 2 &&
+						    (eff_threads > count || (use_async_tiff && eff_threads > 1)))
 						{
 							const long total_tasks = static_cast<long>(count) * static_cast<long>(tiff_nstrips_);
-							const int nt = static_cast<int>(std::min<long>(num_threads_, total_tasks));
-							const long chunk = std::max<long>(1, std::min<long>(32, total_tasks / std::max(1, 4 * nt)));
+							const int nt = static_cast<int>(std::min<long>(eff_threads, total_tasks));
 							const size_t raw_bps_bytes = static_cast<size_t>(tiff_bps_ / 8);
+
+							if (use_async_tiff)
+							{
+								const int active_nt = ensureMemTiffPool(nt, static_cast<size_t>(tiff_strip_bytes_));
+								if (active_nt >= 1)
+								{
+									const long chunk = std::max<long>(1, std::min<long>(32, total_tasks / std::max(1, 4 * active_nt)));
+									std::atomic<bool> failed(false);
+									std::exception_ptr first_exc = nullptr;
+
+									#pragma omp parallel num_threads(active_nt) if(active_nt > 1)
+									{
+										const int tid = omp_get_thread_num();
+										TIFF *ftiff = mem_tiff_handles_[tid]->t;
+										ScopedTiffBuf &sbuf = *mem_tiff_sbufs_[tid];
+
+										#pragma omp for schedule(dynamic, chunk)
+										for (long task = 0; task < total_tasks; task++)
+										{
+											if (failed.load(std::memory_order_relaxed)) continue;
+											try
+											{
+												const int b = static_cast<int>(task / static_cast<long>(tiff_nstrips_));
+												const uint32_t strip = static_cast<uint32_t>(task % static_cast<long>(tiff_nstrips_));
+												const int abs_f = frame0_ + f_start + b;
+												const toff_t dir = tiff_dir_offsets_[abs_f];
+												if (TIFFCurrentDirOffset(ftiff) != dir && TIFFSetSubDirectory(ftiff, dir) == 0)
+													REPORT_ERROR("MovieStreamSession: TIFF seek failed in " + movieFn_);
+
+												const long y0 = static_cast<long>(strip) * static_cast<long>(tiff_rows_per_strip_);
+												const long nrows = std::min<long>(h0_ - y0, static_cast<long>(tiff_rows_per_strip_));
+												const tmsize_t expect_bytes = static_cast<tmsize_t>(nrows * static_cast<long>(tiff_raw_w_) * static_cast<long>(raw_bps_bytes));
+												const tmsize_t got = TIFFReadEncodedStrip(ftiff, strip, sbuf.ptr, expect_bytes);
+												if (got != expect_bytes)
+													REPORT_ERROR("Failed to read strip data from " + movieFn_);
+
+												const size_t n_logical = static_cast<size_t>(nrows) * static_cast<size_t>(w0_);
+												const size_t pix_off = static_cast<size_t>(y0) * static_cast<size_t>(w0_);
+												decodeTiffStripFused(
+													static_cast<const unsigned char*>(sbuf.ptr),
+													n_logical, pix_off, w0_, h0_, tiff_fmt_,
+													gain_ptr_, hot_, dst_ptrs[b], negate_, gain_f32_ptr_);
+											}
+											catch (...)
+											{
+												failed.store(true, std::memory_order_relaxed);
+												#pragma omp critical(MovieStreamSession_tiff_exc)
+												{
+													if (!first_exc) first_exc = std::current_exception();
+												}
+											}
+										}
+									}
+									if (first_exc) std::rethrow_exception(first_exc);
+									break;
+								}
+							}
+
+							const long chunk = std::max<long>(1, std::min<long>(32, total_tasks / std::max(1, 4 * nt)));
 							std::atomic<bool> failed(false);
 							std::exception_ptr first_exc = nullptr;
 
@@ -1761,7 +2089,48 @@ class MovieLoader
 							break;
 						}
 
-						const int nt = std::min(num_threads_, count);
+						const int nt = std::min(eff_threads, count);
+						if (use_async_tiff)
+						{
+							const int active_nt = ensureMemTiffPool(nt, 0);
+							if (active_nt >= 1)
+							{
+								std::atomic<bool> failed(false);
+								std::exception_ptr first_exc = nullptr;
+								#pragma omp parallel num_threads(active_nt) if(active_nt > 1)
+								{
+									const int tid = omp_get_thread_num();
+									TIFF *ftiff = mem_tiff_handles_[tid]->t;
+									ScopedTiffBuf &sbuf = *mem_tiff_sbufs_[tid];
+									#pragma omp for schedule(dynamic, 1)
+									for (int b = 0; b < count; b++)
+									{
+										if (failed.load(std::memory_order_relaxed)) continue;
+										try
+										{
+											const int abs_f = frame0_ + f_start + b;
+											if (TIFFSetSubDirectory(ftiff, tiff_dir_offsets_[abs_f]) == 0)
+											{
+												if (TIFFSetDirectory(ftiff, static_cast<tdir_t>(abs_f)) == 0)
+													REPORT_ERROR("MovieStreamSession: TIFF seek failed in " + movieFn_);
+											}
+											decodeCurrentTiffDir(ftiff, sbuf, dst_ptrs[b]);
+										}
+										catch (...)
+										{
+											failed.store(true, std::memory_order_relaxed);
+											#pragma omp critical(MovieStreamSession_tiff_exc)
+											{
+												if (!first_exc) first_exc = std::current_exception();
+											}
+										}
+									}
+								}
+								if (first_exc) std::rethrow_exception(first_exc);
+								break;
+							}
+						}
+
 						std::atomic<bool> failed(false);
 						std::exception_ptr first_exc = nullptr;
 
@@ -1816,11 +2185,11 @@ class MovieLoader
 					{
 						// Strip-parallel multi-handle disk decode for uniform stripped uint8/uint16
 						// LZW/DEFLATE/NONE TIFFs (uses tiny per-thread strip buffers even under --sbs!).
-						if (tiff_uniform_strips_ && num_threads_ > 1 && tiff_nstrips_ >= 2
+						if (tiff_uniform_strips_ && eff_threads > 1 && tiff_nstrips_ >= 2
 						    && (tiff_fmt_ == TiffPixelFormat::UChar8 || tiff_fmt_ == TiffPixelFormat::UShort16))
 						{
 							const long total_tasks = static_cast<long>(count) * static_cast<long>(tiff_nstrips_);
-							const int nt = static_cast<int>(std::min<long>(num_threads_, total_tasks));
+							const int nt = static_cast<int>(std::min<long>(eff_threads, total_tasks));
 							while (static_cast<int>(disk_tiff_handles_.size()) < nt)
 							{
 								TIFF *h = TIFFOpen(tiff_clean_path_.c_str(), "r");
@@ -1960,7 +2329,7 @@ class MovieLoader
 						if (!eer_eager_loaded_)
 						{
 							// Trigger lazyReadFrames() eagerly ONCE on main thread before spawning OpenMP!
-							renderOneEer(0, num_threads_);
+							renderOneEer(0, eff_threads);
 							eer_eager_loaded_ = true;
 							b0 = 1;
 						}
@@ -1968,11 +2337,11 @@ class MovieLoader
 						const int rem = count - b0;
 						if (rem == 1)
 						{
-							renderOneEer(b0, num_threads_);
+							renderOneEer(b0, eff_threads);
 						}
 						else if (rem > 1)
 						{
-							const int nt = std::min(num_threads_, rem);
+							const int nt = std::min(eff_threads, rem);
 							std::atomic<bool> failed(false);
 							std::exception_ptr first_exc = nullptr;
 
@@ -2000,9 +2369,9 @@ class MovieLoader
 
 					case Kind::MRC_FAST:
 					{
-						if (raw_bytes_ && count > 1 && num_threads_ > 1)
+						if (raw_bytes_ && count > 1 && eff_threads > 1)
 						{
-							const int nt = std::min(num_threads_, count);
+							const int nt = std::min(eff_threads, count);
 							#pragma omp parallel for schedule(static) num_threads(nt)
 							for (int b = 0; b < count; b++)
 							{
@@ -2036,7 +2405,7 @@ class MovieLoader
 								}
 
 								MrcsFastReader::decodeSlice<float>(raw_ptr, npix, mrc_meta_.mode, mrc_meta_.swap, dst_ptrs[b]);
-								applyGainHotNegate(dst_ptrs[b], npix, num_threads_);
+								applyGainHotNegate(dst_ptrs[b], npix, eff_threads);
 							}
 						}
 						break;
@@ -2050,7 +2419,7 @@ class MovieLoader
 							Image<float> frame_img;
 							comp_reader_->readFrameInto(frame_img, static_cast<size_t>(abs_f));
 							std::memcpy(dst_ptrs[b], MULTIDIM_ARRAY(frame_img.data), npix * sizeof(float));
-							applyGainHotNegate(dst_ptrs[b], npix, num_threads_);
+							applyGainHotNegate(dst_ptrs[b], npix, eff_threads);
 						}
 						break;
 					}
@@ -2063,7 +2432,7 @@ class MovieLoader
 							Image<float> frame_img;
 							frame_img.read(movieFn_, true, abs_f, false, true);
 							std::memcpy(dst_ptrs[b], MULTIDIM_ARRAY(frame_img.data), npix * sizeof(float));
-							applyGainHotNegate(dst_ptrs[b], npix, num_threads_);
+							applyGainHotNegate(dst_ptrs[b], npix, eff_threads);
 						}
 						break;
 					}
@@ -2077,13 +2446,13 @@ class MovieLoader
 				{
 					for (int b = 0; b < count; b++)
 					{
-						fixDefectsFast(dst_ptrs[b], defect_plan_, defect_mask_ptr_, num_threads_);
+						fixDefectsFast(dst_ptrs[b], defect_plan_, defect_mask_ptr_, eff_threads);
 					}
 				}
 			}
 
 			// Decode frames [f_start, f_start + count) (relative to frame0_) into batch_frames[0..count-1]
-			void readBatch(int f_start, int count, std::vector<std::vector<float>> &batch_frames)
+			void readBatch(int f_start, int count, std::vector<std::vector<float>> &batch_frames, int override_threads = -1)
 			{
 				if (count <= 0) return;
 				const size_t npix = static_cast<size_t>(w0_) * static_cast<size_t>(h0_);
@@ -2096,7 +2465,7 @@ class MovieLoader
 						batch_frames[b].resize(npix);
 					ptrs[b] = batch_frames[b].data();
 				}
-				readBatchInto(f_start, count, ptrs.data());
+				readBatchInto(f_start, count, ptrs.data(), override_threads);
 			}
 
 			// Extract reusable random-access handle for alternating --B_parts > 0 mode
@@ -2112,6 +2481,8 @@ class MovieLoader
 					out.fc = fc_;
 					out.raw_bytes = raw_bytes_;
 					out.tiff_dir_offsets = tiff_dir_offsets_;
+					out.tiff_uniform_strips_checked = true;
+					out.tiff_uniform_strips_val = tiff_uniform_strips_;
 					return true;
 				}
 				if (kind_ == Kind::EER && eer_renderer_)
@@ -2241,9 +2612,12 @@ class MovieLoader
 			DefectPlan defect_plan_;
 			RFLOAT hot_ = -1.0;
 
-			// TIFF state
+			// TIFF state (declaration order guarantees mem_tiff_handles_ destroyed BEFORE mem_tiff_cursors_ & raw_bytes_)
 			std::shared_ptr<std::vector<unsigned char>> raw_bytes_;
 			std::vector<toff_t> tiff_dir_offsets_;
+			std::vector<std::unique_ptr<MovieLoader::MemTiffCursor>> mem_tiff_cursors_;
+			std::vector<std::unique_ptr<ScopedTiffHandle>> mem_tiff_handles_;
+			std::vector<std::unique_ptr<ScopedTiffBuf>> mem_tiff_sbufs_;
 			ScopedTiffHandle disk_tiff_;
 			ScopedTiffBuf disk_sbuf_;
 			std::vector<std::unique_ptr<ScopedTiffHandle>> disk_tiff_handles_;

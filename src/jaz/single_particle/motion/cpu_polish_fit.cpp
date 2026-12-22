@@ -423,6 +423,12 @@ bool MotionEstimator::processListCpu(
 	// std::threads (outside any OpenMP region), so the process-wide plan
 	// thread count (--j) would otherwise apply to every plan they create.
 	const int savedPlanThreads = FourierTransformer::getFftwPlanThreads();
+	struct PlanThreadsRestoreGuard
+	{
+		int saved;
+		explicit PlanThreadsRestoreGuard(int s) : saved(s) {}
+		~PlanThreadsRestoreGuard() { FourierTransformer::setFftwPlanThreads(saved); }
+	} planThreadsGuard(savedPlanThreads);
 	FourierTransformer::setFftwPlanThreads(1);
 
 	m11::fitStats().reset();

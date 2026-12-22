@@ -21,6 +21,9 @@
 #ifndef REAL_BACKPROJECTION_H
 #define REAL_BACKPROJECTION_H
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <string>
 #include <omp.h>
 #include <src/jaz/gravis/t3Vector.h>
@@ -30,6 +33,7 @@
 #include <iostream>
 #include <src/jaz/tomography/extraction.h>
 #include <src/jaz/tomography/tomogram.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
 #include <src/jaz/image/tapering.h>
 
 
@@ -147,6 +151,148 @@ void RealSpaceBackprojection::backproject(
 	const int fc = stack.zdim;
 
 	const bool doTaper = taperFalloff != 0.0 || taperDist != 0.0;
+
+	const int opt_mode = relion_tomo::cpuOptMode();
+	if (opt_mode > 0)
+	{
+		const size_t nx = dest.xdim;
+		const size_t ny = dest.ydim;
+		const size_t nz = dest.zdim;
+		const double sx = static_cast<double>(stack.xdim);
+		const double sy = static_cast<double>(stack.ydim);
+
+		std::atomic<bool> check_failed(false);
+
+		#pragma omp parallel num_threads(num_threads)
+		{
+			std::vector<double> row_sum(nx);
+			std::vector<double> row_wgh(nx);
+			std::vector<double> row_taper(doTaper ? nx : 0);
+
+			#pragma omp for schedule(static)
+			for (size_t z = 0; z < nz; z++)
+			{
+				const double wz = origin.z + z * spacing;
+				for (size_t y = 0; y < ny; y++)
+				{
+					const double wy = origin.y + y * spacing;
+
+					std::fill(row_sum.begin(), row_sum.end(), 0.0);
+					std::fill(row_wgh.begin(), row_wgh.end(), 0.0);
+					if (doTaper)
+					{
+						std::fill(row_taper.begin(), row_taper.end(), 0.0);
+					}
+
+					for (int f = 0; f < fc; f++)
+					{
+						const gravis::d4Matrix& P = proj[f];
+						const double dx_f = P(0, 0) * spacing;
+						const double dy_f = P(1, 0) * spacing;
+						double pi_x = P(0, 0) * origin.x + P(0, 1) * wy + P(0, 2) * wz + P(0, 3);
+						double pi_y = P(1, 0) * origin.x + P(1, 1) * wy + P(1, 2) * wz + P(1, 3);
+
+						for (size_t x = 0; x < nx; x++, pi_x += dx_f, pi_y += dy_f)
+						{
+							if (pi_x >= 0.0 && pi_x < sx && pi_y >= 0.0 && pi_y < sy)
+							{
+								if (doTaper)
+								{
+									const double t = Tapering::getTaperWeight2D(
+											pi_x, pi_y, stack.xdim, stack.ydim, taperFalloff, taperDist);
+									if (t > row_taper[x]) row_taper[x] = t;
+								}
+
+								if (interpolation == Linear)
+								{
+									row_sum[x] += Interpolation::linearXY_clip(stack, pi_x, pi_y, f);
+								}
+								else
+								{
+									row_sum[x] += Interpolation::cubicXY_clip(stack, pi_x, pi_y, f);
+								}
+
+								row_wgh[x] += 1.0;
+							}
+						}
+					}
+
+					for (size_t x = 0; x < nx; x++)
+					{
+						double opt_delta = 0.0;
+						if (row_wgh[x] > 0.0)
+						{
+							double s_val = row_sum[x];
+							if (doTaper) s_val *= row_taper[x];
+							opt_delta = s_val / row_wgh[x];
+						}
+
+						if (opt_mode == 2 && !check_failed.load(std::memory_order_relaxed) &&
+						    (z % 17 == 0) && (y % 17 == 0) && (x % 17 == 0))
+						{
+							double ref_sum = 0.0;
+							double ref_wgh = 0.0;
+							double ref_taper = 0.0;
+							bool near_boundary = false;
+							const gravis::d4Vector pw(
+									origin.x + x * spacing,
+									origin.y + y * spacing,
+									origin.z + z * spacing,
+									1.0);
+							for (int f = 0; f < fc; f++)
+							{
+								const gravis::d4Vector pi = proj[f] * pw;
+								if (std::abs(pi.x) < 1e-7 || std::abs(pi.x - sx) < 1e-7 ||
+								    std::abs(pi.y) < 1e-7 || std::abs(pi.y - sy) < 1e-7)
+								{
+									near_boundary = true;
+								}
+								if (pi.x >= 0.0 && pi.x < sx && pi.y >= 0.0 && pi.y < sy)
+								{
+									if (doTaper)
+									{
+										const double t = Tapering::getTaperWeight2D(
+												pi.x, pi.y, stack.xdim, stack.ydim, taperFalloff, taperDist);
+										if (t > ref_taper) ref_taper = t;
+									}
+									if (interpolation == Linear)
+									{
+										ref_sum += Interpolation::linearXY_clip(stack, pi.x, pi.y, f);
+									}
+									else
+									{
+										ref_sum += Interpolation::cubicXY_clip(stack, pi.x, pi.y, f);
+									}
+									ref_wgh += 1.0;
+								}
+							}
+							if (!near_boundary)
+							{
+								if (doTaper) ref_sum *= ref_taper;
+								const double ref_delta = (ref_wgh > 0.0) ? (ref_sum / ref_wgh) : 0.0;
+								const double lim = 1e-5 * std::max(1.0, std::abs(ref_delta));
+								if (!(std::abs(opt_delta - ref_delta) <= lim))
+								{
+									check_failed.store(true, std::memory_order_relaxed);
+								}
+							}
+						}
+
+						if (row_wgh[x] > 0.0)
+						{
+							dest(x, y, z) += opt_delta;
+						}
+					}
+				}
+			}
+		}
+
+		if (check_failed.load(std::memory_order_relaxed))
+		{
+			REPORT_ERROR("RealSpaceBackprojection::backproject: hoisted affine increment self-check failed");
+		}
+		return;
+	}
 
 	#pragma omp parallel for num_threads(num_threads)
 	for (size_t z = 0; z < dest.zdim; z++)

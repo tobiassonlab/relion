@@ -17,7 +17,63 @@
 #include <src/jaz/math/Gaussian_process.h>
 #include <src/jaz/util/zio.h>
 #include <src/jaz/image/color_helper.h>
+#include <src/jaz/tomography/tomo_neon_opt.h>
+#include <src/error.h>
+#ifdef _CUDA_ENABLED
+#include <src/jaz/cuda/tomo_align_gpu.h>
+#endif
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <memory>
 #include <omp.h>
+
+namespace modular_alignment_detail
+{
+	template<class T>
+	inline auto tryComputeAllPositions(
+			const T& m,
+			const double* x_mot,
+			int fc,
+			double* deltaOut,
+			std::vector<double>& xPackedScratch,
+			int num_threads,
+			int)
+		-> decltype(m.computeAllPositions(x_mot, fc, deltaOut, xPackedScratch, num_threads), bool())
+	{
+		m.computeAllPositions(x_mot, fc, deltaOut, xPackedScratch, num_threads);
+		return true;
+	}
+
+	template<class T>
+	inline bool tryComputeAllPositions(
+			const T&, const double*, int, double*, std::vector<double>&, int, long)
+	{
+		return false;
+	}
+
+	template<class T>
+	inline auto tryAccumulateAllDataTermGradients(
+			const T& m,
+			const double* suffixAll,
+			int fc,
+			double* target,
+			std::vector<double>& gPackedScratch,
+			int num_threads,
+			int)
+		-> decltype(m.accumulateAllDataTermGradients(suffixAll, fc, target, gPackedScratch, num_threads), bool())
+	{
+		m.accumulateAllDataTermGradients(suffixAll, fc, target, gPackedScratch, num_threads);
+		return true;
+	}
+
+	template<class T>
+	inline bool tryAccumulateAllDataTermGradients(
+			const T&, const double*, int, double*, std::vector<double>&, int, long)
+	{
+		return false;
+	}
+}
 
 #define ANGLE_SCALE 0.001
 #define ALIGN_FIRST_FRAME 1
@@ -149,8 +205,51 @@ class ModularAlignment : public FastDifferentiableOptimization
 				const std::vector<double>& x,
 				std::ofstream& stream);
 
+#ifdef _CUDA_ENABLED
+		bool enableGpu(
+				const relion_tomo::AlignGpuMotionDesc& motionDesc,
+				const relion_tomo::AlignGpuDeformDesc& deformDesc,
+				bool verboseGpu);
+#endif
+
 
 	protected:
+
+#ifdef _CUDA_ENABLED
+		std::unique_ptr<relion_tomo::TomoAlignLbfgsGpuContext> gpuCtx;
+		mutable uint64_t gpuEvalCount = 0;
+#endif
+
+		// Persistent reusable scratch buffers to avoid per-L-BFGS-eval heap allocations
+		mutable std::vector<double> scratch_shared_grad_par;
+		mutable std::vector<double> scratch_val_par;
+		mutable std::vector<double> scratch_delta_pos;
+		mutable std::vector<double> scratch_suffix_dC;
+		mutable std::vector<double> scratch_x_packed;
+		mutable std::vector<double> scratch_g_packed;
+
+		double gradAndValueStock(
+			const std::vector<double>& x,
+			std::vector<double>& gradDest,
+			const std::vector<gravis::d4Matrix>& P,
+			const std::vector<gravis::d4Matrix>& P_phi,
+			const std::vector<gravis::d4Matrix>& P_theta,
+			const std::vector<gravis::d4Matrix>& P_psi) const;
+
+		double gradAndValueCpu(
+			const std::vector<double>& x,
+			std::vector<double>& gradDest,
+			const std::vector<gravis::d4Matrix>& P,
+			const std::vector<gravis::d4Matrix>& P_phi,
+			const std::vector<gravis::d4Matrix>& P_theta,
+			const std::vector<gravis::d4Matrix>& P_psi) const;
+
+		void buildHostFrameMatrices(
+			const std::vector<double>& x,
+			std::vector<gravis::d4Matrix>& P,
+			std::vector<gravis::d4Matrix>& P_phi,
+			std::vector<gravis::d4Matrix>& P_theta,
+			std::vector<gravis::d4Matrix>& P_psi) const;
 
 		inline int getFrameStride() const
 		{
@@ -357,8 +456,13 @@ ModularAlignment<MotionModel, DeformationModel2D>::ModularAlignment(
 */
 
 template<class MotionModel, class DeformationModel2D>
-double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
-        const std::vector<double>& x, std::vector<double>& gradDest) const
+double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValueStock(
+        const std::vector<double>& x,
+        std::vector<double>& gradDest,
+        const std::vector<gravis::d4Matrix>& P,
+        const std::vector<gravis::d4Matrix>& P_phi,
+        const std::vector<gravis::d4Matrix>& P_theta,
+        const std::vector<gravis::d4Matrix>& P_psi) const
 {
 	const int fs = getFrameStride();
 	const int xs = x.size();
@@ -368,54 +472,11 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 	const int pos_block = getPositionsBlockOffset(fs);
 	const int mot_block = getMotionBlockOffset(fs);
 	const int def_block = get2DDeformationsBlockOffset(fs);
-
-	for (int i = 0; i < xs; i++)
-	{
-		if (!(x[i] == x[i])) // reject NaNs
-		{
-			return std::numeric_limits<double>::max();
-		}
-	}
-
-	std::vector<gravis::d4Matrix> P(fc), P_phi(fc), P_theta(fc), P_psi(fc);
-
-	for (int f = 0; f < fc; f++)
-	{
-		double phi, theta, psi, dx, dy;
-
-		readViewParams(x, f, phi, theta, psi, dx, dy);
-
-		const gravis::d4Matrix Q = 
-				TaitBryan::anglesToMatrix4(phi, theta, psi);
-		
-		gravis::t4Vector<gravis::d3Matrix> dQ =
-				TaitBryan::anglesToMatrixAndDerivatives(phi, theta, psi);
-
-		gravis::d4Matrix Q_phi(dQ[0]);
-		gravis::d4Matrix Q_theta(dQ[1]);
-		gravis::d4Matrix Q_psi(dQ[2]);
-
-		Q_phi(3,3) = 0.0;
-		Q_theta(3,3) = 0.0;
-		Q_psi(3,3) = 0.0;
-
-		const gravis::d4Matrix centProj = minusCentre * frameProj[f];
-
-		P[f] = plusCentre * Q * centProj;
-
-		P_phi[f]   = plusCentre * Q_phi   * centProj;
-		P_theta[f] = plusCentre * Q_theta * centProj;
-		P_psi[f]   = plusCentre * Q_psi   * centProj;
-
-		P[f](0,3) += dx;
-		P[f](1,3) += dy;
-	}
-
+	const bool stockCompat = relion_tomo::stockBugCompat();
 
 	std::vector<double> grad_par(step_grad * num_threads, 0.0);
 	std::vector<double> val_par(data_pad * num_threads, 0.0);
 	std::vector<gravis::d3Vector> dC_dPos(step_frame * num_threads, gravis::d3Vector(0.0, 0.0, 0.0));
-
 
 	#pragma omp parallel for num_threads(num_threads)
 	for (int p = 0; p < pc; p++)
@@ -453,8 +514,18 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 			if (   dx_img > 1 && dx_img < CCs[p].xdim - 2
 				&& dy_img > 1 && dy_img < CCs[p].ydim - 2 )
 			{
-				g0 -= ((double)paddingFactor) *
+				const gravis::d3Vector gv =
 					Interpolation::cubicXYGradAndValue_raw(CCs[p], dx_img, dy_img, f);
+				if (!stockCompat)
+				{
+					g0.x -= ((double)paddingFactor) * gv.x;
+					g0.y -= ((double)paddingFactor) * gv.y;
+					g0.z -= gv.z;
+				}
+				else
+				{
+					g0 -= ((double)paddingFactor) * gv;
+				}
 			}
 
 			const double dpl = dp.length();
@@ -471,16 +542,6 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 			}
 
 			val_par[th*data_pad] += g0.z;
-			
-			/*
-				dp_phi = [U,V] pl_phi
-				
-				g0^T dp_phi = g0^T [U,V] pl_phi = g^T pl_phi
-				
-				=> 
-				
-				g^T = g0^T [U,V] = [<g0,U>, <g0,V>]
-			*/
 			
 			const gravis::d2Vector g = deformationModel2D.transformImageGradient(
 						g0.xy(), def_x, def_y);
@@ -585,6 +646,608 @@ double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
 				settings.deformationRegulariser,
 				&x[def_block],
 				&gradDest[def_block]);
+		}
+	}
+
+	return cost;
+}
+
+#ifdef _CUDA_ENABLED
+template<class MotionModel, class DeformationModel2D>
+bool ModularAlignment<MotionModel, DeformationModel2D>::enableGpu(
+		const relion_tomo::AlignGpuMotionDesc& motionDesc,
+		const relion_tomo::AlignGpuDeformDesc& deformDesc,
+		bool verboseGpu)
+{
+	gpuCtx.reset();
+	gpuEvalCount = 0;
+
+	if (pc <= 0 || fc <= 0 || CCs.empty() ||
+	    relion_tomo::stockBugCompat() || relion_tomo::alignGpuMode() == 0)
+	{
+		return false;
+	}
+
+	const int fs = getFrameStride();
+	relion_tomo::AlignGpuLbfgsConfig cfg;
+	cfg.pc = pc;
+	cfg.fc = fc;
+	cfg.diam = CCs[0].xdim;
+	cfg.firstFrame = firstFrame;
+	cfg.lastFrame = lastFrame;
+	cfg.fs = fs;
+	cfg.xs = getParamCount();
+	cfg.posBlock = getPositionsBlockOffset(fs);
+	cfg.motBlock = getMotionBlockOffset(fs);
+	cfg.defBlock = get2DDeformationsBlockOffset(fs);
+	cfg.mpc = mpc;
+	cfg.dc = dc;
+	cfg.constParticles = settings.constParticles;
+	cfg.constAngles = settings.constAngles;
+	cfg.constShifts = settings.constShifts;
+	cfg.perFrame2DDeformation = settings.perFrame2DDeformation;
+	cfg.alignFirstFrame = (ALIGN_FIRST_FRAME != 0);
+	cfg.maxRange = maxRange;
+	cfg.paddingFactor = paddingFactor;
+	cfg.rangeRegulariser = settings.rangeRegulariser;
+	cfg.angleScale = ANGLE_SCALE;
+	cfg.motion = motionDesc;
+	cfg.deform = deformDesc;
+
+	std::unique_ptr<relion_tomo::TomoAlignLbfgsGpuContext> ctx(
+			new relion_tomo::TomoAlignLbfgsGpuContext());
+	if (!ctx->init(cfg, CCs, initialPos, original2DPos, frameProj, minusCentre, plusCentre, verboseGpu))
+	{
+		return false;
+	}
+
+	gpuCtx = std::move(ctx);
+	return true;
+}
+#endif
+
+template<class MotionModel, class DeformationModel2D>
+void ModularAlignment<MotionModel, DeformationModel2D>::buildHostFrameMatrices(
+        const std::vector<double>& x,
+        std::vector<gravis::d4Matrix>& P,
+        std::vector<gravis::d4Matrix>& P_phi,
+        std::vector<gravis::d4Matrix>& P_theta,
+        std::vector<gravis::d4Matrix>& P_psi) const
+{
+	P.resize(fc);
+	P_phi.resize(fc);
+	P_theta.resize(fc);
+	P_psi.resize(fc);
+
+	for (int f = 0; f < fc; f++)
+	{
+		double phi, theta, psi, dx, dy;
+
+		readViewParams(x, f, phi, theta, psi, dx, dy);
+
+		const gravis::d4Matrix Q =
+				TaitBryan::anglesToMatrix4(phi, theta, psi);
+
+		gravis::t4Vector<gravis::d3Matrix> dQ =
+				TaitBryan::anglesToMatrixAndDerivatives(phi, theta, psi);
+
+		gravis::d4Matrix Q_phi(dQ[0]);
+		gravis::d4Matrix Q_theta(dQ[1]);
+		gravis::d4Matrix Q_psi(dQ[2]);
+
+		Q_phi(3,3) = 0.0;
+		Q_theta(3,3) = 0.0;
+		Q_psi(3,3) = 0.0;
+
+		const gravis::d4Matrix centProj = minusCentre * frameProj[f];
+
+		P[f] = plusCentre * Q * centProj;
+
+		P_phi[f]   = plusCentre * Q_phi   * centProj;
+		P_theta[f] = plusCentre * Q_theta * centProj;
+		P_psi[f]   = plusCentre * Q_psi   * centProj;
+
+		P[f](0,3) += dx;
+		P[f](1,3) += dy;
+	}
+}
+
+template<class MotionModel, class DeformationModel2D>
+double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValue(
+        const std::vector<double>& x, std::vector<double>& gradDest) const
+{
+	const int fs = getFrameStride();
+	const int xs = x.size();
+	const int mot_block = getMotionBlockOffset(fs);
+	const int def_block = get2DDeformationsBlockOffset(fs);
+
+	for (int i = 0; i < xs; i++)
+	{
+		if (!(x[i] == x[i])) // reject NaNs
+		{
+			return std::numeric_limits<double>::max();
+		}
+	}
+
+#ifdef _CUDA_ENABLED
+	if (gpuCtx && gpuCtx->isInitialized())
+	{
+		const int gpuMode = relion_tomo::alignGpuMode();
+		const int gpuOptMode = relion_tomo::tomoAlignGpuOptMode();
+		const uint64_t evalIdx = gpuEvalCount++;
+		const bool doGpuSelfCheck = (gpuMode == 2) && (evalIdx < 3 || (evalIdx % 64) == 0);
+		const bool doOptSelfCheck = (gpuOptMode == 2) && (evalIdx < 3 || (evalIdx % 64) == 0);
+
+		std::vector<gravis::d4Matrix> P, P_phi, P_theta, P_psi;
+		bool hostMatsBuilt = false;
+
+		double cost = 0.0;
+		if (gpuOptMode == 0)
+		{
+			buildHostFrameMatrices(x, P, P_phi, P_theta, P_psi);
+			hostMatsBuilt = true;
+			cost = gpuCtx->evalDataTerm(x, P, P_phi, P_theta, P_psi, gradDest);
+		}
+		else
+		{
+			cost = gpuCtx->evalDataTerm(x, gradDest);
+
+			if (doOptSelfCheck)
+			{
+				buildHostFrameMatrices(x, P, P_phi, P_theta, P_psi);
+				hostMatsBuilt = true;
+
+				std::vector<double> legacyGrad(xs, 0.0);
+				const double legacyCost = gpuCtx->evalDataTerm(x, P, P_phi, P_theta, P_psi, legacyGrad);
+
+				if (!std::isfinite(cost) || !std::isfinite(legacyCost))
+				{
+					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check non-finite cost: opt="
+						<< cost << ", legacy=" << legacyCost << ", eval=" << evalIdx);
+				}
+				const double costRel = std::abs(cost - legacyCost) / std::max(1.0, std::abs(legacyCost));
+				if (!std::isfinite(costRel) || !(costRel <= 1e-11))
+				{
+					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check cost mismatch: rel_err="
+						<< costRel << ", opt=" << cost << ", legacy=" << legacyCost << ", eval=" << evalIdx);
+				}
+
+				double maxGradDiff = 0.0;
+				double maxGradRef = 0.0;
+				for (int i = 0; i < xs; i++)
+				{
+					if (!std::isfinite(gradDest[i]) || !std::isfinite(legacyGrad[i]))
+					{
+						REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check non-finite grad at idx="
+							<< i << ", eval=" << evalIdx);
+					}
+					const double ad = std::abs(gradDest[i] - legacyGrad[i]);
+					const double ar = std::abs(legacyGrad[i]);
+					if (ad > maxGradDiff) maxGradDiff = ad;
+					if (ar > maxGradRef) maxGradRef = ar;
+				}
+				const double gradRel = maxGradDiff / std::max(1.0, maxGradRef);
+				const double gradTol = 1e-11 * std::max(1.0, maxGradRef) + 1e-13 * std::abs(legacyCost);
+				if (!std::isfinite(maxGradDiff) || !(maxGradDiff <= gradTol))
+				{
+					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU_OPT self-check grad mismatch: maxDiff="
+						<< maxGradDiff << ", rel_err=" << gradRel << ", tol=" << gradTol
+						<< ", maxRef=" << maxGradRef << ", legacyCost=" << legacyCost
+						<< ", eval=" << evalIdx);
+				}
+			}
+		}
+
+		if (!settings.constParticles)
+		{
+			cost += motionModel.computePriorValueAndGradient(
+				&x[mot_block], fc, &gradDest[mot_block]);
+		}
+
+		if (settings.deformationRegulariser > 0.0)
+		{
+			if (settings.perFrame2DDeformation)
+			{
+				for (int f = 0; f < fc; f++)
+				{
+					const int def_block_f = def_block + f * dc;
+
+					cost += deformationModel2D.computePriorValueAndGradient(
+						settings.deformationRegulariser,
+						&x[def_block_f],
+						&gradDest[def_block_f]);
+				}
+			}
+			else
+			{
+				cost += deformationModel2D.computePriorValueAndGradient(
+					settings.deformationRegulariser,
+					&x[def_block],
+					&gradDest[def_block]);
+			}
+		}
+
+		if (doGpuSelfCheck)
+		{
+			if (!hostMatsBuilt)
+			{
+				buildHostFrameMatrices(x, P, P_phi, P_theta, P_psi);
+				hostMatsBuilt = true;
+			}
+
+			std::vector<double> refGrad(xs, 0.0);
+			const double refCost = gradAndValueCpu(x, refGrad, P, P_phi, P_theta, P_psi);
+
+			if (!std::isfinite(cost) || !std::isfinite(refCost))
+			{
+				REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check non-finite cost: gpu="
+					<< cost << ", cpu=" << refCost << ", eval=" << evalIdx);
+			}
+
+			const double costRel = std::abs(cost - refCost) / std::max(1.0, std::abs(refCost));
+			if (!std::isfinite(costRel) || !(costRel <= 1e-10))
+			{
+				REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check cost mismatch: rel_err="
+					<< costRel << ", gpu=" << cost << ", cpu=" << refCost << ", eval=" << evalIdx);
+			}
+
+			double maxGradDiff = 0.0;
+			double maxGradRef = 0.0;
+			for (int i = 0; i < xs; i++)
+			{
+				if (!std::isfinite(gradDest[i]) || !std::isfinite(refGrad[i]))
+				{
+					REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check non-finite grad at idx="
+						<< i << ", eval=" << evalIdx);
+				}
+				const double ad = std::abs(gradDest[i] - refGrad[i]);
+				const double ar = std::abs(refGrad[i]);
+				if (ad > maxGradDiff) maxGradDiff = ad;
+				if (ar > maxGradRef) maxGradRef = ar;
+			}
+			const double gradTol = 1e-9 * std::max(1.0, maxGradRef) + 1e-11 * std::abs(refCost);
+			if (!std::isfinite(maxGradDiff) || !(maxGradDiff <= gradTol))
+			{
+				REPORT_ERROR_STR("ModularAlignment::gradAndValue GPU self-check grad mismatch: maxDiff="
+					<< maxGradDiff << ", tol=" << gradTol << ", maxRef=" << maxGradRef
+					<< ", refCost=" << refCost << ", eval=" << evalIdx);
+			}
+		}
+
+		return cost;
+	}
+#endif
+
+	std::vector<gravis::d4Matrix> P, P_phi, P_theta, P_psi;
+	buildHostFrameMatrices(x, P, P_phi, P_theta, P_psi);
+	return gradAndValueCpu(x, gradDest, P, P_phi, P_theta, P_psi);
+}
+
+template<class MotionModel, class DeformationModel2D>
+double ModularAlignment<MotionModel, DeformationModel2D>::gradAndValueCpu(
+        const std::vector<double>& x,
+        std::vector<double>& gradDest,
+        const std::vector<gravis::d4Matrix>& P,
+        const std::vector<gravis::d4Matrix>& P_phi,
+        const std::vector<gravis::d4Matrix>& P_theta,
+        const std::vector<gravis::d4Matrix>& P_psi) const
+{
+	const int fs = getFrameStride();
+	const int xs = x.size();
+	const int data_pad = 64;
+	const int pos_block = getPositionsBlockOffset(fs);
+	const int mot_block = getMotionBlockOffset(fs);
+	const int def_block = get2DDeformationsBlockOffset(fs);
+
+	const int optMode = relion_tomo::cpuOptMode();
+	if (optMode == 0)
+	{
+		return gradAndValueStock(x, gradDest, P, P_phi, P_theta, P_psi);
+	}
+
+	const bool stockCompat = relion_tomo::stockBugCompat();
+	const int frame_size = pos_block;
+	const int def_size = xs - def_block;
+	const int shared_size = frame_size + def_size;
+	const int shared_stride = shared_size + data_pad;
+
+	const bool hasMotion = (!settings.constParticles && mpc > 0 && fc > 1);
+	bool usedBatchMotion = false;
+
+	if (hasMotion)
+	{
+		const size_t pfSize = (size_t)pc * (size_t)(fc - 1) * 3;
+		if (scratch_delta_pos.size() < pfSize) scratch_delta_pos.resize(pfSize);
+		if (scratch_suffix_dC.size() < pfSize) scratch_suffix_dC.resize(pfSize);
+
+		usedBatchMotion = modular_alignment_detail::tryComputeAllPositions(
+			motionModel, &x[mot_block], fc, scratch_delta_pos.data(),
+			scratch_x_packed, num_threads, 0);
+	}
+
+	if (hasMotion && !usedBatchMotion)
+	{
+		// Fallback for any custom MotionModel lacking batch helpers
+		const double cost = gradAndValueStock(x, gradDest, P, P_phi, P_theta, P_psi);
+		return cost;
+	}
+
+	const size_t sharedTotal = (size_t)shared_stride * (size_t)num_threads;
+	if (scratch_shared_grad_par.size() < sharedTotal)
+	{
+		scratch_shared_grad_par.resize(sharedTotal);
+	}
+	std::fill(scratch_shared_grad_par.begin(), scratch_shared_grad_par.begin() + sharedTotal, 0.0);
+
+	const size_t valTotal = (size_t)data_pad * (size_t)num_threads;
+	if (scratch_val_par.size() < valTotal)
+	{
+		scratch_val_par.resize(valTotal);
+	}
+	std::fill(scratch_val_par.begin(), scratch_val_par.begin() + valTotal, 0.0);
+
+	std::fill(gradDest.begin(), gradDest.end(), 0.0);
+
+	const int nm = (fc > 1) ? (fc - 1) : 0;
+
+	#pragma omp parallel for num_threads(num_threads)
+	for (int p = 0; p < pc; p++)
+	{
+		const int th = omp_get_thread_num();
+		double* th_frame_grad = &scratch_shared_grad_par[(size_t)th * shared_stride];
+		double* th_def_grad   = th_frame_grad + frame_size;
+
+		gravis::d3Vector shift = settings.constParticles?
+			gravis::d3Vector(0.0, 0.0, 0.0) :
+			gravis::d3Vector(x[pos_block + 3*p], x[pos_block + 3*p+1], x[pos_block + 3*p+2]);
+
+		double pos_gx = 0.0, pos_gy = 0.0, pos_gz = 0.0;
+		double local_val = 0.0;
+
+		double* sRow = nullptr;
+		const double* dRow = nullptr;
+		if (hasMotion)
+		{
+			sRow = scratch_suffix_dC.data() + (size_t)p * (size_t)nm * 3;
+			dRow = scratch_delta_pos.data() + (size_t)p * (size_t)nm * 3;
+			std::fill(sRow, sRow + 3 * nm, 0.0);
+		}
+
+		for (int f = firstFrame; f <= lastFrame; f++)
+		{
+			const gravis::d4Vector pos4(initialPos[p] + shift);
+
+			const gravis::d2Vector p0 = original2DPos[p*fc + f];
+			const gravis::d2Vector pl = (P[f] * pos4).xy();
+			
+			const int def_rel_f = settings.perFrame2DDeformation ? (f * dc) : 0;
+			const int def_block_f = def_block + def_rel_f;
+			
+			gravis::d2Vector def, def_x, def_y;
+			deformationModel2D.computeShiftAndGradient(pl, &x[def_block_f], def, def_x, def_y);
+
+			const gravis::d2Vector p1 = pl + def;
+			
+			const gravis::d2Vector dp = p1 - p0;
+
+			const bool pad_by_3 = true;
+
+			const double dx_img = (dp.x + maxRange) * paddingFactor + (pad_by_3? 3 : 0);
+			const double dy_img = (dp.y + maxRange) * paddingFactor + (pad_by_3? 3 : 0);
+			
+
+			gravis::d3Vector g0(0.0, 0.0, 0.0);
+
+			if (   dx_img > 1 && dx_img < CCs[p].xdim - 2
+				&& dy_img > 1 && dy_img < CCs[p].ydim - 2 )
+			{
+				const gravis::d3Vector gv =
+					Interpolation::cubicXYGradAndValue_raw(CCs[p], dx_img, dy_img, f);
+				if (!stockCompat)
+				{
+					g0.x -= ((double)paddingFactor) * gv.x;
+					g0.y -= ((double)paddingFactor) * gv.y;
+					g0.z -= gv.z;
+				}
+				else
+				{
+					g0 -= ((double)paddingFactor) * gv;
+				}
+			}
+
+			const double dpl = dp.length();
+
+			if (dpl > maxRange)
+			{
+				const double lambda = settings.rangeRegulariser;
+				const double d = dpl - maxRange;
+
+				g0.z += lambda * d * d;
+
+				g0.x += 2.0 * lambda * d * dp.x / dpl;
+				g0.y += 2.0 * lambda * d * dp.y / dpl;
+			}
+
+			local_val += g0.z;
+			
+			const gravis::d2Vector g = deformationModel2D.transformImageGradient(
+						g0.xy(), def_x, def_y);
+			
+			deformationModel2D.updateDataTermGradient(
+						pl, g0.xy(), &x[def_block_f], &th_def_grad[def_rel_f]);
+
+
+			const gravis::d2Vector pl_phi   = (P_phi[f]   * pos4).xy();
+			const gravis::d2Vector pl_theta = (P_theta[f] * pos4).xy();
+			const gravis::d2Vector pl_psi   = (P_psi[f]   * pos4).xy();
+
+			if (ALIGN_FIRST_FRAME || f > 0)
+			{
+				int offset = ALIGN_FIRST_FRAME? fs * f : fs * (f - 1);
+
+				if (!settings.constAngles)
+				{
+					th_frame_grad[offset    ]  +=  ANGLE_SCALE * (pl_phi.x   * g.x  +  pl_phi.y   * g.y);
+					th_frame_grad[offset + 1]  +=  ANGLE_SCALE * (pl_theta.x * g.x  +  pl_theta.y * g.y);
+					th_frame_grad[offset + 2]  +=  ANGLE_SCALE * (pl_psi.x   * g.x  +  pl_psi.y   * g.y);
+
+					offset += 3;
+				}
+
+				if (!settings.constShifts)
+				{
+					th_frame_grad[offset    ]  +=  g.x;
+					th_frame_grad[offset + 1]  +=  g.y;
+				}
+			}
+
+			if (!settings.constParticles)
+			{
+				const double dcx = P[f](0,0) * g.x  +  P[f](1,0) * g.y;
+				const double dcy = P[f](0,1) * g.x  +  P[f](1,1) * g.y;
+				const double dcz = P[f](0,2) * g.x  +  P[f](1,2) * g.y;
+
+				pos_gx += dcx;
+				pos_gy += dcy;
+				pos_gz += dcz;
+
+				if (hasMotion)
+				{
+					if (f >= 1)
+					{
+						const int mIdx = 3 * (f - 1);
+						sRow[mIdx    ] = dcx;
+						sRow[mIdx + 1] = dcy;
+						sRow[mIdx + 2] = dcz;
+					}
+
+					if (f < fc - 1)
+					{
+						shift.x += dRow[3*f    ];
+						shift.y += dRow[3*f + 1];
+						shift.z += dRow[3*f + 2];
+					}
+				}
+			}
+		}
+
+		scratch_val_par[(size_t)th * data_pad] += local_val;
+
+		if (!settings.constParticles)
+		{
+			// Disjoint per-particle ownership: write directly into gradDest with zero race
+			gradDest[pos_block + 3*p    ] = pos_gx;
+			gradDest[pos_block + 3*p + 1] = pos_gy;
+			gradDest[pos_block + 3*p + 2] = pos_gz;
+
+			if (hasMotion)
+			{
+				// In-place suffix sum: S[m] = sum_{f=m+1}^{fc-1} dC_dPos[f]
+				for (int m = nm - 2; m >= 0; m--)
+				{
+					sRow[3*m    ] += sRow[3*(m + 1)    ];
+					sRow[3*m + 1] += sRow[3*(m + 1) + 1];
+					sRow[3*m + 2] += sRow[3*(m + 1) + 2];
+				}
+			}
+		}
+	}
+
+	double cost = 0.0;
+
+	for (int th = 0; th < num_threads; th++)
+	{
+		cost += scratch_val_par[(size_t)th * data_pad];
+	}
+
+	// Reduce only the tiny shared blocks (frame_block + def_block) across threads
+	for (int th = 0; th < num_threads; th++)
+	{
+		const double* th_frame_grad = &scratch_shared_grad_par[(size_t)th * shared_stride];
+		const double* th_def_grad   = th_frame_grad + frame_size;
+
+		for (int i = 0; i < frame_size; i++)
+		{
+			gradDest[i] += th_frame_grad[i];
+		}
+		for (int i = 0; i < def_size; i++)
+		{
+			gradDest[def_block + i] += th_def_grad[i];
+		}
+	}
+
+	if (hasMotion)
+	{
+		modular_alignment_detail::tryAccumulateAllDataTermGradients(
+			motionModel, scratch_suffix_dC.data(), fc, &gradDest[mot_block],
+			scratch_g_packed, num_threads, 0);
+	}
+
+	if (!settings.constParticles)
+	{
+		cost += motionModel.computePriorValueAndGradient(
+			&x[mot_block], fc, &gradDest[mot_block]);
+	}
+	
+	if (settings.deformationRegulariser > 0.0)
+	{
+		if (settings.perFrame2DDeformation)
+		{
+			for (int f = 0; f < fc; f++)
+			{
+				const int def_block_f = def_block + f * dc;
+				
+				cost += deformationModel2D.computePriorValueAndGradient(
+					settings.deformationRegulariser,
+					&x[def_block_f],
+					&gradDest[def_block_f]);
+			}
+		}
+		else
+		{
+			cost += deformationModel2D.computePriorValueAndGradient(
+				settings.deformationRegulariser,
+				&x[def_block],
+				&gradDest[def_block]);
+		}
+	}
+
+	if (optMode == 2)
+	{
+		relion_tomo::checkPendingSelfCheckError();
+
+		std::vector<double> refGrad(xs, 0.0);
+		const double refCost = gradAndValueStock(x, refGrad, P, P_phi, P_theta, P_psi);
+		relion_tomo::checkPendingSelfCheckError();
+
+		const double costDiff = std::abs(cost - refCost);
+		const double costTol = 1e-11 * std::max(1.0, std::abs(refCost));
+		if (!std::isfinite(cost) || !std::isfinite(refCost) || !(costDiff <= costTol))
+		{
+			REPORT_ERROR_STR("ModularAlignment::gradAndValue live self-check cost mismatch: diff="
+				<< costDiff << ", cost=" << cost << ", refCost=" << refCost);
+		}
+
+		double maxGradDiff = 0.0;
+		double maxGradRef = 0.0;
+		for (int i = 0; i < xs; i++)
+		{
+			if (!std::isfinite(gradDest[i]) || !std::isfinite(refGrad[i]))
+			{
+				REPORT_ERROR_STR("ModularAlignment::gradAndValue live self-check non-finite grad at idx=" << i);
+			}
+			const double ad = std::abs(gradDest[i] - refGrad[i]);
+			const double ar = std::abs(refGrad[i]);
+			if (ad > maxGradDiff) maxGradDiff = ad;
+			if (ar > maxGradRef) maxGradRef = ar;
+		}
+		// At L-BFGS convergence the true gradient approaches zero via cancellation of
+		// O(|refCost|) particle/frame terms, so include an O(1e-14 * |refCost|) FP64 floor.
+		const double gradTol = 1e-11 * std::max(1.0, maxGradRef) + 1e-14 * std::abs(refCost);
+		if (!(maxGradDiff <= gradTol))
+		{
+			REPORT_ERROR_STR("ModularAlignment::gradAndValue live self-check grad mismatch: maxDiff="
+				<< maxGradDiff << ", maxRef=" << maxGradRef);
 		}
 	}
 
